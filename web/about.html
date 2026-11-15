@@ -70,7 +70,7 @@
 
   <h2>Limits you should know</h2>
   <ul>
-    <li><strong>The server delivers the code your browser runs.</strong> Whoever controls this server, or a proxy in front of it, could serve altered code that captures secrets created or opened after that. What is stored stays unreadable by itself, because the key is not there. If you need more than that, use the reference client in the source repository (<code>examples/st.mjs</code>): it runs from your own copy of the code instead of code served by this site.</li>
+    <li><strong>The server delivers the code your browser runs.</strong> Whoever controls this server, or a proxy in front of it, could serve altered code that captures secrets created or opened after that. What is stored stays unreadable by itself, because the key is not there. If you need more than that, use the reference client in the source repository (<code>examples/st.mjs</code>): it runs from your own copy of the code instead of code served by this site. It helps only if the person at the other end uses it too.</li>
     <li><strong>The link is the secret.</strong> Anyone who gets the link can open it. Send it over a channel you trust, and choose one view when you can: if someone else opened it first, the recipient will find out.</li>
     <li><strong>Anyone who has the link can destroy the secret.</strong> That is how a sender takes a link back, and it means a recipient can do the same.</li>
     <li><strong>A revealed secret is out.</strong> Once it is shown, it is on the recipient&rsquo;s screen and may be in their clipboard or downloads.</li>
