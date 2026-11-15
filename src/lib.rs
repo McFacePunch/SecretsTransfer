@@ -1,0 +1,9 @@
+//! SecretsTransfer: end-to-end encrypted, expiring secret and file sharing.
+//!
+//! The browser encrypts; this server is a rate-limited, expiring ciphertext
+//! store that counts reads. It never sees plaintext or decryption keys.
+
+pub mod server;
+
+/// Crate version, as printed by `--version` and reported in the `startup` event.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

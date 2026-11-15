@@ -1,0 +1,14 @@
+# Keep the build context small and free of local secrets.
+.git
+.github
+target
+images
+docs
+deploy
+tests
+examples
+**/*.pem
+**/*.key
+.env
+.env.*
+*.md
