@@ -1,0 +1,199 @@
+# Checks every push and pull request, and once a week so that new advisories
+# and upstream changes are noticed without a commit.
+#
+# Every action is pinned to a commit; the comment gives the release it belongs
+# to and Dependabot keeps both current. No job needs more than read access and
+# no job uses a secret, so pull requests from forks run the same checks.
+name: CI
+
+on:
+  push:
+    # Dependabot's branches are checked through their pull requests.
+    branches-ignore:
+      - "dependabot/**"
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: fmt, clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain named in rust-toolchain.toml and caches builds.
+      # It also sets CARGO_BUILD_WARNINGS=deny: in every job that uses it, a
+      # compiler or Cargo warning (an unused dependency, say) fails the build.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: config.env.example lists every setting
+        run: |
+          diff \
+            <(grep -oE '=> "ST_[A-Z_]+"' src/config.rs | grep -oE 'ST_[A-Z_]+' | sort -u) \
+            <(grep -oE '^#?ST_[A-Z_]+=' deploy/systemd/config.env.example | tr -d '#=' | sort -u)
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Advisories, licences, banned crates and sources, as set in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+
+  test:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # The same image, valkey.conf and ACL as the reference stack, with a
+      # password made for this run, so the store tests run as the real user.
+      - name: Start Valkey
+        run: |
+          sh deploy/compose/init.sh
+          image=$(awk '$1 == "image:" && $2 ~ /^valkey\// { print $2 }' deploy/compose/compose.yaml)
+          docker run --detach --name valkey --publish 127.0.0.1:6379:6379 \
+            --user valkey --read-only --tmpfs /data \
+            --env-file deploy/compose/secrets/valkey.env \
+            --volume "$PWD/deploy/compose/valkey.conf:/etc/valkey/valkey.conf:ro" \
+            --volume "$PWD/deploy/compose/secrets/users.acl:/etc/valkey/users.acl:ro" \
+            "$image" valkey-server /etc/valkey/valkey.conf
+          for _ in $(seq 30); do
+            if docker exec valkey sh -c 'valkey-cli --user st-app ping | grep -q PONG'; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec valkey sh -c 'valkey-cli --user st-app ping | grep -q PONG'
+          password=$(sed -n 's/^VALKEYCLI_AUTH=//p' deploy/compose/secrets/valkey.env)
+          echo "::add-mask::$password"
+          echo "TEST_REDIS_URL=redis://st-app:$password@127.0.0.1:6379" >> "$GITHUB_ENV"
+      - name: Rust tests (memory store and Valkey)
+        run: cargo test --locked
+      - name: JavaScript tests
+        run: node --test "tests/js/*.test.mjs"
+      - name: Build the release binary
+        run: cargo build --release --locked
+      - name: End-to-end test against the release binary
+        run: node tests/e2e.mjs
+      - name: Browser test in the runner's Chrome
+        run: |
+          chrome=$(command -v google-chrome)
+          "$chrome" --version
+          CHROME_BIN=$chrome node tests/browser.mjs
+      - name: Valkey log
+        if: failure()
+        run: docker logs valkey
+
+  image:
+    name: container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The Containerfile builds with the Rust version of rust-toolchain.toml
+        run: |
+          version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! grep -q "^FROM rust:$version-alpine@sha256:" Containerfile; then
+            echo "::error::Containerfile and rust-toolchain.toml name different Rust versions; change both together"
+            exit 1
+          fi
+      - name: Build the image
+        run: docker build --file Containerfile --tag secrets-transfer:ci .
+      - name: Run it read-only as a non-root user and ask /healthz
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' secrets-transfer:ci)" = 65532:65532
+          docker run --detach --name app --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --publish 127.0.0.1:8080:8080 --env ST_LISTEN=0.0.0.0:8080 --env ST_TRUSTED_PROXIES=none \
+            secrets-transfer:ci
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/healthz
+          # SIGTERM must end in a clean exit within the grace period.
+          docker stop -t 30 app
+          test "$(docker inspect --format '{{.State.ExitCode}}' app)" = 0
+      - name: Export the static binary
+        run: docker build --file Containerfile --target binary --output type=local,dest=dist .
+      # This runner is linux/amd64, where the kernel must be able to load the
+      # binary at a random address (see the Containerfile).
+      - name: The binary is a static position-independent executable
+        run: |
+          file dist/secrets-transfer
+          file dist/secrets-transfer | grep -q 'static-pie linked'
+      - name: Run the binary in bare Debian and Alpine containers
+        run: |
+          for image in debian:13-slim alpine:3; do
+            docker run --rm --user 65534:65534 --read-only \
+              --volume "$PWD/dist/secrets-transfer:/secrets-transfer:ro" "$image" /secrets-transfer --version
+            docker run --detach --name bare --user 65534:65534 --read-only --cap-drop ALL \
+              --publish 127.0.0.1:8081:8080 --env ST_LISTEN=0.0.0.0:8080 --env ST_TRUSTED_PROXIES=none \
+              --volume "$PWD/dist/secrets-transfer:/secrets-transfer:ro" "$image" /secrets-transfer
+            curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8081/healthz
+            docker rm --force bare
+          done
+      - name: Container logs
+        if: failure()
+        run: docker logs app || true; docker logs bare || true
+
+  compose:
+    name: compose stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: deploy/compose/compose.yaml
+      # Caddy's local CA on high ports.
+      SITE_ADDRESS: localhost
+      HTTPS_PORT: 8443
+      HTTP_PORT: 8080
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Generate the credentials
+        run: sh deploy/compose/init.sh
+      - name: Build and start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 300
+      - name: Wait until it answers through Caddy
+        run: |
+          for _ in $(seq 30); do
+            if docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt "$RUNNER_TEMP/caddy-root.crt"; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent --show-error --cacert "$RUNNER_TEMP/caddy-root.crt" \
+            --retry 30 --retry-delay 2 --retry-all-errors https://localhost:8443/readyz
+      - name: End-to-end test through Caddy
+        run: node tests/e2e.mjs
+        env:
+          E2E_ORIGIN: https://localhost:8443
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/caddy-root.crt
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color --timestamps
+      - name: Tear down
+        if: always()
+        run: docker compose down --volumes

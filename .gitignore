@@ -1,5 +1,7 @@
 # Build output
 /target/
+# The static binary exported from the image build (see Containerfile).
+/dist/
 
 # Key material and local secrets must never be committed.
 *.pem
