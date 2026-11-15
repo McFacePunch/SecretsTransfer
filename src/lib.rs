@@ -3,7 +3,11 @@
 //! The browser encrypts; this server is a rate-limited, expiring ciphertext
 //! store that counts reads. It never sees plaintext or decryption keys.
 
+pub mod config;
+pub mod limits;
 pub mod server;
+pub mod telemetry;
+pub mod types;
 
 /// Crate version, as printed by `--version` and reported in the `startup` event.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
