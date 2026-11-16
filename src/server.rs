@@ -7,9 +7,19 @@
 //!   a reverse proxy's keep-alive.
 //! - Connections are capped by a semaphore taken *before* `accept`, so at the
 //!   cap the kernel backlog absorbs the burst instead of this process.
+//! - On the listener that clients reach, one client may have 64 connections
+//!   open. One more is closed as soon as it is accepted, before anything is
+//!   read from it or written to it.
+//! - A TLS handshake has a time limit of its own, and the time that a
+//!   connection may take begins when its handshake is done.
+//! - The first read of a connection waits for what the system says of the
+//!   socket. A client that left while its connection waited to be accepted
+//!   is then seen to have left, and its request is not served.
 //! - `writev(true)` keeps hyper in its queue write strategy: a response body
 //!   is held (not copied) until written, which is what lets an in-flight
-//!   permit travel inside the response bytes.
+//!   permit travel inside the response bytes. That holds over TLS as well:
+//!   the TLS stream takes vectored writes, and the TLS library keeps an
+//!   encrypted copy of 64 KiB of a body at the most, never of all of it.
 //! - The buffer that a connection reads into is held to the size of the
 //!   largest request head, so what a connection takes besides its blob
 //!   bytes is small and is counted (`config::CONNECTION_MEMORY_BYTES`).
@@ -18,7 +28,14 @@
 //! - At shutdown a connection that has sent nothing is closed at once, and
 //!   one that has begun a request is given the time to finish it.
 
-use std::{future::Future, io, net::SocketAddr, pin::pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{Router, extract::ConnectInfo, middleware::AddExtension};
 use hyper::{
@@ -31,14 +48,16 @@ use hyper_util::{
 };
 use rustls::ServerConfig;
 use tokio::{
-    net::TcpListener,
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
 };
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service as _;
 
 use crate::{
-    config::{Config, REQUEST_HEAD_TIMEOUT},
+    config::{Config, METRICS_CONNECTIONS, REDIRECT_CONNECTIONS, REQUEST_HEAD_TIMEOUT},
+    limits::{ClientCounters, CounterGuard, TrustedProxies},
     telemetry::{self, ConnectionFailure},
 };
 
@@ -59,6 +78,11 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// before it asks again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// How long a connection of those two listeners may take once its request
+/// head has arrived. Neither reads a request body, and what they answer is
+/// a redirect of a few bytes or one page of metrics.
+const SMALL_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Per-listener limits. All of them are hard bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -70,7 +94,8 @@ pub struct Limits {
     pub request_head: Duration,
     /// Maximum size of the request head.
     pub max_header_bytes: usize,
-    /// Maximum lifetime of a connection (head + request + response).
+    /// Maximum time for everything that follows the TLS handshake, if there
+    /// is one (head + request + response).
     pub connection_total: Duration,
     /// How long shutdown waits for in-flight exchanges.
     pub drain: Duration,
@@ -85,6 +110,32 @@ impl Limits {
             request_head: REQUEST_HEAD_TIMEOUT,
             max_header_bytes: MAX_HEADER_BYTES,
             connection_total: config.connection_deadline(),
+            drain: DRAIN_TIMEOUT,
+        }
+    }
+
+    /// The limits of the listener that redirects to HTTPS. How many
+    /// connections it may have, and how many the listener for the metrics,
+    /// is written down in `config.rs`, where the memory ceiling counts them.
+    pub fn redirect() -> Self {
+        Self::small_answers(REDIRECT_CONNECTIONS)
+    }
+
+    /// The limits of the listener that the metrics are read from.
+    pub fn metrics() -> Self {
+        Self::small_answers(METRICS_CONNECTIONS)
+    }
+
+    /// The limits of a listener with few connections and short exchanges:
+    /// the head has the time and the size that it has everywhere, and the
+    /// connection as a whole not much more.
+    fn small_answers(max_connections: usize) -> Self {
+        Self {
+            max_connections,
+            tls_handshake: TLS_HANDSHAKE_TIMEOUT,
+            request_head: REQUEST_HEAD_TIMEOUT,
+            max_header_bytes: MAX_HEADER_BYTES,
+            connection_total: REQUEST_HEAD_TIMEOUT.saturating_add(SMALL_ANSWER_TIMEOUT),
             drain: DRAIN_TIMEOUT,
         }
     }
@@ -109,6 +160,30 @@ impl Limits {
 /// The current TLS configuration; replaced atomically on certificate reload.
 pub type TlsConfig = watch::Receiver<Arc<ServerConfig>>;
 
+/// The cap on the connections that one client may have open at once, for
+/// the listener that clients reach ([`serve_with_client_cap`]).
+pub struct ClientCap {
+    /// Whose connections are not a client's own. A proxy carries the
+    /// requests of many clients, so its connections are not counted against
+    /// it here: the application counts the clients that it names, request
+    /// by request (`app.rs`). With `none` nobody can be told apart, and
+    /// nobody is counted.
+    pub proxies: TrustedProxies,
+    /// How many connections each client has open. The application counts
+    /// with the same instance, so that a client is held to one number
+    /// however its requests arrive.
+    pub connections: Arc<ClientCounters>,
+}
+
+impl ClientCap {
+    /// The slot of a connection from `peer`, or `None` if the client has as
+    /// many connections as one client may have. A peer that is not counted
+    /// gets a slot that holds nothing.
+    fn admit(&self, peer: IpAddr) -> Option<CounterGuard> {
+        self.connections.try_acquire(self.proxies.peer_client(peer))
+    }
+}
+
 /// The application as one connection is served it: every request carries
 /// the address of the connection's peer.
 type Application = TowerToHyperService<AddExtension<Router, ConnectInfo<SocketAddr>>>;
@@ -130,6 +205,7 @@ fn is_about_one_connection(error: &io::Error) -> bool {
 /// Whether `accept` is failing at the moment. A run of failures is one
 /// episode: it is waited out, and it gets one log line, not one for every
 /// attempt. An episode ends with the next connection that is accepted.
+/// Every listener has its own.
 #[derive(Debug, Default)]
 struct Accepting {
     failing: bool,
@@ -173,7 +249,9 @@ fn protocol(limits: &Limits) -> http1::Builder {
         // delivered. With `true` a client that has left would go unnoticed
         // until its answer could not be written. The price is that a client
         // which sends a request and then closes its sending side gets no
-        // answer. Browsers, proxies and the reference client do not do that.
+        // answer. Browsers, proxies and the reference client do not do that,
+        // and over TLS 1.2 no client can: there, closing one side closes
+        // both.
         .half_close(false)
         .writev(true);
     http
@@ -224,15 +302,110 @@ where
     connection.await
 }
 
+/// The HTTP exchange of one connection, within the time that it may take
+/// in all. A connection that is not done by then is cut: dropping it closes
+/// the socket. Returns how the connection failed, if it did.
+async fn exchange<I>(
+    http: &http1::Builder,
+    io: I,
+    application: Application,
+    closing: watch::Receiver<bool>,
+    limits: &Limits,
+) -> Option<ConnectionFailure>
+where
+    I: Read + Write + Unpin,
+{
+    let conversation = converse(http, io, application, closing);
+    match tokio::time::timeout(limits.connection_total, conversation).await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(failure_of(&error)),
+        Err(_) => Some(ConnectionFailure::Deadline),
+    }
+}
+
+/// Everything that happens on one connection once it is accepted: the TLS
+/// handshake, if the listener has TLS, and then the HTTP exchange. Returns
+/// how the connection failed, if it did.
+///
+/// The handshake has its own time, and the time of the exchange begins when
+/// the handshake is done. One clock for both would let a client that
+/// dawdles through its handshake cut into the time of its own upload, and
+/// the handshake needs the shorter leash anyway: until it is done, the
+/// client has shown nothing for the connection that it holds.
+async fn connection<S>(
+    stream: S,
+    tls: Option<Arc<ServerConfig>>,
+    http: &http1::Builder,
+    application: Application,
+    mut closing: watch::Receiver<bool>,
+    limits: &Limits,
+) -> Option<ConnectionFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(config) = tls else {
+        return exchange(http, TokioIo::new(stream), application, closing, limits).await;
+    };
+    let handshake = TlsAcceptor::from(config).accept(stream);
+    let stream = tokio::select! {
+        // The handshake first, as in `converse`: one that is done when
+        // shutdown begins is a connection like any other.
+        biased;
+        done = tokio::time::timeout(limits.tls_handshake, handshake) => match done {
+            Ok(Ok(stream)) => stream,
+            // Why it failed is not asked. The error of a handshake quotes
+            // what the client sent, and no kind of it would be acted on.
+            Ok(Err(_)) => return Some(ConnectionFailure::TlsHandshake),
+            Err(_) => return Some(ConnectionFailure::TlsHandshakeTimeout),
+        },
+        // Shutdown has begun. A connection that is still in its handshake
+        // has begun no request, so it is closed, and that is no failure.
+        _ = closing.wait_for(|closing| *closing) => return None,
+    };
+    exchange(http, TokioIo::new(stream), application, closing, limits).await
+}
+
 /// Serve `app` on `listener` until `shutdown` resolves, then drain: the
 /// listener is closed, and the requests in progress get `limits.drain` to
 /// finish.
 ///
-/// `tls` is `None` for plain HTTP (behind a TLS-terminating proxy, or loopback).
+/// `tls` is `None` for plain HTTP (behind a TLS-terminating proxy, or
+/// loopback). With TLS, every connection is served with the configuration
+/// that is current when it is accepted.
+///
+/// This is the form for a listener that does not cap its clients one by
+/// one: `limits.max_connections` is its only bound on connections.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
     tls: Option<TlsConfig>,
+    limits: Limits,
+    shutdown: impl Future<Output = ()>,
+) {
+    accept(listener, app, tls, None, limits, shutdown).await;
+}
+
+/// [`serve`] for the listener that clients reach: on top of `limits`, no
+/// client has more connections open than one client may have. A connection
+/// beyond that is closed as soon as it is accepted, with nothing written to
+/// it, and counted as rejected.
+pub async fn serve_with_client_cap(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<TlsConfig>,
+    clients: ClientCap,
+    limits: Limits,
+    shutdown: impl Future<Output = ()>,
+) {
+    accept(listener, app, tls, Some(clients), limits, shutdown).await;
+}
+
+/// The accept loop of one listener.
+async fn accept(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<TlsConfig>,
+    clients: Option<ClientCap>,
     limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -269,6 +442,43 @@ pub async fn serve(
         };
         let _ = tcp.set_nodelay(true);
 
+        // `None` on a listener without the cap.
+        let slot = match &clients {
+            None => None,
+            Some(cap) => {
+                let Some(slot) = cap.admit(peer.ip()) else {
+                    // The client has as many connections as one client may
+                    // have. This one ends here: the socket is dropped, which
+                    // closes it, and the permit goes back with it. Nothing
+                    // was read and nothing is written, so turning a client
+                    // away costs next to nothing, however often it comes.
+                    telemetry::metrics().connection_rejected();
+                    continue;
+                };
+                Some(slot)
+            }
+        };
+
+        // The runtime takes a socket that it has just accepted to be
+        // readable, and reads it before the system has said anything about
+        // it. But what the system says is also how a client is seen to have
+        // closed its sending side, and hyper takes a client for gone only if
+        // that was seen. A request that is in its connection already when
+        // the connection is accepted, as it is whenever a connection had to
+        // wait for a place, would be served although its client has left by
+        // then, and a reveal that is served to nobody uses up a read. So the
+        // socket is registered anew: its first read then waits for the
+        // system's word, which tells both.
+        let tcp = match tcp.into_std().and_then(TcpStream::from_std) {
+            Ok(tcp) => tcp,
+            // The runtime could not take the socket, which is this
+            // process's trouble like an `accept` that fails.
+            Err(error) => {
+                accepting.failed(&error).await;
+                continue;
+            }
+        };
+
         let application = match make.call(peer).await {
             Ok(service) => TowerToHyperService::new(service),
             Err(never) => match never {},
@@ -278,34 +488,17 @@ pub async fn serve(
         let closing = closing.subscribe();
 
         tokio::spawn(async move {
+            // What a connection holds until it ends, however it ends: its
+            // place among the listener's connections, its count in the
+            // gauge, and its place among its client's. They are given back
+            // in the reverse of this order. So when every permit is back,
+            // the gauge is back as well, and when the gauge shows that a
+            // connection has gone, its client can have another.
             let _permit = permit;
-            // Declared after the permit and therefore dropped before it:
-            // when every permit is back, the gauge is back as well.
             let _open = telemetry::metrics().connection_opened();
-            let exchange = async {
-                match tls_config {
-                    None => converse(&http, TokioIo::new(tcp), application, closing).await,
-                    Some(config) => {
-                        let handshake = TlsAcceptor::from(config).accept(tcp);
-                        if let Ok(Ok(stream)) =
-                            tokio::time::timeout(limits.tls_handshake, handshake).await
-                        {
-                            converse(&http, TokioIo::new(stream), application, closing).await
-                        } else {
-                            // No HTTP was spoken, so there is no kind of
-                            // HTTP failure to count this under.
-                            Ok(())
-                        }
-                    }
-                }
-            };
-            // One total deadline per connection; dropping the future closes the socket.
-            let failure = match tokio::time::timeout(limits.connection_total, exchange).await {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(failure_of(&error)),
-                Err(_) => Some(ConnectionFailure::Deadline),
-            };
-            if let Some(failure) = failure {
+            let _slot = slot;
+            let ended = connection(tcp, tls_config, &http, application, closing, &limits);
+            if let Some(failure) = ended.await {
                 telemetry::metrics().connection_failed(failure);
             }
         });
@@ -322,22 +515,31 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
 
     use axum::{extract::Request, routing::post};
     use http_body_util::BodyExt as _;
+    use rustls::{
+        ClientConfig, RootCertStore,
+        pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    };
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream},
         net::TcpStream,
-        sync::{Mutex, oneshot},
+        sync::oneshot,
         task::JoinHandle,
         time::Instant,
     };
+    use tokio_rustls::TlsConnector;
 
     use super::*;
     use crate::{
         app::{AppState, router},
         config::CONNECTION_MEMORY_BYTES,
+        limits::Cidr,
         store::{MemoryStore, Store},
     };
 
@@ -388,7 +590,24 @@ mod tests {
     /// The connection gauge and the failure counters belong to the process.
     /// The tests that open connections through [`serve`] compare them
     /// exactly, so they take turns.
-    static SERVING: Mutex<()> = Mutex::const_new(());
+    static SERVING: Mutex<()> = Mutex::new(());
+
+    /// Runs `test` when it is its turn, on a runtime of one thread.
+    ///
+    /// The turn is given up after the runtime has ended, and with the
+    /// runtime every connection that the test left open: also those of a
+    /// test that failed. So no test finds the gauge moved by the one before
+    /// it, and a test that fails does not make the next one fail.
+    fn in_turn(test: impl Future<Output = ()>) {
+        // A test that failed while it had its turn is no reason for the
+        // others to fail.
+        let _turn = SERVING.lock().unwrap_or_else(PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test);
+    }
 
     /// A listener on a loopback port that the system picks.
     struct Listening {
@@ -397,13 +616,54 @@ mod tests {
         serving: JoinHandle<()>,
     }
 
+    /// A listener of these tests waits at shutdown for as long as a
+    /// connection is open, and not for the twenty seconds of the service: a
+    /// connection that never gave back its place among the listener's
+    /// connections would otherwise go unnoticed, for the price of a test
+    /// that takes twenty seconds longer.
+    fn without_giving_up(limits: Limits) -> Limits {
+        Limits {
+            drain: NEVER,
+            ..limits
+        }
+    }
+
     async fn listen(app: Router, limits: Limits) -> Listening {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
+        let limits = without_giving_up(limits);
         let serving = tokio::spawn(serve(listener, app, None, limits, async move {
             let _ = stopped.await;
         }));
+        Listening {
+            address,
+            stop,
+            serving,
+        }
+    }
+
+    /// The same, for the listener that clients reach: its peers are capped
+    /// one by one, unless `proxies` says that they are no clients.
+    async fn listen_to_clients(limits: Limits, proxies: TrustedProxies) -> Listening {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let clients = ClientCap {
+            proxies,
+            connections: Arc::new(ClientCounters::connections()),
+        };
+        let stopped = async move {
+            let _ = stopped.await;
+        };
+        let serving = tokio::spawn(serve_with_client_cap(
+            listener,
+            application(),
+            None,
+            clients,
+            without_giving_up(limits),
+            stopped,
+        ));
         Listening {
             address,
             stop,
@@ -457,6 +717,25 @@ mod tests {
         assert_eq!(limits.connection_total, Duration::from_millis(85_001));
     }
 
+    /// The two listeners beside the application's have few connections and
+    /// short ones, and nothing that an operator sets changes that. A head
+    /// has the time and the size that it has on every listener.
+    #[test]
+    fn the_listeners_for_redirects_and_metrics_have_small_limits_of_their_own() {
+        for (limits, connections) in [(Limits::redirect(), 64), (Limits::metrics(), 16)] {
+            assert_eq!(limits.max_connections, connections);
+            assert_eq!(limits.request_head, Duration::from_secs(10));
+            assert_eq!(limits.max_header_bytes, 16 * 1024);
+            assert_eq!(limits.read_buffer_bytes(), 16 * 1024);
+            // The head, and ten seconds for an answer of a few kilobytes.
+            assert_eq!(limits.connection_total, Duration::from_secs(20));
+            // The time for the head is the shorter one, so a head that does
+            // not arrive is counted as that.
+            assert!(limits.request_head < limits.connection_total);
+            assert_eq!(limits.drain, Duration::from_secs(20));
+        }
+    }
+
     #[test]
     fn the_read_buffer_is_bounded_by_the_largest_head() {
         let limits = Limits::from_config(&settings(&[]));
@@ -477,19 +756,63 @@ mod tests {
         }
     }
 
+    /// What the TLS library holds of a record that it has read: the record
+    /// with its header, which is also the most that one read decrypts.
+    const LARGEST_RECORD_BYTES: u64 = 16_384 + 2048 + 5;
+
+    /// How far the TLS library lets the buffer grow that it reads records
+    /// into: to the size of the largest handshake message that it takes,
+    /// while the pieces of such a message are put together. A client can
+    /// send one in pieces at any time, also in the middle of its upload.
+    const ARRIVED_RECORDS_BYTES: u64 = 64 * 1024;
+
+    /// How much of what a connection is given to send the TLS library
+    /// encrypts ahead: its own bound, which nothing here raises.
+    const ENCRYPTED_AHEAD_BYTES: u64 = 64 * 1024;
+
+    /// What is counted for the headers and the checksums of the records
+    /// that are waiting to be sent: 29 bytes for each at the most, and a
+    /// body that is sent without a pause is cut into records of 16 KiB.
+    const RECORD_HEADERS_BYTES: u64 = 1024;
+
     /// The memory ceiling that an operator is shown counts every connection
-    /// with `CONNECTION_MEMORY_BYTES`. The arithmetic is at that constant:
-    /// four read buffers at once, each below twice the bound that hyper is
-    /// given and rounded up by a quarter at the most, and 32 KiB for
-    /// everything else. Whoever lets the read buffer grow further has to do
-    /// it again, there and here.
+    /// with `CONNECTION_MEMORY_BYTES`. The arithmetic is at that constant,
+    /// and is done here a second time. A read buffer of the HTTP library is
+    /// below twice the bound that hyper is given, and every buffer may be
+    /// rounded up by a quarter. A connection has four read buffers while a
+    /// body arrives, and what is encrypted ahead while a blob is sent,
+    /// never both: so there are two cases, and each has to fit. Whoever
+    /// lets a buffer grow further has to do the sums again, there and here.
     #[test]
     fn the_allowance_for_a_connection_covers_its_buffers() {
         let limits = Limits::from_config(&settings(&[]));
-        let largest_buffer = 2 * u64::try_from(limits.read_buffer_bytes()).unwrap();
-        let worst_case = 4 * (largest_buffer + largest_buffer / 4) + 32 * 1024;
-        assert_eq!(worst_case, 192 * 1024);
-        assert!(worst_case <= CONNECTION_MEMORY_BYTES);
+        let rounded_up = |bytes: u64| bytes + bytes / 4;
+        let read_buffer = rounded_up(2 * u64::try_from(limits.read_buffer_bytes()).unwrap());
+        assert_eq!(read_buffer, 40 * 1024);
+        // The buffer for the response head, the parsed headers, the futures
+        // of the request; and the keys and the state of a TLS connection.
+        let (rest_of_http, state_of_tls) = (32 * 1024, 16 * 1024);
+        // What the TLS library holds of what a client sends, at any time:
+        // the records that have arrived, and what one read decrypted.
+        let arrived = ARRIVED_RECORDS_BYTES + LARGEST_RECORD_BYTES;
+
+        // A body arrives.
+        let without_tls = 4 * read_buffer + rest_of_http;
+        assert_eq!(without_tls, 192 * 1024);
+        let a_body_arrives = without_tls + rounded_up(arrived) + state_of_tls;
+        assert_eq!(a_body_arrives, 317_958);
+
+        // A blob is sent. The request is done with: one read buffer that it
+        // arrived in, and one for what its client sends after it.
+        let without_tls = 2 * read_buffer + rest_of_http;
+        assert_eq!(without_tls, 112 * 1024);
+        let sent_ahead = ENCRYPTED_AHEAD_BYTES + RECORD_HEADERS_BYTES;
+        let a_blob_is_sent = without_tls + rounded_up(arrived + sent_ahead) + state_of_tls;
+        assert_eq!(a_blob_is_sent, 319_238);
+
+        assert_eq!(CONNECTION_MEMORY_BYTES, 384 * 1024);
+        assert!(a_body_arrives <= CONNECTION_MEMORY_BYTES);
+        assert!(a_blob_is_sent <= CONNECTION_MEMORY_BYTES);
     }
 
     // ----- accept errors -----
@@ -646,18 +969,23 @@ mod tests {
         }
     }
 
+    /// The application as the loop hands it to one connection.
+    async fn connected() -> Application {
+        let peer: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+        let mut make = application().into_make_service_with_connect_info::<SocketAddr>();
+        match make.call(peer).await {
+            Ok(service) => TowerToHyperService::new(service),
+            Err(never) => match never {},
+        }
+    }
+
     /// Serves one connection of `limits` over a pipe, to a client that has
     /// already sent `sent`.
     async fn piped(limits: Limits, sent: &[u8]) -> Piped {
         // Room for everything a test sends before the server reads.
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         client.write_all(sent).await.unwrap();
-        let peer: SocketAddr = "203.0.113.7:40000".parse().unwrap();
-        let mut make = application().into_make_service_with_connect_info::<SocketAddr>();
-        let application = match make.call(peer).await {
-            Ok(service) => TowerToHyperService::new(service),
-            Err(never) => match never {},
-        };
+        let application = connected().await;
         let (closing, closed) = watch::channel(false);
         let served = tokio::spawn(async move {
             let http = protocol(&limits);
@@ -848,6 +1176,398 @@ mod tests {
         assert_eq!(started.elapsed(), limits.request_head);
     }
 
+    // ----- one connection with TLS, over a pipe within this process -----
+
+    /// A certificate for `localhost` that a test makes for itself, in
+    /// memory: what a listener serves with it, and a client that trusts it
+    /// and nothing else.
+    struct Identity {
+        served: Arc<ServerConfig>,
+        certificate: CertificateDer<'static>,
+    }
+
+    impl Identity {
+        fn new() -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut served = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate.der().clone()], key)
+                .unwrap();
+            served.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Self {
+                served: Arc::new(served),
+                certificate: certificate.der().clone(),
+            }
+        }
+
+        /// A client that trusts this certificate and offers `protocols`.
+        fn client(&self, protocols: &[&str]) -> TlsConnector {
+            let mut trusted = RootCertStore::empty();
+            trusted.add(self.certificate.clone()).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut config = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(trusted)
+                .with_no_client_auth();
+            config.alpn_protocols = protocols
+                .iter()
+                .map(|protocol| protocol.as_bytes().to_vec())
+                .collect();
+            TlsConnector::from(Arc::new(config))
+        }
+    }
+
+    type Encrypted = tokio_rustls::client::TlsStream<DuplexStream>;
+
+    /// One connection of a listener with TLS, from the moment it is
+    /// accepted, with the test at the other end of a pipe. As with
+    /// [`Piped`], nothing here counts or logs.
+    struct Secured {
+        client: DuplexStream,
+        closing: watch::Sender<bool>,
+        served: JoinHandle<Option<ConnectionFailure>>,
+    }
+
+    impl Secured {
+        /// The connection of a listener that serves with `identity`, to a
+        /// client that has sent nothing yet.
+        async fn accepted(limits: Limits, identity: &Identity) -> Self {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let config = Arc::clone(&identity.served);
+            let application = connected().await;
+            let (closing, closed) = watch::channel(false);
+            let served = tokio::spawn(async move {
+                let http = protocol(&limits);
+                connection(server, Some(config), &http, application, closed, &limits).await
+            });
+            Self {
+                client,
+                closing,
+                served,
+            }
+        }
+
+        /// How the connection is counted, once the server has ended it.
+        async fn ended(self) -> Option<ConnectionFailure> {
+            let Self {
+                client,
+                closing,
+                served,
+            } = self;
+            let ended = tokio::time::timeout(PATIENCE, served)
+                .await
+                .expect("the server ends the connection")
+                .unwrap();
+            // Kept until here: neither a client that left nor a loop that
+            // is gone has ended it.
+            drop((client, closing));
+            ended
+        }
+    }
+
+    /// Completes the handshake of `client` as the client that it is.
+    async fn handshake(client: &TlsConnector, pipe: DuplexStream) -> io::Result<Encrypted> {
+        let name = ServerName::try_from("localhost").unwrap();
+        client.connect(name, pipe).await
+    }
+
+    /// What the server sent up to the end of the connection, as the client
+    /// decrypts it. An error is a connection that was cut.
+    async fn answer(stream: &mut Encrypted) -> String {
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        let answer = String::from_utf8(answer).unwrap();
+        answer.lines().next().unwrap_or_default().to_owned()
+    }
+
+    /// The allowance for a connection, and the budget for blobs in flight,
+    /// rest on two bounds of the TLS library as it is built into this
+    /// service: of a body that is handed to it, it encrypts 64 KiB ahead
+    /// and takes no more until that is sent, and of what a client sends, it
+    /// decrypts what one read brought and reads no more until that is
+    /// taken. A version of the library that held more would have to be
+    /// counted, or held back.
+    #[tokio::test]
+    async fn the_tls_library_holds_no_more_of_a_body_than_the_allowance_counts() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWrite};
+
+        let identity = Identity::new();
+        let client = identity.client(&["http/1.1"]);
+        // Both ends of a connection over a pipe that takes `room` bytes.
+        let connect = async |room: usize| {
+            let (near, far) = tokio::io::duplex(room);
+            let accepting = TlsAcceptor::from(Arc::clone(&identity.served)).accept(far);
+            let (server, client) = tokio::join!(accepting, handshake(&client, near));
+            (server.unwrap(), client.unwrap())
+        };
+
+        // A pipe that takes next to nothing: what the server writes stays
+        // with the server.
+        let (mut server, _client) = connect(1024).await;
+
+        // A megabyte in one buffer, handed over the way hyper hands a blob
+        // over, to a client that reads nothing.
+        assert!(server.is_write_vectored());
+        let body = vec![0x5a_u8; 1024 * 1024];
+        let offer = |server: &mut tokio_rustls::server::TlsStream<DuplexStream>| {
+            let buffers = [io::IoSlice::new(&body)];
+            let mut taken = None;
+            let mut server = std::pin::Pin::new(server);
+            let waker = std::task::Waker::noop();
+            let mut context = std::task::Context::from_waker(waker);
+            if let std::task::Poll::Ready(written) =
+                server.as_mut().poll_write_vectored(&mut context, &buffers)
+            {
+                taken = Some(written.unwrap());
+            }
+            taken
+        };
+        // It is offered until no more of it is taken: about 64 KiB, and
+        // what little the pipe took in the meantime.
+        let mut taken = 0;
+        let mut offers = 0;
+        while let Some(more) = offer(&mut server) {
+            taken += u64::try_from(more).unwrap();
+            offers += 1;
+            assert!(offers < 64, "the body is taken without an end");
+        }
+        assert!(taken > ENCRYPTED_AHEAD_BYTES - 2048, "{taken}");
+        assert!(taken < ENCRYPTED_AHEAD_BYTES + 2048, "{taken}");
+        let unsent = server.get_mut().1.process_new_packets().unwrap();
+        let unsent = u64::try_from(unsent.tls_bytes_to_write()).unwrap();
+        assert!(unsent >= ENCRYPTED_AHEAD_BYTES, "{unsent}");
+        assert!(
+            unsent <= ENCRYPTED_AHEAD_BYTES + RECORD_HEADERS_BYTES,
+            "{unsent}"
+        );
+
+        // The other direction, on a pipe that takes all that the client
+        // sends: a megabyte, of which the server asks for the first piece
+        // and takes none.
+        let (mut server, mut client) = connect(2 * 1024 * 1024).await;
+        client.write_all(&body).await.unwrap();
+        client.flush().await.unwrap();
+        for _ in 0..3 {
+            let piece = server.fill_buf().await.unwrap().len();
+            assert!(piece > 0);
+            let waiting = server.get_mut().1.process_new_packets().unwrap();
+            let waiting = u64::try_from(waiting.plaintext_bytes_to_read()).unwrap();
+            assert!(waiting >= u64::try_from(piece).unwrap());
+            assert!(waiting <= LARGEST_RECORD_BYTES, "{waiting}");
+        }
+    }
+
+    /// A handshake that fails and one that is not done in time are told
+    /// apart, and that is all that is asked of either.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_handshake_that_fails_or_is_not_done_in_time_is_counted_as_such() {
+        use ConnectionFailure::{TlsHandshake, TlsHandshakeTimeout};
+        let limits = default_limits();
+        let identity = Identity::new();
+        let started = Instant::now();
+
+        // A client that speaks no TLS: a request in plain HTTP.
+        let mut connection = Secured::accepted(limits, &identity).await;
+        connection.client.write_all(HEALTH_CHECK).await.unwrap();
+        assert_eq!(connection.ended().await, Some(TlsHandshake));
+
+        // A client that only opens the port and closes it again.
+        let Secured {
+            client,
+            closing: _closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+        drop(client);
+        assert_eq!(served.await.unwrap(), Some(TlsHandshake));
+
+        // A client that trusts another certificate, and one that speaks
+        // nothing but HTTP/2: each gives the handshake up, or is refused.
+        let stranger = Identity::new();
+        for client in [stranger.client(&["http/1.1"]), identity.client(&["h2"])] {
+            let Secured {
+                client: pipe,
+                closing: _closing,
+                served,
+            } = Secured::accepted(limits, &identity).await;
+            assert!(handshake(&client, pipe).await.is_err());
+            assert_eq!(served.await.unwrap(), Some(TlsHandshake));
+        }
+        // None of them took any time.
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // A client that says nothing, and one that begins a handshake and
+        // does not go on with it: each is cut when the time of a handshake
+        // is over, and no later.
+        let record_begun: &[u8] = &[0x16, 0x03, 0x01, 0x00, 0xf0, 0x01, 0x00];
+        for sent in [&b""[..], record_begun] {
+            let started = Instant::now();
+            let mut connection = Secured::accepted(limits, &identity).await;
+            connection.client.write_all(sent).await.unwrap();
+            assert_eq!(connection.ended().await, Some(TlsHandshakeTimeout));
+            assert_eq!(started.elapsed(), limits.tls_handshake);
+            assert_eq!(limits.tls_handshake, Duration::from_secs(10));
+        }
+    }
+
+    /// Over TLS a request is served as it is without, and what hyper makes
+    /// of a connection is counted as it is without.
+    #[tokio::test(start_paused = true)]
+    async fn over_tls_a_request_is_served_and_a_failure_is_told_by_its_kind() {
+        let limits = default_limits();
+        let identity = Identity::new();
+        let client = identity.client(&["http/1.1"]);
+        let started = Instant::now();
+
+        let Secured {
+            client: pipe,
+            closing: _closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+        let mut stream = handshake(&client, pipe).await.unwrap();
+        stream.write_all(HEALTH_CHECK).await.unwrap();
+        assert_eq!(answer(&mut stream).await, "HTTP/1.1 200 OK");
+        assert_eq!(served.await.unwrap(), None);
+
+        // What is no HTTP is answered by hyper, inside the TLS connection.
+        let Secured {
+            client: pipe,
+            closing: _closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+        let mut stream = handshake(&client, pipe).await.unwrap();
+        stream.write_all(b"GARBAGE\r\n\r\n").await.unwrap();
+        assert_eq!(answer(&mut stream).await, "HTTP/1.1 400 Bad Request");
+        assert_eq!(served.await.unwrap(), Some(ConnectionFailure::Malformed));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // A head that does not arrive has the time of a head, which begins
+        // when the handshake is done.
+        let Secured {
+            client: pipe,
+            closing: _closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut stream = handshake(&client, pipe).await.unwrap();
+        let handshake_done = Instant::now();
+        stream.write_all(b"GET /healthz HT").await.unwrap();
+        assert_eq!(answer(&mut stream).await, "");
+        assert_eq!(served.await.unwrap(), Some(ConnectionFailure::HeadTimeout));
+        assert_eq!(handshake_done.elapsed(), limits.request_head);
+    }
+
+    /// The handshake has its own time. The time that the connection may
+    /// take in all is for what follows, and begins when the handshake is
+    /// done.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_of_a_connection_begins_when_its_tls_handshake_is_done() {
+        let limits = Limits {
+            request_head: NEVER,
+            connection_total: Duration::from_secs(5),
+            ..default_limits()
+        };
+        let identity = Identity::new();
+        let started = Instant::now();
+        let Secured {
+            client: pipe,
+            closing: _closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+
+        // The client takes longer over its handshake than the whole
+        // exchange may take, and less long than a handshake may.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(Duration::from_secs(7) > limits.connection_total);
+        assert!(Duration::from_secs(7) < limits.tls_handshake);
+        let mut stream = handshake(&identity.client(&["http/1.1"]), pipe)
+            .await
+            .expect("the handshake is not cut short by the time of the exchange");
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+
+        // Half a head, and then nothing. With a head timeout of an hour,
+        // only the deadline of the connection ends this.
+        stream.write_all(b"GET /healthz HT").await.unwrap();
+        let ended = tokio::time::timeout(PATIENCE, served)
+            .await
+            .expect("a connection has a deadline")
+            .unwrap();
+        assert_eq!(ended, Some(ConnectionFailure::Deadline));
+        assert_eq!(started.elapsed(), Duration::from_secs(7 + 5));
+        assert_eq!(answer(&mut stream).await, "");
+    }
+
+    /// Shutdown waits for requests. A connection that is still in its
+    /// handshake has begun none, and one whose handshake is done is treated
+    /// like any connection without TLS.
+    #[tokio::test(start_paused = true)]
+    async fn at_shutdown_a_connection_in_its_tls_handshake_is_closed_at_once() {
+        let limits = default_limits();
+        let identity = Identity::new();
+        let client = identity.client(&["http/1.1"]);
+        let started = Instant::now();
+
+        // Nothing sent, and the first bytes of a handshake sent: closed,
+        // without a word and without a failure to count.
+        let record_begun: &[u8] = &[0x16, 0x03, 0x01, 0x00, 0xf0, 0x01, 0x00];
+        for sent in [&b""[..], record_begun] {
+            let mut connection = Secured::accepted(limits, &identity).await;
+            connection.client.write_all(sent).await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(!connection.served.is_finished());
+            connection.closing.send(true).unwrap();
+            let Secured {
+                mut client,
+                closing: _closing,
+                served,
+            } = connection;
+            assert_eq!(served.await.unwrap(), None);
+            let mut sent_back = Vec::new();
+            let _ = client.read_to_end(&mut sent_back).await;
+            assert_eq!(sent_back, b"");
+        }
+
+        // The handshake is done and no request has begun: closed as well.
+        let Secured {
+            client: pipe,
+            closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+        let mut stream = handshake(&client, pipe).await.unwrap();
+        closing.send(true).unwrap();
+        assert_eq!(served.await.unwrap(), None);
+        assert_eq!(answer(&mut stream).await, "");
+
+        // The handshake is done and a request has begun: it is finished
+        // and answered.
+        let (half, rest) = HEALTH_CHECK.split_at(9);
+        let Secured {
+            client: pipe,
+            closing,
+            served,
+        } = Secured::accepted(limits, &identity).await;
+        let mut stream = handshake(&client, pipe).await.unwrap();
+        stream.write_all(half).await.unwrap();
+        tokio::task::yield_now().await;
+        closing.send(true).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!served.is_finished());
+        stream.write_all(rest).await.unwrap();
+        assert_eq!(answer(&mut stream).await, "HTTP/1.1 200 OK");
+        assert_eq!(served.await.unwrap(), None);
+
+        // None of that waited for a timeout.
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
     // ----- a listener, on a socket -----
 
     /// One listener from its first connection to its last: a request is
@@ -855,144 +1575,253 @@ mod tests {
     /// request and is counted while it is open, and at shutdown the listener
     /// closes at once, the connections that have no request are closed, and
     /// the request in progress is still finished.
-    #[tokio::test]
-    async fn a_listener_serves_counts_and_drains() {
-        let _turn = SERVING.lock().await;
-        let limits = Limits {
-            request_head: NEVER,
-            ..default_limits()
-        };
-        let idle = open_connections();
-        let malformed = counted_as("malformed");
-        let listening = listen(application(), limits).await;
-        let address = listening.address;
+    #[test]
+    fn a_listener_serves_counts_and_drains() {
+        in_turn(async {
+            let limits = Limits {
+                request_head: NEVER,
+                ..default_limits()
+            };
+            let idle = open_connections();
+            let malformed = counted_as("malformed");
+            let listening = listen(application(), limits).await;
+            let address = listening.address;
 
-        // An upload that waits to be asked for its body. The server asks
-        // once the handler reads, so from then on a request is in progress.
-        let mut upload = TcpStream::connect(address).await.unwrap();
-        let head = "POST /api/v1/secrets HTTP/1.1\r\nHost: test\r\n\
+            // An upload that waits to be asked for its body. The server asks
+            // once the handler reads, so from then on a request is in progress.
+            let mut upload = TcpStream::connect(address).await.unwrap();
+            let head = "POST /api/v1/secrets HTTP/1.1\r\nHost: test\r\n\
                     Content-Type: application/octet-stream\r\nContent-Length: 64\r\n\
                     Expect: 100-continue\r\n\r\n";
-        upload.write_all(head.as_bytes()).await.unwrap();
-        let mut interim = [0_u8; 25];
-        tokio::time::timeout(PATIENCE, upload.read_exact(&mut interim))
-            .await
-            .expect("the server asks for the body")
-            .unwrap();
-        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
-        assert_eq!(open_connections(), idle + 1);
+            upload.write_all(head.as_bytes()).await.unwrap();
+            let mut interim = [0_u8; 25];
+            tokio::time::timeout(PATIENCE, upload.read_exact(&mut interim))
+                .await
+                .expect("the server asks for the body")
+                .unwrap();
+            assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+            assert_eq!(open_connections(), idle + 1);
 
-        // The application answers 500 to a request without a peer address,
-        // so this answer shows that the loop attached one.
-        let mut probe = TcpStream::connect(address).await.unwrap();
-        probe.write_all(HEALTH_CHECK).await.unwrap();
-        // One request to a connection: the answer says so, and the server
-        // closes after it. With a head timeout of an hour, nothing else
-        // could have ended this read.
-        let answer = read_to_close(&mut probe).await;
-        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
-        assert!(answer.ends_with(b"\r\n\r\nok\n"));
-        let answer = String::from_utf8(answer).unwrap().to_lowercase();
-        assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+            // The application answers 500 to a request without a peer address,
+            // so this answer shows that the loop attached one.
+            let mut probe = TcpStream::connect(address).await.unwrap();
+            probe.write_all(HEALTH_CHECK).await.unwrap();
+            // One request to a connection: the answer says so, and the server
+            // closes after it. With a head timeout of an hour, nothing else
+            // could have ended this read.
+            let answer = read_to_close(&mut probe).await;
+            assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert!(answer.ends_with(b"\r\n\r\nok\n"));
+            let answer = String::from_utf8(answer).unwrap().to_lowercase();
+            assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
 
-        // A request that is no HTTP is answered below the application. It
-        // has no line in the log, and is counted.
-        let mut garbled = TcpStream::connect(address).await.unwrap();
-        garbled.write_all(b"GARBAGE\r\n\r\n").await.unwrap();
-        let answer = read_to_close(&mut garbled).await;
-        assert!(answer.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
-        until("the malformed request is counted", || {
-            counted_as("malformed") == malformed + 1
-        })
-        .await;
+            // A request that is no HTTP is answered below the application. It
+            // has no line in the log, and is counted.
+            let mut garbled = TcpStream::connect(address).await.unwrap();
+            garbled.write_all(b"GARBAGE\r\n\r\n").await.unwrap();
+            let answer = read_to_close(&mut garbled).await;
+            assert!(answer.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+            until("the malformed request is counted", || {
+                counted_as("malformed") == malformed + 1
+            })
+            .await;
 
-        // Two connections that send nothing, as a browser opens them ahead
-        // of time. They are open, and nothing but shutdown will end them.
-        let mut waiting = [
-            TcpStream::connect(address).await.unwrap(),
-            TcpStream::connect(address).await.unwrap(),
-        ];
-        until("the connections are accepted", || {
-            open_connections() == idle + 3
-        })
-        .await;
+            // Two connections that send nothing, as a browser opens them ahead
+            // of time. They are open, and nothing but shutdown will end them.
+            let mut waiting = [
+                TcpStream::connect(address).await.unwrap(),
+                TcpStream::connect(address).await.unwrap(),
+            ];
+            until("the connections are accepted", || {
+                open_connections() == idle + 3
+            })
+            .await;
 
-        // Shutdown: the connections without a request are closed, with
-        // nothing sent on them.
-        listening.stop.send(()).unwrap();
-        for connection in &mut waiting {
-            assert_eq!(read_to_close(connection).await, b"");
-        }
-        // No new connection is taken. A connection that arrived before the
-        // loop saw the signal is never accepted either, so the refusal comes
-        // within a few attempts.
-        let refused = async {
-            loop {
-                match TcpStream::connect(address).await {
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => break,
-                    _ => tokio::time::sleep(Duration::from_millis(5)).await,
-                }
+            // Shutdown: the connections without a request are closed, with
+            // nothing sent on them.
+            listening.stop.send(()).unwrap();
+            for connection in &mut waiting {
+                assert_eq!(read_to_close(connection).await, b"");
             }
-        };
-        tokio::time::timeout(PATIENCE, refused)
-            .await
-            .expect("the listener is closed at shutdown");
+            // No new connection is taken. A connection that arrived before the
+            // loop saw the signal is never accepted either, so the refusal comes
+            // within a few attempts.
+            let refused = async {
+                loop {
+                    match TcpStream::connect(address).await {
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => break,
+                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            };
+            tokio::time::timeout(PATIENCE, refused)
+                .await
+                .expect("the listener is closed at shutdown");
 
-        // The upload is still in progress, and is waited for.
-        assert!(!listening.serving.is_finished());
-        let mut blob = [0xa5_u8; 64];
-        blob[0] = 0x01;
-        upload.write_all(&blob).await.unwrap();
-        let answer = read_to_close(&mut upload).await;
-        assert!(answer.starts_with(b"HTTP/1.1 201 Created\r\n"));
+            // The upload is still in progress, and is waited for.
+            assert!(!listening.serving.is_finished());
+            let mut blob = [0xa5_u8; 64];
+            blob[0] = 0x01;
+            upload.write_all(&blob).await.unwrap();
+            let answer = read_to_close(&mut upload).await;
+            assert!(answer.starts_with(b"HTTP/1.1 201 Created\r\n"));
 
-        tokio::time::timeout(PATIENCE, listening.serving)
-            .await
-            .expect("the loop ends once nothing is in progress")
-            .unwrap();
-        assert_eq!(open_connections(), idle);
-        // None of that was a failure but the one request that was no HTTP.
-        assert_eq!(counted_as("malformed"), malformed + 1);
+            tokio::time::timeout(PATIENCE, listening.serving)
+                .await
+                .expect("the loop ends once nothing is in progress")
+                .unwrap();
+            assert_eq!(open_connections(), idle);
+            // None of that was a failure but the one request that was no HTTP.
+            assert_eq!(counted_as("malformed"), malformed + 1);
+        });
     }
 
     /// A connection has one deadline for everything. When it is reached the
     /// connection is cut, whatever it was doing, and counted.
-    #[tokio::test]
-    async fn a_connection_that_reaches_its_deadline_is_cut_and_counted() {
-        let _turn = SERVING.lock().await;
-        let limits = Limits {
-            request_head: NEVER,
-            connection_total: Duration::from_millis(200),
-            ..default_limits()
-        };
-        let (idle, cut) = (open_connections(), counted_as("deadline"));
-        let listening = listen(application(), limits).await;
+    #[test]
+    fn a_connection_that_reaches_its_deadline_is_cut_and_counted() {
+        in_turn(async {
+            let limits = Limits {
+                request_head: NEVER,
+                connection_total: Duration::from_millis(200),
+                ..default_limits()
+            };
+            let (idle, cut) = (open_connections(), counted_as("deadline"));
+            let listening = listen(application(), limits).await;
 
-        // Half a head, and then nothing: only the deadline can end this,
-        // and it is counted from the moment the connection is taken, which
-        // is no earlier than the moment it is asked for.
-        let started = std::time::Instant::now();
-        let mut slow = TcpStream::connect(listening.address).await.unwrap();
-        slow.write_all(b"GET /healthz HT").await.unwrap();
-        assert_eq!(read_to_close(&mut slow).await, b"");
-        assert!(started.elapsed() >= limits.connection_total);
-        until("the cut is counted", || counted_as("deadline") == cut + 1).await;
-        until("the connection is gone", || open_connections() == idle).await;
+            // Half a head, and then nothing: only the deadline can end this,
+            // and it is counted from the moment the connection is taken, which
+            // is no earlier than the moment it is asked for.
+            let started = std::time::Instant::now();
+            let mut slow = TcpStream::connect(listening.address).await.unwrap();
+            slow.write_all(b"GET /healthz HT").await.unwrap();
+            assert_eq!(read_to_close(&mut slow).await, b"");
+            assert!(started.elapsed() >= limits.connection_total);
+            until("the cut is counted", || counted_as("deadline") == cut + 1).await;
+            until("the connection is gone", || open_connections() == idle).await;
 
-        // A request within the deadline is served as ever.
-        let mut probe = TcpStream::connect(listening.address).await.unwrap();
-        probe.write_all(HEALTH_CHECK).await.unwrap();
-        assert!(
-            read_to_close(&mut probe)
+            // A request within the deadline is served as ever.
+            let mut probe = TcpStream::connect(listening.address).await.unwrap();
+            probe.write_all(HEALTH_CHECK).await.unwrap();
+            assert!(
+                read_to_close(&mut probe)
+                    .await
+                    .starts_with(b"HTTP/1.1 200 OK\r\n")
+            );
+            listening.stop.send(()).unwrap();
+            tokio::time::timeout(PATIENCE, listening.serving)
                 .await
-                .starts_with(b"HTTP/1.1 200 OK\r\n")
-        );
-        listening.stop.send(()).unwrap();
-        tokio::time::timeout(PATIENCE, listening.serving)
-            .await
-            .expect("the loop ends")
-            .unwrap();
-        assert_eq!(counted_as("deadline"), cut + 1);
+                .expect("the loop ends")
+                .unwrap();
+            assert_eq!(counted_as("deadline"), cut + 1);
+        });
+    }
+
+    /// One client may have 64 connections open on the listener that it
+    /// reaches. One more is closed as soon as it is accepted, with nothing
+    /// sent on it, and is served as soon as another has gone.
+    #[test]
+    fn a_client_at_its_cap_is_turned_away_as_soon_as_it_connects() {
+        in_turn(async {
+            const CAP: u64 = 64;
+            // Nothing but the cap closes a connection here for want of a
+            // request.
+            let limits = Limits {
+                request_head: NEVER,
+                ..default_limits()
+            };
+            let idle = open_connections();
+            let rejected = scraped("connections_rejected_total");
+            let listening = listen_to_clients(limits, TrustedProxies::Unset).await;
+            let address = listening.address;
+
+            // As many connections as one client may have. They send nothing,
+            // and stay open.
+            let mut held = Vec::new();
+            for _ in 0..CAP {
+                held.push(TcpStream::connect(address).await.unwrap());
+            }
+            until("the connections are accepted", || {
+                open_connections() == idle + CAP
+            })
+            .await;
+
+            // One more: accepted and closed, without a byte and without a
+            // place among the open ones. It sends nothing itself, so that it is
+            // closed in good order and not reset.
+            for _ in 0..3 {
+                let mut refused = TcpStream::connect(address).await.unwrap();
+                assert_eq!(read_to_close(&mut refused).await, b"");
+            }
+            // Other tests of this process may count at the same time, so this
+            // is a lower bound.
+            assert!(scraped("connections_rejected_total") >= rejected + 3);
+            assert_eq!(open_connections(), idle + CAP);
+
+            // One of them goes, and the next connection is served.
+            drop(held.pop());
+            until("the connection that left is gone", || {
+                open_connections() == idle + CAP - 1
+            })
+            .await;
+            let mut probe = TcpStream::connect(address).await.unwrap();
+            probe.write_all(HEALTH_CHECK).await.unwrap();
+            let answer = read_to_close(&mut probe).await;
+            assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+            drop(held);
+            listening.stop.send(()).unwrap();
+            tokio::time::timeout(PATIENCE, listening.serving)
+                .await
+                .expect("the loop ends")
+                .unwrap();
+            assert_eq!(open_connections(), idle);
+        });
+    }
+
+    /// The connections of a proxy carry the requests of many clients, and
+    /// behind a balancer that names nobody no client can be told from
+    /// another. Neither is capped when it connects, and neither is a
+    /// listener that has no such cap at all.
+    #[test]
+    fn a_proxy_and_a_listener_without_the_cap_are_not_capped_per_client() {
+        in_turn(async {
+            const MORE_THAN_THE_CAP: u64 = 66;
+            let limits = Limits {
+                request_head: NEVER,
+                ..default_limits()
+            };
+            let this_host = TrustedProxies::List(vec![Cidr::parse("127.0.0.0/8").unwrap()]);
+            let listeners = [
+                listen_to_clients(limits, this_host).await,
+                listen_to_clients(limits, TrustedProxies::None).await,
+                listen(application(), limits).await,
+            ];
+            for listening in listeners {
+                let idle = open_connections();
+                let mut held = Vec::new();
+                for _ in 0..MORE_THAN_THE_CAP {
+                    held.push(TcpStream::connect(listening.address).await.unwrap());
+                }
+                until("all of them are accepted and stay open", || {
+                    open_connections() == idle + MORE_THAN_THE_CAP
+                })
+                .await;
+                // And the last of them is served like the first.
+                let mut last = held.pop().unwrap();
+                last.write_all(HEALTH_CHECK).await.unwrap();
+                let answer = read_to_close(&mut last).await;
+                assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+                drop(held);
+                listening.stop.send(()).unwrap();
+                tokio::time::timeout(PATIENCE, listening.serving)
+                    .await
+                    .expect("the loop ends")
+                    .unwrap();
+                assert_eq!(open_connections(), idle);
+            }
+        });
     }
 
     /// The pieces in which a request body reaches a handler are cut from
@@ -1000,51 +1829,53 @@ mod tests {
     /// be: below twice the bound that hyper is given (see
     /// `Limits::read_buffer_bytes`). Without that bound a piece is as large
     /// as hyper's own, which is about 400 KiB.
-    #[tokio::test]
-    async fn no_piece_of_a_request_body_is_larger_than_the_read_buffer() {
-        const BODY_BYTES: usize = 4 * 1024 * 1024;
-        let _turn = SERVING.lock().await;
-        let limits = default_limits();
-        let (largest, total) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let sink = {
-            let (largest, total) = (Arc::clone(&largest), Arc::clone(&total));
-            move |request: Request| {
+    #[test]
+    fn no_piece_of_a_request_body_is_larger_than_the_read_buffer() {
+        in_turn(async {
+            const BODY_BYTES: usize = 4 * 1024 * 1024;
+            let limits = default_limits();
+            let (largest, total) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let sink = {
                 let (largest, total) = (Arc::clone(&largest), Arc::clone(&total));
-                async move {
-                    // The client is given time to fill the socket, so that
-                    // a buffer of any size could be filled in one read.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let mut body = request.into_body();
-                    while let Some(frame) = body.frame().await {
-                        if let Ok(piece) = frame.unwrap().into_data() {
-                            largest.fetch_max(piece.len(), Relaxed);
-                            total.fetch_add(piece.len(), Relaxed);
+                move |request: Request| {
+                    let (largest, total) = (Arc::clone(&largest), Arc::clone(&total));
+                    async move {
+                        // The client is given time to fill the socket, so that
+                        // a buffer of any size could be filled in one read.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let mut body = request.into_body();
+                        while let Some(frame) = body.frame().await {
+                            if let Ok(piece) = frame.unwrap().into_data() {
+                                largest.fetch_max(piece.len(), Relaxed);
+                                total.fetch_add(piece.len(), Relaxed);
+                            }
                         }
+                        "read"
                     }
-                    "read"
                 }
-            }
-        };
-        let listening = listen(Router::new().route("/sink", post(sink)), limits).await;
+            };
+            let listening = listen(Router::new().route("/sink", post(sink)), limits).await;
 
-        let mut client = TcpStream::connect(listening.address).await.unwrap();
-        let head =
-            format!("POST /sink HTTP/1.1\r\nHost: test\r\nContent-Length: {BODY_BYTES}\r\n\r\n");
-        client.write_all(head.as_bytes()).await.unwrap();
-        client.write_all(&vec![0x5a; BODY_BYTES]).await.unwrap();
-        let answer = read_to_close(&mut client).await;
-        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
-        assert!(answer.ends_with(b"\r\n\r\nread"));
+            let mut client = TcpStream::connect(listening.address).await.unwrap();
+            let head = format!(
+                "POST /sink HTTP/1.1\r\nHost: test\r\nContent-Length: {BODY_BYTES}\r\n\r\n"
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(&vec![0x5a; BODY_BYTES]).await.unwrap();
+            let answer = read_to_close(&mut client).await;
+            assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert!(answer.ends_with(b"\r\n\r\nread"));
 
-        assert_eq!(total.load(Relaxed), BODY_BYTES);
-        let largest = largest.load(Relaxed);
-        assert!(largest < 2 * limits.read_buffer_bytes(), "{largest}");
-        // The buffer was put to use, and not merely never filled.
-        assert!(largest > MIN_READ_BUFFER_BYTES, "{largest}");
-        listening.stop.send(()).unwrap();
-        tokio::time::timeout(PATIENCE, listening.serving)
-            .await
-            .expect("the loop ends")
-            .unwrap();
+            assert_eq!(total.load(Relaxed), BODY_BYTES);
+            let largest = largest.load(Relaxed);
+            assert!(largest < 2 * limits.read_buffer_bytes(), "{largest}");
+            // The buffer was put to use, and not merely never filled.
+            assert!(largest > MIN_READ_BUFFER_BYTES, "{largest}");
+            listening.stop.send(()).unwrap();
+            tokio::time::timeout(PATIENCE, listening.serving)
+                .await
+                .expect("the loop ends")
+                .unwrap();
+        });
     }
 }

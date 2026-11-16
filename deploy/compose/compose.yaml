@@ -149,13 +149,13 @@ services:
       - ALL
     security_opt:
       - no-new-privileges
-    # The app's own worst case with the default settings is 576 MiB
-    # (ST_MAX_INFLIGHT_BYTES x 3.5 on the Redis backend, plus 256 KiB for each
+    # The app's own worst case with the default settings is 640 MiB
+    # (ST_MAX_INFLIGHT_BYTES x 3.5 on the Redis backend, plus 384 KiB for each
     # of ST_MAX_CONNECTIONS; "secrets-transfer check" prints it as the memory
     # ceiling). The limit leaves 128 MiB above that for the process itself.
     # No swap and no core dump, so nothing it holds reaches a disk.
-    mem_limit: 704m
-    memswap_limit: 704m
+    mem_limit: 768m
+    memswap_limit: 768m
     ulimits:
       core: 0
       nofile:

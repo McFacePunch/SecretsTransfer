@@ -46,8 +46,9 @@ use hyper::body::Frame;
 use secrets_transfer::{
     app::{AppState, router},
     config::{Config, MEMORY_ITEM_OVERHEAD},
-    server::{Limits, serve},
+    server::{ClientCap, Limits, serve_with_client_cap},
     store::{MemoryStore, Store},
+    telemetry,
     types::SecretId,
 };
 use serde_json::{Value, json};
@@ -3498,6 +3499,313 @@ async fn without_client_addresses_only_the_global_bounds_apply() {
 }
 
 // ---------------------------------------------------------------------------
+// The connections of one client, behind a trusted proxy
+// ---------------------------------------------------------------------------
+//
+// One client may have 64 connections. Where clients connect themselves, the
+// accept loop counts them. A trusted proxy's connections are not counted
+// there, because they carry the requests of many clients, so the
+// application counts what arrives through them: one request is one
+// connection, and it is counted for the client that the proxy names.
+
+/// An instance behind one proxy.
+const BEHIND_A_PROXY: [(&str, &str); 2] = [
+    ("ST_LISTEN", "0.0.0.0:8080"),
+    ("ST_TRUSTED_PROXIES", "10.0.0.0/8"),
+];
+
+const PROXY: &str = "10.0.0.1";
+
+/// How many connections one client may have.
+const CAP: usize = 64;
+
+/// What a request that is held in progress declares as its length.
+const HELD_BYTES: usize = 1000;
+
+/// A request that stays in progress for as long as a test likes: an upload
+/// that is refused as soon as its head is read, for a lifetime that no item
+/// may have, and that is then read away while its body does not arrive. It
+/// holds no transfer slot and no bytes in flight, and nothing but the cap
+/// on its client's connections counts it.
+///
+/// The clock of the tests that hold requests is paused. It moves only when
+/// nothing is left to do, which is never the case while a test goes on, so
+/// no deadline ends a request that a test holds.
+struct Held {
+    feed: mpsc::UnboundedSender<Bytes>,
+    response: JoinHandle<Response<Body>>,
+}
+
+impl Held {
+    /// The body arrives after all, and the request is answered.
+    async fn finish(self) {
+        self.feed.send(Bytes::from(blob(HELD_BYTES))).unwrap();
+        drop(self.feed);
+        let status = self.response.await.unwrap().status();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// The client goes away, and its request is dropped where it stands.
+    async fn abandon(self) {
+        self.response.abort();
+        let _ = self.response.await;
+    }
+}
+
+/// `request` as a proxy passes it on that names `client`.
+fn naming<B>(mut request: Request<B>, client: &'static str) -> Request<B> {
+    let client = HeaderValue::from_static(client);
+    request.headers_mut().insert("x-forwarded-for", client);
+    request
+}
+
+/// A request without a body from `peer`.
+fn bare(peer: &str, method: &str, uri: &str) -> Request<Body> {
+    from(peer, method, uri).body(Body::empty()).unwrap()
+}
+
+impl Service {
+    /// Starts a request from `peer` that stays in progress, and returns once
+    /// the server waits for its body. `client` is whom the peer names in
+    /// `X-Forwarded-For`, if it names anyone.
+    async fn hold(&self, peer: &str, client: Option<&'static str>) -> Held {
+        let (feed, body, asked) = pipe();
+        let request = piped_create(peer, "?ttl=1", HELD_BYTES, body);
+        let request = match client {
+            Some(client) => naming(request, client),
+            None => request,
+        };
+        let response = self.start(request);
+        // A request that was turned away would never ask for its body.
+        until(|| asked.polls() >= 1).await;
+        Held { feed, response }
+    }
+
+    /// As many requests in progress as one client may have connections.
+    async fn hold_all(&self, peer: &str, client: Option<&'static str>) -> Vec<Held> {
+        let mut held = Vec::new();
+        for _ in 0..CAP {
+            held.push(self.hold(peer, client).await);
+        }
+        held
+    }
+}
+
+/// How often a connection or a request was turned away for its client's
+/// connections, in this process so far.
+fn turned_away() -> u64 {
+    let text = telemetry::metrics().render();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("secrets_transfer_connections_rejected_total "))
+        .unwrap();
+    line.rsplit_once(' ').unwrap().1.parse().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn behind_a_proxy_one_client_has_64_requests_in_progress_and_no_more() {
+    let service = instance(&BEHIND_A_PROXY);
+    let client = "192.0.2.1";
+    let mut held = service.hold_all(PROXY, Some(client)).await;
+    let before = turned_away();
+
+    // One more. It is an upload that would be stored: it is answered at
+    // once all the same, and not a byte of its body is asked for.
+    let (feed, body, asked) = pipe();
+    feed.send(Bytes::from(blob(1000))).unwrap();
+    drop(feed);
+    let upload = naming(piped_create(PROXY, "", 1000, body), client);
+    let reply = service.send(upload).await;
+    reply.assert_error(503, "busy");
+    assert_eq!(reply.header("retry-after"), Some("2"));
+    assert_eq!((asked.polls(), asked.bytes()), (0, 0));
+    // Whatever the client asks for, and however its address is written.
+    for (method, uri) in [
+        ("GET", "/"),
+        ("HEAD", "/healthz"),
+        ("GET", "/api/v1/config"),
+        ("GET", "/no-such-page"),
+    ] {
+        let reply = service.send(naming(bare(PROXY, method, uri), client)).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(reply.header("retry-after"), Some("2"));
+    }
+    let reveal = post_json(PROXY, "/api/v1/secrets/reveal", &id_body(NO_SUCH_ID));
+    let reply = service.send(naming(reveal, "::ffff:192.0.2.1")).await;
+    reply.assert_error(503, "busy");
+    // What the client wrote to the left of its own address is not looked
+    // at, and a second proxy to the right of it is passed over.
+    for written in ["203.0.113.200, 192.0.2.1", "192.0.2.1, 10.0.0.3, 10.0.0.2"] {
+        let reply = service.send(naming(bare(PROXY, "GET", "/"), written)).await;
+        reply.assert_error(503, "busy");
+    }
+    // Each of them was counted. Other tests of this process may count at
+    // the same time, so this is a lower bound.
+    assert!(turned_away() >= before + 8);
+
+    // Another client is served meanwhile, through the same proxy.
+    let other = "192.0.2.2";
+    let reply = service.send(naming(bare(PROXY, "GET", "/"), other)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let create = naming(create_from(PROXY, "", &blob(64)), other);
+    assert_eq!(service.send(create).await.status, StatusCode::CREATED);
+    let reply = service
+        .send(naming(bare(PROXY, "GET", "/"), "192.0.2.1, 192.0.2.2"))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    // One of the 64 ends, and the client is served again: one request at a
+    // time, each of which gives its place back when it is answered.
+    held.pop().unwrap().finish().await;
+    for _ in 0..3 {
+        let reply = service.send(naming(bare(PROXY, "GET", "/"), client)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    let create = naming(create_from(PROXY, "", &blob(64)), client);
+    assert_eq!(service.send(create).await.status, StatusCode::CREATED);
+    // With 64 in progress again, the next is turned away again.
+    held.push(service.hold(PROXY, Some(client)).await);
+    let reply = service.send(naming(bare(PROXY, "GET", "/"), client)).await;
+    reply.assert_error(503, "busy");
+
+    for request in held {
+        request.finish().await;
+    }
+}
+
+/// A request that is dropped with its connection gives its place back like
+/// one that is answered.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_is_cancelled_gives_its_place_back() {
+    let service = instance(&BEHIND_A_PROXY);
+    let client = "192.0.2.1";
+    let page = || naming(bare(PROXY, "GET", "/"), client);
+    let mut held = service.hold_all(PROXY, Some(client)).await;
+    service.send(page()).await.assert_error(503, "busy");
+
+    // One client goes away in the middle of its request.
+    held.pop().unwrap().abandon().await;
+    assert_eq!(service.send(page()).await.status, StatusCode::OK);
+    held.push(service.hold(PROXY, Some(client)).await);
+    service.send(page()).await.assert_error(503, "busy");
+
+    // All of them go, and all 64 places are there again.
+    for request in held {
+        request.abandon().await;
+    }
+    let held = service.hold_all(PROXY, Some(client)).await;
+    service.send(page()).await.assert_error(503, "busy");
+    for request in held {
+        request.abandon().await;
+    }
+    assert_eq!(service.send(page()).await.status, StatusCode::OK);
+}
+
+/// A peer that is no proxy is a client itself. Its connections are counted
+/// where they are accepted, so its requests are not counted here again,
+/// however many there are.
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_peer_is_no_proxy_takes_no_place_in_the_application() {
+    let outsider = "198.51.100.1";
+    for settings in [&BEHIND_A_PROXY[..], &[]] {
+        let service = instance(settings);
+        // More requests in progress than one client may have connections,
+        // and one that claims to be someone else.
+        let mut held = service.hold_all(outsider, None).await;
+        for _ in 0..6 {
+            held.push(service.hold(outsider, Some("192.0.2.1")).await);
+        }
+        assert_eq!(held.len(), CAP + 6);
+        let reply = service.send(bare(outsider, "GET", "/")).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        for request in held {
+            request.finish().await;
+        }
+    }
+
+    // None of them was counted for the address either. Through the proxy,
+    // the same address still has all of its 64 places, and no more.
+    let service = instance(&BEHIND_A_PROXY);
+    let direct = service.hold_all(outsider, None).await;
+    let proxied = service.hold_all(PROXY, Some("198.51.100.1")).await;
+    let page = naming(bare(PROXY, "GET", "/"), "198.51.100.1");
+    service.send(page).await.assert_error(503, "busy");
+    assert_eq!(
+        service.send(bare(outsider, "GET", "/")).await.status,
+        StatusCode::OK
+    );
+    for request in direct.into_iter().chain(proxied) {
+        request.finish().await;
+    }
+}
+
+/// Where no client is named there is nobody to count a request for: a
+/// proxy that sends no header or names only other proxies, and every peer
+/// of an instance behind a balancer that names nobody.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_names_no_client_is_not_counted() {
+    let service = instance(&BEHIND_A_PROXY);
+    for named in [None, Some("10.0.0.2"), Some("10.0.0.3, 10.0.0.2")] {
+        let mut held = service.hold_all(PROXY, named).await;
+        held.push(service.hold(PROXY, named).await);
+        let request = match named {
+            Some(named) => naming(bare(PROXY, "GET", "/"), named),
+            None => bare(PROXY, "GET", "/"),
+        };
+        let reply = service.send(request).await;
+        assert_eq!(reply.status, StatusCode::OK, "{named:?}");
+        for request in held {
+            request.finish().await;
+        }
+    }
+
+    let service = instance(&[
+        ("ST_LISTEN", "0.0.0.0:8080"),
+        ("ST_TRUSTED_PROXIES", "none"),
+    ]);
+    let mut held = service.hold_all(PROXY, Some("192.0.2.1")).await;
+    held.push(service.hold(PROXY, Some("192.0.2.1")).await);
+    held.push(service.hold(PROXY, None).await);
+    let reply = service
+        .send(naming(bare(PROXY, "GET", "/"), "192.0.2.1"))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    for request in held {
+        request.finish().await;
+    }
+}
+
+/// A header that a proxy sends and that cannot be read does not switch the
+/// cap off. Its requests are counted for the proxy itself, as they are for
+/// every other limit, whatever they claim to the left of what is unreadable.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_forwarded_entry_is_counted_for_the_proxy() {
+    let service = instance(&BEHIND_A_PROXY);
+    let mut held = Vec::new();
+    for unreadable in ["192.0.2.1, unknown", "192.0.2.2, unknown", "unknown"] {
+        for _ in 0..CAP / 4 {
+            held.push(service.hold(PROXY, Some(unreadable)).await);
+        }
+    }
+    for _ in held.len()..CAP {
+        held.push(service.hold(PROXY, Some("192.0.2.3, 10.0.0.2:x")).await);
+    }
+    assert_eq!(held.len(), CAP);
+    let reply = service
+        .send(naming(bare(PROXY, "GET", "/"), "192.0.2.4, unknown"))
+        .await;
+    reply.assert_error(503, "busy");
+    // A request whose client can be read is that client's.
+    let reply = service
+        .send(naming(bare(PROXY, "GET", "/"), "192.0.2.1"))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    for request in held {
+        request.finish().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deadlines
 // ---------------------------------------------------------------------------
 
@@ -3610,7 +3918,8 @@ async fn a_slow_upload_within_its_deadline_is_stored() {
 // service runs, with the limits that the service gives it.
 
 /// Serves `service` on a loopback port that the system picks, as the binary
-/// would: `server::serve` with the limits of the instance's settings.
+/// would: the accept loop of the listener that clients reach, with the
+/// limits of the instance's settings.
 async fn listen(service: &Service) -> SocketAddr {
     listen_with(service, Limits::from_config(&service.config)).await
 }
@@ -3620,8 +3929,15 @@ async fn listen_with(service: &Service, limits: Limits) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = service.router.clone();
+    let clients = ClientCap {
+        proxies: service.config.trusted_proxies.clone(),
+        connections: service.state.connections(),
+    };
     // Never asked to stop: the loop ends with the runtime of its test.
-    tokio::spawn(serve(listener, app, None, limits, std::future::pending()));
+    let stop = std::future::pending();
+    tokio::spawn(serve_with_client_cap(
+        listener, app, None, clients, limits, stop,
+    ));
     address
 }
 

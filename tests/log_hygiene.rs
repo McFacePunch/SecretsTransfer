@@ -17,7 +17,10 @@
 //! The test puts a canary, a marker that occurs nowhere else, into every
 //! place of a request that a client controls, and into the settings. It then
 //! drives every route, and every refusal that a client can cause over a
-//! socket without waiting for a deadline, and holds the log to three rules:
+//! socket without waiting for a deadline. At the end the service runs with a
+//! certificate of its own, and what must stay out of the log then is the two
+//! files: where they are, what is in them, and what is in the damaged ones
+//! that the reloader is made to find. The log is held to three rules:
 //!
 //! - every event that those requests must cause was logged, so the test
 //!   cannot pass because nothing was written;
@@ -27,180 +30,48 @@
 //!   its bytes, not as base64 in either alphabet at any alignment, not
 //!   broken up by punctuation, and not cut down to a piece of it.
 
+mod hidden;
+
 use std::{
     collections::BTreeSet,
     io,
     net::SocketAddr,
+    os::unix::fs::DirBuilderExt as _,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use aws_lc_rs::digest;
+use hidden::{
+    Hidden, PIECE, STANDARD, URL_SAFE, base64, decimal, found_in, hex, pem_body, squeezed, unhex,
+};
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use secrets_transfer::{
     app::{AppState, router},
     assets,
-    config::{Config, MEMORY_ITEM_OVERHEAD},
-    server::{Limits, serve},
+    config::{Config, ConfigError, MEMORY_ITEM_OVERHEAD, TlsFiles},
+    server::{Limits, TlsConfig, serve},
     store::{MemoryStore, Store},
     telemetry::{self, LOG_KEYS},
+    tls::{self, Reloader},
 };
 use serde_json::{Map, Value};
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{Notify, oneshot},
     task::JoinHandle,
 };
+use tokio_rustls::TlsConnector;
 
 /// No step below takes a second. This only keeps a broken one from hanging
 /// the test run.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
-// What must stay out of the log, and how it is looked for
+// What must stay out of the log
 // ---------------------------------------------------------------------------
-
-/// How long a piece of a hidden value has to be for the search to report
-/// it. Long enough that no piece occurs by chance, and short enough that a
-/// value which was cut off on its way into a line is still found.
-const PIECE: usize = 12;
-
-const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Vec<u8> {
-    assert!(text.len().is_multiple_of(2));
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-        .collect()
-}
-
-/// The bytes as decimal numbers, one after the other.
-fn decimal(bytes: &[u8]) -> String {
-    bytes.iter().map(u8::to_string).collect()
-}
-
-/// Base64 without padding.
-fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
-    let mut text = String::new();
-    for group in bytes.chunks(3) {
-        let mut bits = 0_u32;
-        for index in 0..3 {
-            bits = (bits << 8) | u32::from(group.get(index).copied().unwrap_or(0));
-        }
-        // One byte fills two characters, two fill three, three fill four.
-        for index in 0..=group.len() {
-            let six = (bits >> (18 - 6 * index)) & 0x3f;
-            text.push(char::from(alphabet[usize::try_from(six).unwrap()]));
-        }
-    }
-    text
-}
-
-/// The base64 characters that `bytes` produce wherever they stand in a
-/// longer run of bytes: one text for each of the three positions they can
-/// have within a group of three. The characters at either end that also
-/// depend on the neighbouring bytes are left out.
-fn base64_at_any_alignment(bytes: &[u8], alphabet: &[u8; 64]) -> Vec<String> {
-    (0..3)
-        .map(|before| {
-            let mut shifted = vec![0_u8; before];
-            shifted.extend_from_slice(bytes);
-            let encoded = base64(&shifted, alphabet);
-            let first = (8 * before).div_ceil(6);
-            let end = 8 * shifted.len() / 6;
-            encoded[first..end].to_owned()
-        })
-        .collect()
-}
-
-/// `text` in lower case, with everything taken out that is neither a letter
-/// nor a digit.
-///
-/// A value does not have to stand in a line in one piece. The bytes of an
-/// id that are formatted for debugging are numbers with brackets, commas
-/// and spaces between them, an id can be written with dashes like a UUID,
-/// and a path can be percent-encoded. Without what stands in between, each
-/// of these is the value again, in a form that the search knows.
-fn squeezed(text: &str) -> String {
-    text.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
-}
-
-/// One value that must not reach the log, and where the test put it.
-struct Hidden {
-    place: String,
-    bytes: Vec<u8>,
-}
-
-/// Where a form of a hidden value is looked for.
-#[derive(Clone, Copy)]
-enum Haystack {
-    /// The log as it is. Base64 means something only in its own letters.
-    AsWritten,
-    /// The log after [`squeezed`]: for what is spelled in letters and digits
-    /// alone, in either case, and may be broken up by anything else.
-    Squeezed,
-}
-
-/// Every form in which `hidden` could stand in a line, by name, and where
-/// each is looked for.
-fn forms(hidden: &Hidden) -> Vec<(&'static str, String, Haystack)> {
-    let mut forms = Vec::new();
-    // A header name is put into lower case by the HTTP library, and hex is
-    // written in either case: both are found in the squeezed log.
-    if let Ok(text) = std::str::from_utf8(&hidden.bytes)
-        && text.is_ascii()
-    {
-        forms.push(("as it is", squeezed(text), Haystack::Squeezed));
-    }
-    forms.push(("in hex", hex(&hidden.bytes), Haystack::Squeezed));
-    forms.push((
-        "as decimal numbers",
-        decimal(&hidden.bytes),
-        Haystack::Squeezed,
-    ));
-    for (name, alphabet) in [("in base64", STANDARD), ("in URL-safe base64", URL_SAFE)] {
-        for text in base64_at_any_alignment(&hidden.bytes, alphabet) {
-            forms.push((name, text, Haystack::AsWritten));
-        }
-    }
-    forms
-}
-
-/// The hidden values of which `log` holds a piece, each with its place and
-/// the form it was found in.
-fn found_in(log: &str, hidden: &[Hidden]) -> Vec<String> {
-    let squeezed = squeezed(log);
-    let mut found = Vec::new();
-    for value in hidden {
-        for (form, needle, haystack) in forms(value) {
-            let haystack = match haystack {
-                Haystack::AsWritten => log,
-                Haystack::Squeezed => squeezed.as_str(),
-            };
-            // A form that is shorter than a piece would be looked for
-            // whole, and a few characters are found anywhere.
-            assert!(needle.len() >= PIECE, "{}: too short {form}", value.place);
-            // Every form is ASCII, so any window of it is text.
-            let pieces = needle.as_bytes().windows(PIECE);
-            let leaked = pieces
-                .map(|piece| std::str::from_utf8(piece).unwrap())
-                .any(|piece| haystack.contains(piece));
-            if leaked {
-                found.push(format!("{} ({form})", value.place));
-            }
-        }
-    }
-    found
-}
 
 /// The canaries and ids of one test run.
 #[derive(Default)]
@@ -479,7 +350,13 @@ struct Instance {
 }
 
 impl Instance {
+    /// An instance that is spoken to in plain HTTP.
     async fn start(settings: &[(&str, &str)]) -> Self {
+        Self::start_with(settings, None).await
+    }
+
+    /// An instance that serves with the certificate of `tls`, if that is one.
+    async fn start_with(settings: &[(&str, &str)], tls: Option<TlsConfig>) -> Self {
         let config = Config::load(None, settings.iter().copied()).unwrap();
         let limits = Limits::from_config(&config);
         let store = Store::Memory(MemoryStore::new(config.memory_max_bytes));
@@ -488,7 +365,7 @@ impl Instance {
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let app = router(Arc::clone(&state));
-        let served = tokio::spawn(serve(listener, app, None, limits, async move {
+        let served = tokio::spawn(serve(listener, app, tls, limits, async move {
             let _ = stopped.await;
         }));
         Self {
@@ -502,6 +379,15 @@ impl Instance {
     /// Sends `request` whole and returns what came back.
     async fn send(&self, request: &[u8]) -> Wire {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        Wire::read(&mut stream).await
+    }
+
+    /// The same over TLS, as `client`.
+    async fn send_over(&self, client: &TlsConnector, request: &[u8]) -> Wire {
+        let mut stream = handshake(client, self.address, "localhost")
+            .await
+            .expect("the client accepts the certificate that is served");
         stream.write_all(request).await.unwrap();
         Wire::read(&mut stream).await
     }
@@ -543,7 +429,7 @@ struct Wire {
 impl Wire {
     /// Reads until the server closes the connection, which it does after
     /// every response.
-    async fn read(stream: &mut TcpStream) -> Self {
+    async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Self {
         let mut received = Vec::new();
         tokio::time::timeout(PATIENCE, stream.read_to_end(&mut received))
             .await
@@ -697,7 +583,7 @@ fn blob(secrets: &mut Secrets, place: &str, len: usize) -> Vec<u8> {
 /// Every event that the run below has to cause, and no event besides them
 /// may be logged: a `panic`, a `store_error` or an `accept_error` would
 /// mean that something went wrong on the way.
-const EXPECTED_EVENTS: [&str; 10] = [
+const EXPECTED_EVENTS: [&str; 12] = [
     "startup",
     "config_error",
     "request",
@@ -708,6 +594,8 @@ const EXPECTED_EVENTS: [&str; 10] = [
     "rate_limited",
     "store_full",
     "client_ip_unresolved",
+    "tls_loaded",
+    "tls_reload_failed",
 ];
 
 /// Every refusal of the API that a client can cause over a socket without
@@ -740,6 +628,7 @@ async fn nothing_a_client_sends_and_no_id_reaches_the_log() {
     rate_limits(&carrier, &mut secrets).await;
     a_full_store(&carrier, &mut secrets).await;
     behind_a_proxy(&log, &carrier, &mut secrets).await;
+    with_a_certificate(&log, &carrier, &mut secrets).await;
 
     // What a store task logs comes after the answer that the test waited
     // for, so the last of those lines may still be on its way.
@@ -1275,5 +1164,412 @@ async fn behind_a_proxy(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
     let settings = instance.send(&allowed.get("/api/v1/config")).await;
     assert_eq!(settings.status, 200);
 
+    instance.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The service with a certificate of its own
+// ---------------------------------------------------------------------------
+
+/// A directory of this test's own, under the system's directory for
+/// temporary files and so outside this checkout. It is removed with
+/// everything in it when the test is done with it, also when the test fails.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A new directory that has `name` in its name.
+    fn new(name: &str) -> Self {
+        // The canary is the same on every run, and the directory of a run
+        // that was killed may still be there: so a tag of this run as well.
+        let mut tag = [0_u8; 8];
+        aws_lc_rs::rand::fill(&mut tag).unwrap();
+        let path = std::env::temp_dir().join(format!("st-{name}-{}", hex(&tag)));
+        // The files are keys, if only those of a test: nobody else's to
+        // read. And the directory must be new.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(format!("{name}.pem"))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A PEM section between `first_line` and `last_line` that holds `bytes`.
+fn armoured(first_line: &str, bytes: &[u8], last_line: &str) -> String {
+    let mut encoded = base64(bytes, STANDARD);
+    while !encoded.len().is_multiple_of(4) {
+        encoded.push('=');
+    }
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    format!("{first_line}\n{}\n{last_line}\n", lines.join("\n"))
+}
+
+const CERTIFICATE_BEGINS: &str = "-----BEGIN CERTIFICATE-----";
+const CERTIFICATE_ENDS: &str = "-----END CERTIFICATE-----";
+
+/// A key and a certificate for `localhost` that is signed with that key.
+struct Identity {
+    key: rcgen::KeyPair,
+    certificate: rcgen::Certificate,
+}
+
+impl Identity {
+    /// A new pair. Nothing of it may reach the log: not the bytes of the
+    /// key and of the certificate, and not the text that stands for them in
+    /// their files.
+    fn new(secrets: &mut Secrets, which: &str) -> Self {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let identity = Self { key, certificate };
+        let of_the_pair = hidden::pair(
+            which,
+            &identity.certificate.pem(),
+            identity.certificate.der(),
+            &identity.key_pem(),
+            &identity.key.serialize_der(),
+        );
+        for hidden in of_the_pair {
+            secrets.hide(&hidden.place, hidden.bytes);
+        }
+        identity
+    }
+
+    fn key_pem(&self) -> String {
+        self.key.serialize_pem()
+    }
+
+    /// The first and the last line of the key file, between which the key
+    /// stands. They are taken from a file that was made when the test runs,
+    /// so that the source of this project holds neither.
+    fn key_lines(&self) -> (String, String) {
+        let pem = self.key_pem();
+        let mut lines = pem.lines().filter(|line| line.starts_with('-'));
+        let (first, last) = (lines.next().unwrap(), lines.next().unwrap());
+        (first.to_owned(), last.to_owned())
+    }
+
+    /// Writes the certificate and the key to `files`, in place of what was
+    /// there.
+    fn write(&self, files: &TlsFiles) {
+        std::fs::write(&files.cert, self.certificate.pem()).unwrap();
+        std::fs::write(&files.key, self.key_pem()).unwrap();
+    }
+
+    /// A client that trusts this certificate and nothing else, and offers
+    /// `protocol`.
+    fn client(&self, protocol: &str) -> TlsConnector {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.certificate.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        TlsConnector::from(Arc::new(config))
+    }
+}
+
+/// What a test puts in the place of one of the two files.
+enum InPlace {
+    /// The file as it should be.
+    Itself,
+    /// A file that holds this text.
+    Text(String),
+    /// Nothing: no file is there.
+    Nothing,
+}
+
+/// The handshake of `client` with the listener at `address`, as a client
+/// that asks for the host `name`. An error is a handshake that failed, on
+/// either side.
+async fn handshake(
+    client: &TlsConnector,
+    address: SocketAddr,
+    name: &str,
+) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let connection = TcpStream::connect(address).await?;
+    let name = ServerName::try_from(name.to_owned()).unwrap();
+    tokio::time::timeout(PATIENCE, client.connect(name, connection))
+        .await
+        .expect("a handshake ends, one way or the other")
+}
+
+/// The service with a certificate of its own. Where its two files are is
+/// the operator's business, and what is in them is nobody's: the key least
+/// of all. Neither is in a line when the files load, and neither when they
+/// do not, which is when the PEM parser and the TLS library would quote
+/// them.
+async fn with_a_certificate(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
+    let scratch = Scratch::new(&secrets.canary("the directory of the certificate files"));
+    let files = TlsFiles {
+        cert: scratch.file(&secrets.canary("the name of the certificate file")),
+        key: scratch.file(&secrets.canary("the name of the key file")),
+    };
+    let first = Identity::new(secrets, "the first");
+    let second = Identity::new(secrets, "the second");
+    let (key_begins, key_ends) = first.key_lines();
+    // The search finds a key file in a log that holds a line of it: as it
+    // stands in the file, and as the PEM parser prints a line that it
+    // cannot read, which is as the numbers of its bytes.
+    let a_line = first.key_pem().lines().nth(1).unwrap().to_owned();
+    for leaked in [a_line.clone(), format!("{:?}", a_line.as_bytes())] {
+        let found = found_in(&leaked, &secrets.0);
+        assert!(
+            found.iter().any(|found| found.contains("the first key")),
+            "{found:?}"
+        );
+    }
+
+    // Every way in which the two files are no pair that can be served, with
+    // a canary wherever a file is damaged or holds something else: what
+    // stands in place of the certificate file and of the key file, and the
+    // reason that is logged for it.
+    let mut damaged = |place: &str| secrets.canary(place);
+    let cut_short = key_begins.trim_end_matches('-');
+    let mut broken: Vec<(InPlace, InPlace, &str)> = vec![
+        (
+            InPlace::Itself,
+            InPlace::Text(format!(
+                "{cut_short} {}---\n{}\n{key_ends}\n",
+                damaged("a first line of the key file that is cut short"),
+                pem_body(&first.key_pem())
+            )),
+            "key_malformed",
+        ),
+        (
+            InPlace::Itself,
+            InPlace::Text(format!(
+                "{key_begins}\n{}!\n{}\n{key_ends}\n",
+                damaged("a line of the key file that is no base64"),
+                pem_body(&first.key_pem())
+            )),
+            "key_malformed",
+        ),
+        (
+            InPlace::Itself,
+            InPlace::Text(format!(
+                "{key_begins}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{}\n\n{}\n{key_ends}\n",
+                damaged("the parameters of a key file that is encrypted"),
+                pem_body(&first.key_pem())
+            )),
+            "key_malformed",
+        ),
+        (
+            InPlace::Itself,
+            InPlace::Text(format!(
+                "-----BEGIN {}-----\nAAAA\n",
+                damaged("a section of the key file that has no end")
+            )),
+            "key_malformed",
+        ),
+        (
+            InPlace::Itself,
+            InPlace::Text(armoured(
+                &key_begins,
+                damaged("bytes in the key file that are no key").as_bytes(),
+                &key_ends,
+            )),
+            "key_invalid",
+        ),
+        (
+            InPlace::Itself,
+            InPlace::Text(damaged("a key file that holds no PEM at all")),
+            "no_key",
+        ),
+        (
+            InPlace::Itself,
+            InPlace::Text(second.key_pem()),
+            "key_mismatch",
+        ),
+        (
+            InPlace::Text(format!(
+                "{} {}---\n",
+                CERTIFICATE_BEGINS.trim_end_matches('-'),
+                damaged("a first line of the certificate file that is cut short")
+            )),
+            InPlace::Itself,
+            "cert_malformed",
+        ),
+        (
+            InPlace::Text(format!(
+                "-----BEGIN {}-----\nAAAA\n",
+                damaged("a section of the certificate file that has no end")
+            )),
+            InPlace::Itself,
+            "cert_malformed",
+        ),
+        (
+            InPlace::Text(format!(
+                "{CERTIFICATE_BEGINS}\n{}!\n{CERTIFICATE_ENDS}\n",
+                damaged("a line of the certificate file that is no base64")
+            )),
+            InPlace::Itself,
+            "cert_malformed",
+        ),
+        (
+            InPlace::Text(armoured(
+                CERTIFICATE_BEGINS,
+                damaged("bytes in the certificate file that are no certificate").as_bytes(),
+                CERTIFICATE_ENDS,
+            )),
+            InPlace::Itself,
+            "cert_invalid",
+        ),
+        (
+            InPlace::Text(damaged("a certificate file that holds no PEM at all")),
+            InPlace::Itself,
+            "no_certificate",
+        ),
+    ];
+    // What comes with an error of the system, and not of a parser: a file
+    // that is not there, and one that is larger than is read. Such an error
+    // names the file, and where the two files are is a canary as well.
+    let too_large = "\n".repeat(1024 * 1024 + 1);
+    broken.extend([
+        (InPlace::Nothing, InPlace::Itself, "cert_unreadable"),
+        (InPlace::Itself, InPlace::Nothing, "key_unreadable"),
+        (
+            InPlace::Text(too_large.clone()),
+            InPlace::Itself,
+            "cert_too_large",
+        ),
+        (InPlace::Itself, InPlace::Text(too_large), "key_too_large"),
+    ]);
+    // The files as the next entry of that list has them.
+    let write = |certificates: &InPlace, key: &InPlace| {
+        first.write(&files);
+        for (path, stands) in [(&files.cert, certificates), (&files.key, key)] {
+            match stands {
+                InPlace::Itself => {}
+                InPlace::Text(text) => std::fs::write(path, text).unwrap(),
+                InPlace::Nothing => std::fs::remove_file(path).unwrap(),
+            }
+        }
+    };
+
+    // ----- the files do not load when the service starts -----
+    // That is a mistake in the settings, and is logged as one: with the
+    // setting to look at and a fixed sentence.
+    for (certificates, key, reason) in &broken {
+        write(certificates, key);
+        let refused = tls::load(&files).expect_err("the files are no pair that can be served");
+        assert_eq!(refused.label(), *reason);
+        let errors = log.events("config_error").len();
+        ConfigError::tls(refused).log();
+        let line = log.events("config_error").pop().unwrap();
+        assert_eq!(log.events("config_error").len(), errors + 1);
+        let setting = if reason.contains("key") {
+            "ST_TLS_KEY"
+        } else {
+            "ST_TLS_CERT"
+        };
+        assert_eq!(line["key"], setting, "{reason}");
+    }
+
+    // ----- the service starts, and serves -----
+    first.write(&files);
+    let settings = [
+        ("ST_TLS_CERT", files.cert.to_str().unwrap()),
+        ("ST_TLS_KEY", files.key.to_str().unwrap()),
+    ];
+    let config = Config::load(None, settings).unwrap();
+    assert_eq!(config.tls.as_ref(), Some(&files));
+    telemetry::startup(&config.startup(assets::manifest_sha256()));
+    let loaded = tls::load(&files).unwrap();
+    let (reloader, served) = Reloader::new(files.clone(), loaded);
+    let told = Arc::new(Notify::new());
+    let reloading = tokio::spawn(reloader.run(Arc::clone(&told)));
+    let instance = Instance::start_with(&settings, Some(served)).await;
+
+    // A secret from its upload to its only read, with a canary in every
+    // header as before.
+    let client = first.client("http/1.1");
+    let content = blob(secrets, "a blob that is stored and read over TLS", 20_000);
+    let created = instance
+        .send_over(&client, &carrier.create("?reads=1", &content))
+        .await;
+    let id = created.id();
+    secrets.id("the id of a secret that is stored and read over TLS", &id);
+    let revealed = instance.send_over(&client, &carrier.reveal(&id)).await;
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == content);
+    let hsts = Some("max-age=63072000");
+    assert_eq!(revealed.header("strict-transport-security"), hsts);
+    assert_eq!(log.last_request()["route"], REVEAL);
+
+    // What a client says before a word of HTTP: the name of the host that
+    // it asks for, and the protocols that it speaks. Each of these
+    // handshakes fails, and a handshake that fails is counted and not
+    // logged. So is a request in plain HTTP on this port.
+    let host = secrets.canary("the host name that a handshake asks for");
+    let named = handshake(&client, instance.address, &format!("{host}.example")).await;
+    assert!(named.is_err());
+    let protocol = secrets.canary("the protocol that a handshake offers");
+    let offered = first.client(&protocol);
+    assert!(
+        handshake(&offered, instance.address, "localhost")
+            .await
+            .is_err()
+    );
+    let query = secrets.canary("the query of a request in plain HTTP to the TLS port");
+    let mut plain = TcpStream::connect(instance.address).await.unwrap();
+    let request = carrier.get(&format!("/s?{query}"));
+    plain.write_all(&request).await.unwrap();
+    let mut answer = Vec::new();
+    // An error is a connection that the server has reset.
+    let _ = tokio::time::timeout(PATIENCE, plain.read_to_end(&mut answer))
+        .await
+        .expect("the server ends the connection");
+    assert!(!answer.starts_with(b"HTTP/"), "{answer:?}");
+
+    // ----- the files do not load while the service runs -----
+    // The reloader is told after every change, as a SIGHUP tells it. Each
+    // time it leaves in use what it has, and says why in one fixed word.
+    for (number, (certificates, key, reason)) in broken.iter().enumerate() {
+        write(certificates, key);
+        told.notify_one();
+        let failed = |log: &Log| log.events("tls_reload_failed").len() == number + 1;
+        log.until("a reload that failed", failed).await;
+        let line = log.events("tls_reload_failed").pop().unwrap();
+        assert_eq!(line["reason"], *reason);
+    }
+    assert!(log.events("tls_loaded").is_empty());
+    // Through all of it the first certificate was served, and is still.
+    let health = instance.send_over(&client, &carrier.get("/healthz")).await;
+    assert_eq!(health.status, 200);
+
+    // ----- a pair that loads -----
+    second.write(&files);
+    told.notify_one();
+    let loaded = |log: &Log| log.events("tls_loaded").len() == 1;
+    log.until("the renewed certificate is loaded", loaded).await;
+    let renewed = second.client("http/1.1");
+    let settings = instance
+        .send_over(&renewed, &carrier.get("/api/v1/config"))
+        .await;
+    assert_eq!(settings.status, 200);
+    let stale = handshake(&client, instance.address, "localhost").await;
+    assert!(stale.is_err());
+
+    reloading.abort();
     instance.stop().await;
 }

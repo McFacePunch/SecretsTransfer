@@ -21,7 +21,8 @@ use std::{
 
 use crate::{
     limits::{Cidr, CidrError, MIN_UPLOAD_CHARGE, Resolved, TrustedProxies},
-    telemetry::{self, ProxyMode, Startup},
+    telemetry::{self, ProxyMode, Startup, TlsFailure},
+    tls,
     types::{ReadCount, Reads},
 };
 
@@ -88,25 +89,79 @@ pub const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// blob bytes that `ST_MAX_INFLIGHT_BYTES` counts. It is a term of
 /// [`Config::worst_case_memory_bytes`].
 ///
-/// Nearly all of it is the buffers that the HTTP library reads a request
-/// into. The accept loop (`server.rs`) lets such a buffer grow to the size
-/// of the largest request head, 16 KiB, and a buffer can come out at just
-/// under twice that, because it grows in steps. A connection can hold four
-/// of them at once while a body arrives: the one that is being filled, two
-/// whose last pieces are still on their way to the handler, and the one
-/// that the request's headers point into. An allocator may round each up by
-/// a quarter. With 32 KiB for the rest (the buffer for the response head,
-/// the parsed headers, the futures of the request) that is 192 KiB, and
-/// 256 KiB leaves a quarter of itself as a margin. A test in `server.rs`
-/// holds the two numbers together.
+/// One part is the buffers that the HTTP library reads a request into. The
+/// accept loop (`server.rs`) lets such a buffer grow to the size of the
+/// largest request head, 16 KiB, and a buffer can come out at just under
+/// twice that, because it grows in steps. An allocator may round each up by
+/// a quarter. A connection can hold four of them at once while a body
+/// arrives: the one that is being filled, two whose last pieces are still
+/// on their way to the handler, and the one that the request's headers
+/// point into. With 32 KiB for the rest (the buffer for the response head,
+/// the parsed headers, the futures of the request) that is 192 KiB. While a
+/// response is sent the request is done with, and two are counted: the one
+/// that the request arrived in, and one for what its client sends after
+/// it. With the rest that is 112 KiB.
 ///
-/// Measured on Linux with musl, a connection whose refused upload was being
-/// read away took 45 to 80 KiB.
-pub const CONNECTION_MEMORY_BYTES: u64 = 256 * KIB;
+/// A connection that this process serves over TLS has the buffers of the
+/// TLS library as well. The library bounds each of them itself, and none
+/// of its bounds is raised here:
+///
+/// - 64 KiB for the records that have arrived. A record is 18,437 bytes at
+///   the most and no more than one is waited for, in a buffer that has
+///   doubled to 32 KiB by the time it holds one. But a message of the
+///   handshake may come in pieces, and a client may send one at any time,
+///   in the middle of an upload as well: while its pieces are put together
+///   the buffer takes 64 KiB.
+/// - 18,437 bytes for what is decrypted and not yet taken by the HTTP
+///   library: what one read brought, because nothing more is read while
+///   any of it is left.
+/// - 64 KiB for what is encrypted and not yet sent, and 1 KiB for the
+///   headers of its records. That much of a response body is encrypted
+///   ahead and no more, however long the body is. So a blob on its way to
+///   a client exists once, in the buffer that the in-flight budget counts,
+///   and never a second time as a whole.
+///
+/// To each of these comes the allocator's quarter, and 16 KiB are counted
+/// for the keys and the state of the connection.
+///
+/// No connection holds all of that at once. The four read buffers are
+/// there while a body arrives and the 64 KiB that are encrypted ahead
+/// while one is sent, and no request has both: an upload is answered in a
+/// few bytes, and what is answered with a blob was asked for in a few. So
+/// there are two cases, and the allowance has to cover the larger:
+///
+/// - a body arrives: 192 KiB, and for TLS the records that have arrived,
+///   what is decrypted and the state, which is 311 KiB in all;
+/// - a blob is sent: 112 KiB, and for TLS the same and what is encrypted
+///   ahead, which is 312 KiB in all.
+///
+/// 384 KiB leaves 72 KiB beyond that. A test in `server.rs` holds the
+/// numbers together, and one holds the TLS library to its two bounds on a
+/// body.
+///
+/// During its handshake a connection has none of the HTTP library's
+/// buffers yet. It then holds a handshake message that is still arriving,
+/// of 64 KiB at the most, and the certificates on their way out, of 32 KiB
+/// at the most (`tls::MAX_CHAIN_BYTES`).
+///
+/// Measured on Linux with musl and without TLS, a connection whose refused
+/// upload was being read away took 45 to 80 KiB. Measured on macOS, whose
+/// allocator rounds up further, such a connection took 73 KiB without TLS
+/// and 100 KiB with it, and a connection whose client had asked for a blob
+/// and did not read it took 34 KiB without TLS and 133 KiB with it.
+pub const CONNECTION_MEMORY_BYTES: u64 = 384 * KIB;
 
 /// More connections than a process usually has file descriptors is not a
 /// limit, and the accept loop's semaphore must not be asked for it.
 const MAX_CONNECTIONS_CEILING: u64 = 65_535;
+
+/// How many connections the listener that redirects to HTTPS has open at
+/// the most. It answers every request in a few bytes, at once.
+pub const REDIRECT_CONNECTIONS: usize = 64;
+
+/// The same for the listener that the metrics are read from: it is there
+/// for one monitoring system, or for a few.
+pub const METRICS_CONNECTIONS: usize = 16;
 
 const MAX_CONTACT_CHARS: usize = 200;
 
@@ -235,6 +290,8 @@ impl Source {
 // ---------------------------------------------------------------------------
 
 mod reason {
+    use crate::telemetry::TlsFailure;
+
     pub const NOT_A_SETTING: &str = "expected ST_NAME=value";
     pub const UNKNOWN: &str = "unknown setting";
     pub const DUPLICATE: &str = "set more than once in the file";
@@ -278,6 +335,7 @@ mod reason {
     pub const TLS_PAIR: &str = "ST_TLS_CERT and ST_TLS_KEY must be set together";
     pub const REDIRECT_PAIR: &str =
         "ST_HTTP_REDIRECT_LISTEN and ST_PUBLIC_ORIGIN must be set together";
+    pub const ADDRESS_SHARED: &str = "is the address of another listener: ST_LISTEN, ST_HTTP_REDIRECT_LISTEN and ST_METRICS_LISTEN each need an address of their own";
     pub const PROXIES_REQUIRED: &str = "is required to serve plain HTTP on a non-loopback address: list the proxies in front, or write none for a balancer that adds no header";
     pub const ALLOW_LIST_UNENFORCEABLE: &str =
         "cannot be enforced with ST_TRUSTED_PROXIES=none: no client address is known";
@@ -298,8 +356,45 @@ mod reason {
     pub const FILE_NOT_UTF8: &str = "the config file is not valid UTF-8 text";
     pub const FILE_TOO_LARGE: &str = "the config file is larger than 1 MiB";
 
+    /// Why the file of `ST_TLS_CERT` or of `ST_TLS_KEY` cannot be served.
+    /// Which of the two a sentence is about is for `tls::setting_at_fault`
+    /// to say. Every sentence is fixed: of the file itself nothing is known
+    /// here but which of these applies.
+    pub const fn unloadable(failure: TlsFailure) -> &'static str {
+        match failure {
+            TlsFailure::CertUnreadable | TlsFailure::KeyUnreadable => {
+                "the file cannot be read: it is missing, it is not a regular file (a directory, a pipe or a device), or this user may not read it"
+            }
+            TlsFailure::CertTooLarge => {
+                "the file is larger than 1 MiB, or its certificates come to more than 32 KiB"
+            }
+            TlsFailure::KeyTooLarge => "the file is larger than 1 MiB",
+            TlsFailure::CertMalformed => "the file is damaged: it is not valid PEM",
+            TlsFailure::KeyMalformed => {
+                "the file is damaged: it is not valid PEM (a key that is encrypted with a passphrase is not supported)"
+            }
+            TlsFailure::NoCertificate => "the file holds no certificate",
+            TlsFailure::NoKey => {
+                "the file holds no key that is not encrypted (PKCS#8, SEC1 or PKCS#1)"
+            }
+            TlsFailure::CertInvalid => {
+                "the first certificate of the file cannot be used: it is damaged, or it is not an X.509 version 3 certificate"
+            }
+            TlsFailure::KeyInvalid => {
+                "the key cannot be used: it is of a kind that is not supported, or it is not what its PEM label says"
+            }
+            TlsFailure::KeyMismatch => {
+                "the key is not the key of the first certificate of ST_TLS_CERT"
+            }
+            TlsFailure::Stalled => {
+                "the certificate and its key were not read in time: the file system does not answer"
+            }
+            TlsFailure::Internal => "the certificate and its key could not be loaded",
+        }
+    }
+
     /// TEMPORARY: goes with `Config::refuse_unbuilt`.
-    pub const NOT_BUILT: &str = "asks for a feature that this version does not have yet (built-in TLS, the redirect and metrics listeners, the Redis backend); remove the setting";
+    pub const NOT_BUILT: &str = "asks for a feature that this version does not have yet (the Redis backend); remove the setting";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +442,19 @@ impl ConfigError {
             subject: Subject::Nothing,
             reason,
         }
+    }
+
+    /// The certificate and key that the settings name do not load. That is
+    /// an error of the settings like any other: the service does not start
+    /// with it, and `check` reports it. It names the setting whose file is
+    /// at fault and holds one fixed sentence, as every other error does,
+    /// and nothing of either file.
+    pub fn tls(failure: TlsFailure) -> Self {
+        Self::setting(
+            Place::Combined,
+            tls::setting_at_fault(failure),
+            reason::unloadable(failure),
+        )
     }
 
     /// The setting this error is about, if it names a real one.
@@ -1075,6 +1183,25 @@ impl Config {
             },
             reason::REDIRECT_PAIR,
         );
+        // Two listeners cannot have one address: the second of them could
+        // not be bound, and that would show only when the service starts.
+        // Port 0 is no address yet. The system picks one for each listener
+        // that asks for it.
+        let shared = |one: Option<SocketAddr>, other: Option<SocketAddr>| {
+            one == other && one.is_some_and(|address| address.port() != 0)
+        };
+        loader.require(
+            &[Key::Listen, Key::HttpRedirectListen],
+            !shared(redirect_listen, Some(listen)),
+            Key::HttpRedirectListen,
+            reason::ADDRESS_SHARED,
+        );
+        loader.require(
+            &[Key::Listen, Key::HttpRedirectListen, Key::MetricsListen],
+            !(shared(metrics_listen, Some(listen)) || shared(metrics_listen, redirect_listen)),
+            Key::MetricsListen,
+            reason::ADDRESS_SHARED,
+        );
         // Plain HTTP beyond loopback only makes sense behind something that
         // terminates TLS, and then the operator has to say what that is:
         // otherwise every client would share the proxy's address and limits.
@@ -1314,8 +1441,12 @@ impl Config {
     /// Redis backend: the client library holds about 5 copies of a value on
     /// create and 2 on take.
     ///
-    /// Every connection that `ST_MAX_CONNECTIONS` allows is counted with
-    /// [`CONNECTION_MEMORY_BYTES`].
+    /// Every connection that a listener of this process can have open is
+    /// counted with [`CONNECTION_MEMORY_BYTES`]: those that
+    /// `ST_MAX_CONNECTIONS` allows, and those of the listeners for redirects
+    /// and for metrics where the settings ask for them. These two speak
+    /// plain HTTP and carry no blob, so they take less than they are
+    /// counted with.
     pub fn worst_case_memory_bytes(&self) -> u64 {
         let (store, upload_copies, reveal_copies) = match self.backend() {
             Backend::Memory => (
@@ -1326,7 +1457,13 @@ impl Config {
             ),
             Backend::Redis => (0, 5, 2),
         };
-        let connections = u64::try_from(self.max_connections)
+        let redirect = self.redirect.as_ref().map_or(0, |_| REDIRECT_CONNECTIONS);
+        let metrics = self.metrics_listen.map_or(0, |_| METRICS_CONNECTIONS);
+        let connections = self
+            .max_connections
+            .saturating_add(redirect)
+            .saturating_add(metrics);
+        let connections = u64::try_from(connections)
             .unwrap_or(u64::MAX)
             .saturating_mul(CONNECTION_MEMORY_BYTES);
         store
@@ -1427,29 +1564,18 @@ impl Config {
 // ---------------------------------------------------------------------------
 
 impl Config {
-    /// TEMPORARY. Phase 4 takes its five settings out of the list and phase 5
-    /// the last two. Whichever comes second deletes this function, the
-    /// reason `NOT_BUILT`, the one call in `main.rs` and the tests that are
-    /// marked like this.
+    /// TEMPORARY. Phase 5 takes the last two settings out of the list, and
+    /// with them deletes this function, the reason `NOT_BUILT`, the one call
+    /// in `main.rs` and the tests that are marked like this.
     ///
     /// Refuses the settings that are valid but ask for something this
-    /// version cannot do yet: serve TLS, redirect, expose metrics, keep the
-    /// secrets in Redis. A service that started all the same would run
-    /// without what its operator asked for, in plain HTTP for one, and
-    /// nothing would say so. So every such setting that is set is an error,
-    /// for `check` as for the service.
+    /// version cannot do yet: keep the secrets in Redis. A service that
+    /// started all the same would run without what its operator asked for,
+    /// with a store that a restart empties, and nothing would say so. So
+    /// every such setting that is set is an error, for `check` as for the
+    /// service.
     pub fn refuse_unbuilt(&self) -> Result<(), Vec<ConfigError>> {
-        const NOT_BUILT: [Key; 7] = [
-            // Phase 4.
-            Key::TlsCert,
-            Key::TlsKey,
-            Key::HttpRedirectListen,
-            Key::PublicOrigin,
-            Key::MetricsListen,
-            // Phase 5.
-            Key::RedisUrl,
-            Key::RedisCaFile,
-        ];
+        const NOT_BUILT: [Key; 2] = [Key::RedisUrl, Key::RedisCaFile];
         // None of them has a default, so one that has a source was set.
         let refused: Vec<ConfigError> = NOT_BUILT
             .into_iter()
@@ -2583,6 +2709,79 @@ mod tests {
         );
     }
 
+    /// Two listeners with one address are settings that can never start:
+    /// the second of them could not be bound. That is a mistake in the
+    /// settings, and is told as one, before anything is listened on.
+    #[test]
+    fn no_two_listeners_have_the_same_address() {
+        let shared = |key: &str| format!("{key}: {}", reason::ADDRESS_SHARED);
+        let origin = ("ST_PUBLIC_ORIGIN", "https://secrets.example.com");
+        let redirect = |address| ("ST_HTTP_REDIRECT_LISTEN", address);
+        let metrics = |address| ("ST_METRICS_LISTEN", address);
+        let listen = |address| ("ST_LISTEN", address);
+        let here = "127.0.0.1:8443";
+
+        assert_eq!(
+            shown(from_env(&[listen(here), redirect(here), origin])),
+            [shared("ST_HTTP_REDIRECT_LISTEN")]
+        );
+        assert_eq!(
+            shown(from_env(&[listen(here), metrics(here)])),
+            [shared("ST_METRICS_LISTEN")]
+        );
+        assert_eq!(
+            shown(from_env(&[redirect(here), origin, metrics(here)])),
+            [shared("ST_METRICS_LISTEN")]
+        );
+        // The address that `ST_LISTEN` has when it is not set is one too.
+        assert_eq!(
+            shown(from_env(&[metrics("127.0.0.1:8080")])),
+            [shared("ST_METRICS_LISTEN")]
+        );
+        // All three: each of the two that come after the first is named,
+        // once.
+        assert_eq!(
+            shown(from_env(&[
+                listen(here),
+                redirect(here),
+                origin,
+                metrics(here)
+            ])),
+            [
+                shared("ST_HTTP_REDIRECT_LISTEN"),
+                shared("ST_METRICS_LISTEN")
+            ]
+        );
+        assert_eq!(
+            reason::ADDRESS_SHARED,
+            "is the address of another listener: ST_LISTEN, ST_HTTP_REDIRECT_LISTEN and \
+             ST_METRICS_LISTEN each need an address of their own"
+        );
+
+        // Port 0 is no address yet: the system picks one for each listener
+        // that asks, and no two get the same.
+        let any = "127.0.0.1:0";
+        assert!(from_env(&[listen(any), redirect(any), origin, metrics(any)]).is_ok());
+        // One port on two addresses, and one address with two ports.
+        assert!(from_env(&[listen("127.0.0.1:8443"), metrics("127.0.0.2:8443")]).is_ok());
+        assert!(from_env(&[listen("127.0.0.1:8443"), metrics("[::1]:8443")]).is_ok());
+        assert!(
+            from_env(&[
+                listen("127.0.0.1:8443"),
+                redirect("127.0.0.1:8080"),
+                origin,
+                metrics("127.0.0.1:9090"),
+            ])
+            .is_ok()
+        );
+        // An address that is no address is told as that, and as nothing
+        // else: what it would have been the same as is not known.
+        assert_eq!(
+            shown(from_env(&[listen("here"), metrics("127.0.0.1:8080")])),
+            ["environment: ST_LISTEN: must be an IP address and port, for example 127.0.0.1:8080"]
+        );
+    }
+
     #[test]
     fn plain_http_beyond_loopback_needs_trusted_proxies() {
         let required = format!("ST_TRUSTED_PROXIES: {}", reason::PROXIES_REQUIRED);
@@ -3364,9 +3563,9 @@ mod tests {
             50 * MIB * 5 + 50 * MIB * 2 + connections
         );
         // The defaults: 320 MiB for a quota of 256 MiB, 128 MiB and 64 MiB
-        // in flight, and 128 MiB for the connections.
+        // in flight, and 192 MiB for the connections.
         let default = Config::load(None, NO_ENV).unwrap();
-        assert_eq!(default.worst_case_memory_bytes(), 640 * MIB);
+        assert_eq!(default.worst_case_memory_bytes(), 704 * MIB);
         // Absurd numbers saturate instead of wrapping.
         let huge = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "18446744073709551615"),
@@ -3410,7 +3609,53 @@ mod tests {
             assert_eq!(ceiling("512"), one + 511 * CONNECTION_MEMORY_BYTES);
             assert_eq!(ceiling("65535"), one + 65_534 * CONNECTION_MEMORY_BYTES);
         }
-        assert_eq!(CONNECTION_MEMORY_BYTES, 262_144);
+        assert_eq!(CONNECTION_MEMORY_BYTES, 393_216);
+    }
+
+    /// The listeners for redirects and for metrics have connections of
+    /// their own, 64 and 16, which `ST_MAX_CONNECTIONS` does not count. An
+    /// instance that has one of them can have that many connections more,
+    /// and its ceiling says so.
+    #[test]
+    fn worst_case_memory_counts_the_connections_of_every_listener() {
+        assert_eq!((REDIRECT_CONNECTIONS, METRICS_CONNECTIONS), (64, 16));
+        let redirect = [
+            ("ST_HTTP_REDIRECT_LISTEN", "127.0.0.1:8081"),
+            ("ST_PUBLIC_ORIGIN", "https://secrets.example.com"),
+        ];
+        let metrics = [("ST_METRICS_LISTEN", "127.0.0.1:9090")];
+        for backend in [&[][..], &[("ST_REDIS_URL", "redis://127.0.0.1:6379")]] {
+            let ceiling = |listeners: &[&[(&'static str, &'static str)]]| {
+                let mut settings = backend.to_vec();
+                settings.push(("ST_MAX_CONNECTIONS", "1"));
+                settings.extend(listeners.iter().copied().flatten());
+                from_env(&settings).unwrap().worst_case_memory_bytes()
+            };
+            let alone = ceiling(&[]);
+            assert_eq!(ceiling(&[&redirect]), alone + 64 * CONNECTION_MEMORY_BYTES);
+            assert_eq!(ceiling(&[&metrics]), alone + 16 * CONNECTION_MEMORY_BYTES);
+            assert_eq!(
+                ceiling(&[&redirect, &metrics]),
+                alone + 80 * CONNECTION_MEMORY_BYTES
+            );
+        }
+        // With both, the defaults come to 734 MiB in place of 704.
+        assert_eq!(80 * CONNECTION_MEMORY_BYTES, 30 * MIB);
+        let both = [redirect[0], redirect[1], metrics[0]];
+        assert_eq!(
+            from_env(&both).unwrap().worst_case_memory_bytes(),
+            734 * MIB
+        );
+        // The most connections that the settings allow, and those on top.
+        let most = [("ST_MAX_CONNECTIONS", "65535"), metrics[0]];
+        let config = from_env(&most).unwrap();
+        assert_eq!(
+            config.worst_case_memory_bytes(),
+            Config::load(None, NO_ENV)
+                .unwrap()
+                .worst_case_memory_bytes()
+                + (65_535 - 512 + 16) * CONNECTION_MEMORY_BYTES
+        );
     }
 
     #[test]
@@ -3511,27 +3756,65 @@ mod tests {
         );
     }
 
+    // ----- a certificate and key that do not load -----
+
+    /// A pair that does not load is an error of the settings: it names the
+    /// setting whose file is at fault, and says what is wrong in a sentence
+    /// of its own.
+    #[test]
+    fn a_pair_that_does_not_load_is_an_error_of_the_setting_at_fault() {
+        let shown: Vec<String> = TlsFailure::ALL
+            .iter()
+            .map(|failure| ConfigError::tls(*failure).to_string())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "ST_TLS_CERT: the file cannot be read: it is missing, it is not a regular file (a directory, a pipe or a device), or this user may not read it",
+                "ST_TLS_CERT: the file is larger than 1 MiB, or its certificates come to more than 32 KiB",
+                "ST_TLS_CERT: the file is damaged: it is not valid PEM",
+                "ST_TLS_CERT: the file holds no certificate",
+                "ST_TLS_CERT: the first certificate of the file cannot be used: it is damaged, or it is not an X.509 version 3 certificate",
+                "ST_TLS_KEY: the file cannot be read: it is missing, it is not a regular file (a directory, a pipe or a device), or this user may not read it",
+                "ST_TLS_KEY: the file is larger than 1 MiB",
+                "ST_TLS_KEY: the file is damaged: it is not valid PEM (a key that is encrypted with a passphrase is not supported)",
+                "ST_TLS_KEY: the file holds no key that is not encrypted (PKCS#8, SEC1 or PKCS#1)",
+                "ST_TLS_KEY: the key cannot be used: it is of a kind that is not supported, or it is not what its PEM label says",
+                "ST_TLS_KEY: the key is not the key of the first certificate of ST_TLS_CERT",
+                "ST_TLS_CERT: the certificate and its key were not read in time: the file system does not answer",
+                "ST_TLS_CERT: the certificate and its key could not be loaded",
+            ]
+        );
+        // The numbers in those sentences are the bounds that the loader has.
+        assert_eq!(tls::MAX_CHAIN_BYTES, 32 * 1024);
+
+        for failure in TlsFailure::ALL {
+            let error = ConfigError::tls(*failure);
+            // The log line names the setting, and there is no line to cite.
+            assert_eq!(error.key(), Some(tls::setting_at_fault(*failure)));
+            assert_eq!(error.line(), None);
+            assert_eq!(error.reason(), reason::unloadable(*failure));
+        }
+    }
+
     // ----- TEMPORARY: settings whose feature is not built yet -----
 
     /// TEMPORARY: goes with `Config::refuse_unbuilt`.
     #[test]
     fn settings_whose_feature_is_not_built_yet_are_refused_by_name() {
-        // What this version can do passes, whatever it is set to.
+        // What this version can do passes, whatever it is set to: built-in
+        // TLS, the redirect listener and the metrics listener among it.
         let defaults = Config::load(None, NO_ENV).unwrap();
         assert_eq!(defaults.refuse_unbuilt(), Ok(()));
         let built: Vec<(&str, &str)> = FULL
             .into_iter()
-            .filter(|(key, _)| {
-                !key.starts_with("ST_TLS_")
-                    && !key.starts_with("ST_REDIS_")
-                    && !matches!(
-                        *key,
-                        "ST_HTTP_REDIRECT_LISTEN" | "ST_PUBLIC_ORIGIN" | "ST_METRICS_LISTEN"
-                    )
-            })
+            .filter(|(key, _)| !key.starts_with("ST_REDIS_"))
             .collect();
-        assert_eq!(built.len(), FULL.len() - 7);
-        assert_eq!(from_env(&built).unwrap().refuse_unbuilt(), Ok(()));
+        assert_eq!(built.len(), FULL.len() - 2);
+        let config = from_env(&built).unwrap();
+        assert!(config.tls.is_some() && config.redirect.is_some());
+        assert!(config.metrics_listen.is_some());
+        assert_eq!(config.refuse_unbuilt(), Ok(()));
 
         let refused = |config: Config| -> Vec<String> {
             let errors = config.refuse_unbuilt().unwrap_err();
@@ -3549,17 +3832,8 @@ mod tests {
                 .collect()
         };
 
-        // Each feature on its own, with every setting that it takes.
-        let features: [&[(&str, &str)]; 5] = [
-            &[
-                ("ST_TLS_CERT", "/tls/fullchain.pem"),
-                ("ST_TLS_KEY", "/tls/privkey.pem"),
-            ],
-            &[
-                ("ST_HTTP_REDIRECT_LISTEN", "127.0.0.1:8081"),
-                ("ST_PUBLIC_ORIGIN", "https://secrets.example.com"),
-            ],
-            &[("ST_METRICS_LISTEN", "127.0.0.1:9090")],
+        // The Redis backend, with every setting that it takes.
+        let features: [&[(&str, &str)]; 2] = [
             &[("ST_REDIS_URL", "redis://app:CANARY@valkey.internal:6379")],
             &[
                 ("ST_REDIS_URL", "rediss://valkey.internal:6380"),
@@ -3580,18 +3854,10 @@ mod tests {
             assert!(!shown.concat().contains(CANARY));
         }
 
-        // All of them at once: every one is named, in the order of `check`.
+        // Among every setting there is, those two are named and no other.
         assert_eq!(
             refused(from_file(&full_file()).unwrap()),
-            named(&[
-                "ST_TLS_CERT",
-                "ST_TLS_KEY",
-                "ST_HTTP_REDIRECT_LISTEN",
-                "ST_PUBLIC_ORIGIN",
-                "ST_METRICS_LISTEN",
-                "ST_REDIS_URL",
-                "ST_REDIS_CA_FILE",
-            ])
+            named(&["ST_REDIS_URL", "ST_REDIS_CA_FILE"])
         );
     }
 }

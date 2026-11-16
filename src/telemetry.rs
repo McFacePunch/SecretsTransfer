@@ -102,7 +102,8 @@ pub const LOG_KEYS: &[&str] = &[
     "log_client_ip",
     "hsts",
     "memory_ceiling_bytes",
-    // config_error (`line` is shared with panic)
+    // config_error (`line` is shared with panic, `reason` with
+    // tls_reload_failed)
     "key",
     "line",
     "reason",
@@ -327,13 +328,22 @@ labelled! {
 labelled! {
     /// How a connection ended when it did not end well.
     ///
-    /// The log does not show all of these. A request that is not HTTP is
-    /// answered by the HTTP library itself, below the application, and a
-    /// connection can end before its request has reached the application:
-    /// neither has a `request` line. So every connection that ends in a
-    /// failure is counted, under one of these kinds and never by the text
-    /// of an error.
+    /// The log does not show all of these. A connection can end in its TLS
+    /// handshake, before a word of HTTP is spoken. A request that is not
+    /// HTTP is answered by the HTTP library itself, below the application,
+    /// and a connection can end before its request has reached the
+    /// application. None of them has a `request` line. So every connection
+    /// that ends in a failure is counted, under one of these kinds and
+    /// never by the text of an error.
     pub enum ConnectionFailure {
+        /// The TLS handshake failed: the client spoke no TLS or none that
+        /// is served here, it did not accept the certificate, or it went
+        /// away before the handshake was done. Whoever only opens the port
+        /// and closes it again, as a balancer's probe does, is counted
+        /// here: why a handshake failed is not looked into.
+        TlsHandshake => "tls_handshake",
+        /// The TLS handshake was not done in the time that it may take.
+        TlsHandshakeTimeout => "tls_handshake_timeout",
         /// The request head was not HTTP/1.1. It was answered with a bare 400.
         Malformed => "malformed",
         /// The request head was larger than a head may be. It was answered
@@ -349,6 +359,60 @@ labelled! {
         /// Anything else: as a rule an I/O error, such as a connection that
         /// was reset while its response was written.
         Other => "other",
+    }
+}
+
+labelled! {
+    /// Why a certificate and its key could not be loaded: the `reason` of
+    /// `tls_reload_failed`, and what `tls.rs` returns when the two files do
+    /// not make a pair that can be served.
+    ///
+    /// The set is closed and every label is fixed text. The PEM parser and
+    /// the TLS library describe what they could not read by quoting it, and
+    /// that can be bytes of a key file. So `tls.rs` sorts their errors into
+    /// one of these by their kind and drops them, and nothing of either
+    /// file can reach a log line.
+    pub enum TlsFailure {
+        /// The certificate file cannot be opened or read: it is missing, it
+        /// is no regular file (a directory, a pipe, a device), or it is not
+        /// this user's to read.
+        CertUnreadable => "cert_unreadable",
+        /// The certificate file is larger than 1 MiB, or the certificates
+        /// in it come to more than 32 KiB. No server's certificates do.
+        CertTooLarge => "cert_too_large",
+        /// The certificate file is damaged as a PEM file: a section begins
+        /// badly, has no end, or holds text that is not base64.
+        CertMalformed => "cert_malformed",
+        /// The certificate file holds no certificate.
+        NoCertificate => "no_certificate",
+        /// The first certificate of the file, which is the server's own, is
+        /// not a certificate that the TLS library can read.
+        CertInvalid => "cert_invalid",
+        /// The key file cannot be opened or read.
+        KeyUnreadable => "key_unreadable",
+        /// The key file is larger than 1 MiB.
+        KeyTooLarge => "key_too_large",
+        /// The key file is damaged as a PEM file. A key that was encrypted
+        /// in the old way, with lines of text above the base64, is one case.
+        KeyMalformed => "key_malformed",
+        /// The key file holds no private key in a form that is not
+        /// encrypted (PKCS#8, SEC1 or PKCS#1).
+        NoKey => "no_key",
+        /// The key cannot be used. It is of a kind that the TLS library
+        /// does not support (an RSA key of fewer than 2048 bits is one), or
+        /// its bytes are not what its PEM label says.
+        KeyInvalid => "key_invalid",
+        /// The key is not the key of the first certificate. A reload sees
+        /// this for a moment when a renewal has replaced one of the two
+        /// files and not yet the other.
+        KeyMismatch => "key_mismatch",
+        /// A reload has not ended after thirty seconds: the file system
+        /// does not answer. The load is still waited for, and whatever
+        /// comes of it is logged when it ends. Only a reload says this.
+        Stalled => "stalled",
+        /// The load itself failed, which is a fault of this program and not
+        /// of a file: it panicked, or no thread could be started for it.
+        Internal => "internal",
     }
 }
 
@@ -793,15 +857,19 @@ pub fn store_error(op: StoreOp, kind: StoreErrorKind) {
     });
 }
 
-/// A certificate and key were loaded and are now being served.
+/// A certificate and key were loaded and are now being served. Written
+/// when the service starts with built-in TLS, when a reload finds a new
+/// pair, and when the first reload after one that failed finds the files
+/// loadable again, even if they hold the pair that was served all along.
 pub fn tls_loaded() {
     emit!(INFO, "tls_loaded");
 }
 
-/// A reload failed; the previous certificate stays in use.
-pub fn tls_reload_failed() {
+/// A reload failed; the previous certificate stays in use. `reason` says
+/// which of the two files to look at, and for what.
+pub fn tls_reload_failed(reason: TlsFailure) {
     METRICS.tls_reload_failures.fetch_add(1, Relaxed);
-    emit!(ERROR, "tls_reload_failed");
+    emit!(ERROR, "tls_reload_failed", reason = reason.label());
 }
 
 /// `accept` failed. Call once per episode, not once per failure.
@@ -1050,7 +1118,9 @@ impl Metrics {
         ConnectionGuard(self)
     }
 
-    /// A connection was refused because of a connection cap.
+    /// A connection was closed, or a request through a trusted proxy
+    /// refused, because its client had as many connections as one client
+    /// may have.
     pub fn connection_rejected(&self) {
         self.connections_rejected.fetch_add(1, Relaxed);
     }
@@ -1233,7 +1303,12 @@ impl Metrics {
             self.client_ip_unresolved.load(Relaxed),
         );
 
-        family(&mut out, "connections_active", "gauge", "Open connections.");
+        family(
+            &mut out,
+            "connections_active",
+            "gauge",
+            "Open connections, on every listener.",
+        );
         sample(
             &mut out,
             "connections_active",
@@ -1245,7 +1320,7 @@ impl Metrics {
             &mut out,
             "connections_rejected_total",
             "counter",
-            "Connections refused by a connection cap.",
+            "Connections closed, and requests through a trusted proxy refused, because their client had as many connections as one client may have. Only the listener of ST_LISTEN has that cap.",
         );
         sample(
             &mut out,
@@ -1258,7 +1333,7 @@ impl Metrics {
             &mut out,
             "connections_failed_total",
             "counter",
-            "Connections that ended in a failure below the application, by kind.",
+            "Connections that ended in a failure below the application, by kind, on every listener.",
         );
         for (kind, count) in ConnectionFailure::ALL
             .iter()
@@ -1705,7 +1780,7 @@ mod tests {
         ("store_full", &[]),
         ("store_error", &["op", "kind"]),
         ("tls_loaded", &[]),
-        ("tls_reload_failed", &[]),
+        ("tls_reload_failed", &["reason"]),
         ("accept_error", &[]),
         ("client_ip_unresolved", &[]),
         ("log_suppressed", &["lines"]),
@@ -1735,7 +1810,7 @@ mod tests {
             store_full();
             store_error(StoreOp::Take, StoreErrorKind::Timeout);
             tls_loaded();
-            tls_reload_failed();
+            tls_reload_failed(TlsFailure::KeyMismatch);
             accept_error();
             client_ip_unresolved();
             log_suppressed(7);
@@ -1891,6 +1966,7 @@ mod tests {
         "Route",
         "StoreErrorKind",
         "StoreOp",
+        "TlsFailure",
         // Opaque tokens, a read count, and what a configuration error is
         // made of: the setting and one of a fixed set of sentences.
         "ItemTag",
@@ -2054,7 +2130,7 @@ mod tests {
             store_up();
             store_full();
             store_error(StoreOp::Put, StoreErrorKind::Connection);
-            tls_reload_failed();
+            tls_reload_failed(TlsFailure::CertUnreadable);
             client_ip_unresolved();
             log_suppressed(1);
             panic_under_our_hook();
@@ -2392,6 +2468,48 @@ mod tests {
         assert_eq!(distinct.len(), 32);
     }
 
+    /// The reasons are what an operator searches the log for and what the
+    /// documentation lists, so they are written out here a second time.
+    #[test]
+    fn a_failed_reload_says_why_in_one_of_thirteen_fixed_words() {
+        let mut lines = captured(u32::MAX, || {
+            for reason in TlsFailure::ALL {
+                tls_reload_failed(*reason);
+            }
+        });
+        let reasons: Vec<&str> = lines
+            .iter()
+            .map(|line| line["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "cert_unreadable",
+                "cert_too_large",
+                "cert_malformed",
+                "no_certificate",
+                "cert_invalid",
+                "key_unreadable",
+                "key_too_large",
+                "key_malformed",
+                "no_key",
+                "key_invalid",
+                "key_mismatch",
+                "stalled",
+                "internal",
+            ]
+        );
+        assert_eq!(
+            without_timestamp(lines.remove(10)),
+            json!({
+                "level": "ERROR",
+                "event": "tls_reload_failed",
+                "reason": "key_mismatch",
+                "target": "secrets_transfer",
+            })
+        );
+    }
+
     #[test]
     fn the_panic_line_has_the_location_and_never_the_payload() {
         let buffer = Buffer::default();
@@ -2601,7 +2719,7 @@ mod tests {
         store_full();
         store_error(StoreOp::Take, StoreErrorKind::Timeout);
         tls_loaded();
-        tls_reload_failed();
+        tls_reload_failed(TlsFailure::KeyMismatch);
         accept_error();
         client_ip_unresolved();
         shutdown_started();
@@ -2844,7 +2962,7 @@ mod tests {
             series(&[("store_errors_total{op=\"ping\",kind=\"auth\"}", "1")])
         );
         assert_eq!(
-            moved(tls_reload_failed),
+            moved(|| tls_reload_failed(TlsFailure::KeyMismatch)),
             series(&[("tls_reload_failures_total", "1")])
         );
         assert_eq!(
@@ -3268,20 +3386,22 @@ secrets_transfer_rate_limited_total{limit="reveal"} 8
 # HELP secrets_transfer_client_ip_unresolved_total Requests from a trusted proxy without a usable X-Forwarded-For.
 # TYPE secrets_transfer_client_ip_unresolved_total counter
 secrets_transfer_client_ip_unresolved_total 12
-# HELP secrets_transfer_connections_active Open connections.
+# HELP secrets_transfer_connections_active Open connections, on every listener.
 # TYPE secrets_transfer_connections_active gauge
 secrets_transfer_connections_active 2
-# HELP secrets_transfer_connections_rejected_total Connections refused by a connection cap.
+# HELP secrets_transfer_connections_rejected_total Connections closed, and requests through a trusted proxy refused, because their client had as many connections as one client may have. Only the listener of ST_LISTEN has that cap.
 # TYPE secrets_transfer_connections_rejected_total counter
 secrets_transfer_connections_rejected_total 1
-# HELP secrets_transfer_connections_failed_total Connections that ended in a failure below the application, by kind.
+# HELP secrets_transfer_connections_failed_total Connections that ended in a failure below the application, by kind, on every listener.
 # TYPE secrets_transfer_connections_failed_total counter
-secrets_transfer_connections_failed_total{kind="malformed"} 1
-secrets_transfer_connections_failed_total{kind="head_too_large"} 2
-secrets_transfer_connections_failed_total{kind="head_timeout"} 3
-secrets_transfer_connections_failed_total{kind="incomplete"} 4
-secrets_transfer_connections_failed_total{kind="deadline"} 5
-secrets_transfer_connections_failed_total{kind="other"} 6
+secrets_transfer_connections_failed_total{kind="tls_handshake"} 1
+secrets_transfer_connections_failed_total{kind="tls_handshake_timeout"} 2
+secrets_transfer_connections_failed_total{kind="malformed"} 3
+secrets_transfer_connections_failed_total{kind="head_too_large"} 4
+secrets_transfer_connections_failed_total{kind="head_timeout"} 5
+secrets_transfer_connections_failed_total{kind="incomplete"} 6
+secrets_transfer_connections_failed_total{kind="deadline"} 7
+secrets_transfer_connections_failed_total{kind="other"} 8
 # HELP secrets_transfer_inflight_bytes Blob bytes reserved in the in-flight budget.
 # TYPE secrets_transfer_inflight_bytes gauge
 secrets_transfer_inflight_bytes{direction="upload"} 1048576

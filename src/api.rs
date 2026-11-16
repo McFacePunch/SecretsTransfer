@@ -36,7 +36,7 @@ use crate::{
     limits::{CounterGuard, InflightPermit, RetryAfter, UploadReservation},
     store::StoreError,
     telemetry::{self, ErrorCode, Flow, StoreErrorKind, StoreOp},
-    types::{Reads, SecretId, StoreKey, write_hex},
+    types::{ItemTag, Reads, SecretId, StoreKey, write_hex},
 };
 
 /// The first byte of every blob: the version of the format. The server
@@ -467,10 +467,12 @@ pub(crate) async fn create(
     }
     let id = SecretId::generate().map_err(|_| ErrorCode::Internal)?;
     let expires_in = upload.ttl_secs;
-    put(state, id.store_key(), blob, upload).await?;
+    let receipt = put(state, id.store_key(), blob, upload).await?;
     // The one place an id leaves the server, and only now that it is stored.
     let id = id.expose_hex();
-    json(StatusCode::CREATED, &Created { id, expires_in })
+    let response = json(StatusCode::CREATED, &Created { id, expires_in })?;
+    receipt.delivered();
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +561,7 @@ struct Revealed {
     body: Bytes,
     remaining: Option<Reads>,
     expires_in: Duration,
+    receipt: Receipt,
 }
 
 /// Whole seconds, rounded up: only an item that is gone has 0 left.
@@ -605,6 +608,7 @@ pub(crate) async fn reveal(
     let headers = response.headers_mut();
     headers.insert(&X_READS_REMAINING, remaining);
     headers.insert(&X_EXPIRES_IN, HeaderValue::from(expires_in));
+    revealed.receipt.delivered();
     Ok(response)
 }
 
@@ -629,13 +633,78 @@ pub(crate) async fn delete(
 // Store calls
 // ---------------------------------------------------------------------------
 
+/// What a store operation did to a secret, and the line that says so.
+///
+/// The line also says whether the client was told (`delivered`), and that
+/// is not known where the answer is sent: an answer can be sent to a request
+/// that is still there and that is dropped before it looks, because its
+/// client has left or its deadline has come. So the line travels with the
+/// answer and is written when this is dropped, which happens exactly once,
+/// by whoever ends up with it. The handler confirms it when the response is
+/// made. Dropped unconfirmed, it says that nobody was told: by the store
+/// task, when nobody was left to send the answer to, or with the request,
+/// when that was dropped with the answer waiting for it.
+#[must_use = "a receipt that is dropped unconfirmed says that the client was not told"]
+struct Receipt {
+    of: Done,
+    delivered: bool,
+}
+
+/// What a store operation did to a secret.
+enum Done {
+    Created {
+        item: ItemTag,
+        size: u64,
+        ttl_secs: u64,
+        reads: Reads,
+    },
+    Revealed {
+        item: ItemTag,
+        size: u64,
+        remaining: Option<Reads>,
+    },
+}
+
+impl Receipt {
+    fn of(of: Done) -> Self {
+        Self {
+            of,
+            delivered: false,
+        }
+    }
+
+    /// The response is made from the answer: the client is being told.
+    fn delivered(mut self) {
+        self.delivered = true;
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        match self.of {
+            Done::Created {
+                item,
+                size,
+                ttl_secs,
+                reads,
+            } => telemetry::secret_created(item, size, ttl_secs, reads, self.delivered),
+            Done::Revealed {
+                item,
+                size,
+                remaining,
+            } => telemetry::secret_revealed(item, size, remaining, self.delivered),
+        }
+    }
+}
+
 /// Runs one store operation in a task of its own and waits for what the
 /// task sends back.
 ///
 /// The task does not end with the request. When the client disconnects or
 /// the deadline fires, this future is dropped, and the operation goes on to
-/// its end and to its log line all the same. A read that the store has
-/// counted is therefore always on record, even when nobody received it.
+/// its end all the same. What it did to a secret is on record whoever is
+/// left to hear of it: see [`Receipt`]. A read that the store has counted
+/// is therefore always logged, even when nobody received it.
 async fn in_task<T, W, F>(op: StoreOp, work: W) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -685,12 +754,13 @@ async fn call<T>(
 
 /// Stores `blob`. The task owns everything the upload holds, and settles it
 /// before it answers: a client that has its answer has its budgets back.
+/// The answer of a secret that is stored is the receipt for it.
 async fn put(
     state: Arc<AppState>,
     key: StoreKey,
     blob: Bytes,
     upload: Upload,
-) -> Result<(), ApiError> {
+) -> Result<Receipt, ApiError> {
     in_task(StoreOp::Put, |answer| async move {
         let Upload {
             ttl_secs,
@@ -714,10 +784,17 @@ async fn put(
         }
         // The store has the blob now, or nobody has.
         drop((slot, permit));
-        let delivered = answer.send(stored).is_ok();
-        if stored.is_ok() {
-            telemetry::secret_created(key.item_tag(), size, ttl_secs, reads, delivered);
-        }
+        let created = stored.map(|()| {
+            Receipt::of(Done::Created {
+                item: key.item_tag(),
+                size,
+                ttl_secs,
+                reads,
+            })
+        });
+        // If nobody is left to take the answer, it comes back in the error
+        // and is dropped here, and its receipt says that nobody was told.
+        let _ = answer.send(created);
     })
     .await
 }
@@ -745,11 +822,16 @@ async fn take(
                     }),
                     remaining: taken.remaining,
                     expires_in: taken.expires_in,
+                    receipt: Receipt::of(Done::Revealed {
+                        item,
+                        size,
+                        remaining: taken.remaining,
+                    }),
                 };
                 // If nobody is left to receive it, the blob comes back in
-                // the error and is dropped here, with all that it holds.
-                let delivered = answer.send(Ok(Some(revealed))).is_ok();
-                telemetry::secret_revealed(item, size, taken.remaining, delivered);
+                // the error and is dropped here, with all that it holds,
+                // and its receipt says that nobody has it.
+                let _ = answer.send(Ok(Some(revealed)));
             }
             Ok(None) => {
                 drop((slot, permit));
@@ -779,7 +861,7 @@ async fn remove(state: Arc<AppState>, key: StoreKey) -> Result<(), ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, net::SocketAddr, sync::Mutex, task::Poll};
+    use std::{io, net::SocketAddr, pin::Pin, sync::Mutex, task::Poll};
 
     use axum::{Router, extract::ConnectInfo};
     use serde_json::Value;
@@ -988,6 +1070,18 @@ mod tests {
             Poll::Ready(())
         })
         .await;
+    }
+
+    /// Polls `future` once and keeps it: a request that has got as far as
+    /// the wait for its store task, and whose connection is still there.
+    async fn begun<F: Future>(future: F) -> Pin<Box<F>> {
+        let mut future = Box::pin(future);
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        future
     }
 
     // ----- errors -----
@@ -1464,6 +1558,79 @@ mod tests {
             let reply = send(&app, reveal(&id)).await;
             reply.assert_error(404, "not_found");
         }
+    }
+
+    /// The store can answer a request that is still there and that is then
+    /// dropped before it looks: its client has closed its sending side, or
+    /// its connection has run out of time. The answer was sent, and nobody
+    /// took it. For a reveal that is a read which is used and a blob which
+    /// nobody has, and the log must not say that it was delivered.
+    #[tokio::test]
+    async fn a_reveal_that_is_dropped_with_its_answer_waiting_is_logged_as_not_delivered() {
+        let app = app(&TIGHT, None);
+        let id = send(&app, create("?reads=1", 1024)).await.id();
+        let (log, guard) = Log::capture();
+        let waiting = begun(app.clone().oneshot(reveal(&id))).await;
+        // The store task runs to its end: the read is taken, and the blob
+        // is sent to a request that is there to take it.
+        tokio::task::yield_now().await;
+        // The blob waits for the request with all that it holds: there is
+        // no room in flight for another one.
+        send(&app, reveal(AN_ID)).await.assert_error(503, "busy");
+        // Whether it is delivered is not known yet, and nothing says so.
+        assert_eq!(log.names(), [] as [&str; 0]);
+
+        drop(waiting);
+        assert_eq!(
+            log.events("secret_revealed"),
+            [serde_json::json!({
+                "item": log.events("secret_revealed")[0]["item"],
+                "size": 1024,
+                "remaining": 0,
+                "delivered": false,
+            })]
+        );
+        assert_eq!(log.names(), ["secret_revealed"]);
+        let cancelled = log.events("request").pop().unwrap();
+        assert_eq!(cancelled["error"], "cancelled");
+        drop(guard);
+        // The read is gone, and the blob that nobody took holds nothing:
+        // the next reveal is a miss, not `busy`, however often it is tried.
+        for _ in 0..6 {
+            let reply = send(&app, reveal(&id)).await;
+            reply.assert_error(404, "not_found");
+        }
+    }
+
+    /// The same for a create: the secret is stored, its id was on its way to
+    /// a request that was dropped before it took it, and nobody knows the id.
+    #[tokio::test]
+    async fn a_create_that_is_dropped_with_its_answer_waiting_is_logged_as_not_delivered() {
+        let state = state(&TIGHT, None);
+        let app = router(Arc::clone(&state));
+        let items = || state.store().items_lost_at_shutdown().unwrap();
+        let (log, _guard) = Log::capture();
+        let waiting = begun(app.clone().oneshot(create("?ttl=60&reads=3", 1024))).await;
+        // The store task runs to its end: the secret is stored, and the
+        // answer is sent to a request that is there to take it.
+        tokio::task::yield_now().await;
+        assert_eq!(items(), 1);
+        assert_eq!(log.names(), [] as [&str; 0]);
+
+        drop(waiting);
+        let created = log.events("secret_created");
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            created[0],
+            serde_json::json!({
+                "item": created[0]["item"],
+                "size": 1024,
+                "ttl_secs": 60,
+                "reads": 3,
+                "delivered": false,
+            })
+        );
+        assert_eq!(log.events("request")[0]["error"], "cancelled");
     }
 
     #[tokio::test]
