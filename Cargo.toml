@@ -9,7 +9,7 @@ description = "End-to-end encrypted, expiring secret and file sharing in a singl
 repository = "https://github.com/McFacePunch/SecretsTransfer"
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["json", "query", "matched-path", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["matched-path", "tokio"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 hyper = { version = "1.12", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }

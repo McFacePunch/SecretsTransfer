@@ -3,6 +3,9 @@
 //! The browser encrypts; this server is a rate-limited, expiring ciphertext
 //! store that counts reads. It never sees plaintext or decryption keys.
 
+mod api;
+pub mod app;
+pub mod assets;
 pub mod config;
 pub mod limits;
 pub mod server;

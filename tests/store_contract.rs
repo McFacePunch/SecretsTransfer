@@ -14,8 +14,11 @@
 //! connects to the server named by `TEST_REDIS_URL`.
 //!
 //! The second part, `memory_only`, pins what only the memory backend has: a
-//! byte quota, a clock that a test can stop, and buffers that are shared
-//! instead of copied.
+//! byte quota, a monotonic clock that a test can stop, and buffers that are
+//! shared instead of copied. Its other clock, the wall clock, cannot be
+//! reached from here. What a jump of that clock does to an item is pinned by
+//! the unit tests in `src/store/memory.rs`, which bring a wall clock of
+//! their own.
 
 use std::{
     collections::HashSet,
@@ -30,6 +33,7 @@ use std::{
 
 use bytes::Bytes;
 use secrets_transfer::{
+    config::MEMORY_ITEM_OVERHEAD,
     store::{MemoryStore, Store, StoreError, Taken},
     telemetry::{self, StoreErrorKind},
     types::{ReadCount, Reads, SecretId, StoreKey},
@@ -133,9 +137,12 @@ fn capture_log() -> (Log, DefaultGuard) {
 /// these numbers the stand-in was caught at least 76 times in every run on
 /// either machine.
 ///
-/// That is for the unoptimised build that `cargo test` makes. An optimised
-/// one is through a lap ten times sooner and is caught far less often, on a
-/// busy machine sometimes not at all, which the test below then reports.
+/// That is for the unoptimised build that `cargo test` makes, where 90 races
+/// in a row caught the stand-in on two, four and twelve busy cores. An
+/// optimised build is through a lap ten times sooner and is caught far less
+/// often: on a busy machine about one race in three caught nothing at all.
+/// So one race that catches nothing says little, and the test below gives
+/// the stand-in `CANARY_ROUNDS` of them.
 ///
 /// The numbers suit a store that answers within nanoseconds. A backend over
 /// the network pays a round trip for every call, and phase 5 may have to
@@ -221,14 +228,13 @@ fn numbered(item: usize) -> Bytes {
     Bytes::copy_from_slice(&item.to_be_bytes())
 }
 
-/// The racing tests prove something only where threads really meet inside
-/// the store. This runs the same race against a stand-in that does what a
-/// store must never do: it looks under one lock and acts under the next.
-/// Where that goes unnoticed, the tests below would pass whatever the store
-/// did. So this test fails there, which is what to expect of a machine that
-/// runs one thread at a time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_race_catches_a_stand_in_that_looks_and_acts_in_two_steps() {
+/// How many races the stand-in of the test below gets to be caught in.
+const CANARY_ROUNDS: usize = 5;
+
+/// One race against a stand-in that does what a store must never do: it
+/// looks under one lock and acts under the next. Returns how many of its
+/// items were handed out more than once.
+fn two_step_takes_caught() -> usize {
     let keys = fresh_keys();
     let present: Mutex<HashSet<StoreKey>> = Mutex::new(keys.iter().copied().collect());
     // A one-read take in two critical sections.
@@ -240,12 +246,35 @@ async fn the_race_catches_a_stand_in_that_looks_and_acts_in_two_steps() {
         seen
     };
     let takes = race(|_, item| std::future::ready(take(item)));
-    let taken_twice = (0..ITEMS)
+    (0..ITEMS)
         .filter(|item| takes.iter().filter(|racer| racer[*item]).count() > 1)
-        .count();
+        .count()
+}
+
+/// The racing tests prove something only where threads really meet inside
+/// the store. This runs the same race against a stand-in that takes in two
+/// steps. Where that goes unnoticed, the tests below would pass whatever the
+/// store did.
+///
+/// A race that catches nothing can be the machine's doing and not the
+/// harness's, and a test may fail only when the code is wrong. So the
+/// stand-in gets `CANARY_ROUNDS` races: the first that catches it is enough,
+/// and the test fails only if none did.
+///
+/// On a machine with a single core it returns at once. Threads run one at a
+/// time there and hardly ever meet inside the store, so the racing tests
+/// prove nothing on such a machine, however many rounds they get. CI runs on
+/// more than one core, and that is where they have to pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_race_catches_a_stand_in_that_looks_and_acts_in_two_steps() {
+    if std::thread::available_parallelism().is_ok_and(|cores| cores.get() == 1) {
+        return;
+    }
+    let caught = (0..CANARY_ROUNDS).any(|_| two_step_takes_caught() > 0);
     assert!(
-        taken_twice > 0,
-        "none of {ITEMS} two-step takes was caught: the races prove nothing on this machine"
+        caught,
+        "no two-step take was caught in {CANARY_ROUNDS} races of {ITEMS} items: \
+         the races prove nothing on this machine"
     );
 }
 
@@ -304,7 +333,7 @@ macro_rules! contract {
 
 contract! {
     sequential: [
-        a_working_store_answers_a_ping,
+        a_working_store_answers_a_ping_and_is_up,
         a_blob_comes_back_byte_for_byte,
         a_take_reports_the_reads_and_the_lifetime_that_are_left,
         a_one_read_item_is_delivered_once,
@@ -326,8 +355,11 @@ contract! {
     ],
 }
 
-async fn a_working_store_answers_a_ping(store: &Store) {
+async fn a_working_store_answers_a_ping_and_is_up(store: &Store) {
     assert_eq!(store.ping().await, Ok(()));
+    // The flag that `GET /readyz` reads cannot say otherwise of a store
+    // that has just answered.
+    assert!(store.is_up());
 }
 
 async fn a_blob_comes_back_byte_for_byte(store: &Store) {
@@ -747,7 +779,12 @@ mod memory_only {
 
     /// What an item of `len` bytes costs against the quota.
     const fn charge(len: u64) -> u64 {
-        len + 256
+        len + MEMORY_ITEM_OVERHEAD
+    }
+
+    /// A blob of exactly the length that is charged `charge`.
+    fn pattern_charged(charge: u64) -> Bytes {
+        pattern(usize::try_from(charge - MEMORY_ITEM_OVERHEAD).unwrap())
     }
 
     /// More than any test here stores.
@@ -763,6 +800,14 @@ mod memory_only {
 
     async fn advance(duration: Duration) {
         tokio::time::advance(duration).await;
+    }
+
+    /// What a take reports while the paused clock stands where it stood at
+    /// the put: all of `ttl`, less the moment that the wall clock took from
+    /// one call to the next. That clock cannot be stopped from here.
+    fn assert_all_but_a_moment_is_left(expires_in: Duration, ttl: Duration) {
+        assert!(expires_in <= ttl, "{expires_in:?}");
+        assert!(expires_in > ttl - SLACK, "{expires_in:?}");
     }
 
     #[test]
@@ -789,6 +834,14 @@ mod memory_only {
     }
 
     // ----- expiry -----
+    //
+    // These tests stop the monotonic clock and move it by hand. The wall
+    // clock runs on beneath them, and an item ends at the first deadline that
+    // either clock reaches. That takes nothing from what is asserted here as
+    // long as a test is not held up for longer than the lifetimes it works
+    // with, which are ten seconds and more. A lifetime of milliseconds is
+    // another matter: what the store makes of those is pinned in the unit
+    // tests.
 
     #[tokio::test(start_paused = true)]
     async fn an_item_is_there_just_before_its_deadline_and_gone_at_it() {
@@ -825,7 +878,7 @@ mod memory_only {
             .put(&key, pattern(10), Reads::Unlimited, seconds(100))
             .await
             .unwrap();
-        assert_eq!(take(&store, &key).await.expires_in, seconds(100));
+        assert_all_but_a_moment_is_left(take(&store, &key).await.expires_in, seconds(100));
         advance(seconds(30)).await;
         assert_eq!(take(&store, &key).await.expires_in, seconds(70));
         advance(Duration::from_millis(69_500)).await;
@@ -860,37 +913,6 @@ mod memory_only {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_lifetime_below_a_millisecond_is_a_millisecond() {
-        const MILLISECOND: Duration = Duration::from_millis(1);
-        let store = with_quota(ROOMY);
-        for ttl in [Duration::ZERO, Duration::from_nanos(999_999)] {
-            let key = fresh_key();
-            store
-                .put(&key, pattern(10), Reads::Unlimited, ttl)
-                .await
-                .unwrap();
-            let taken = take(&store, &key).await;
-            assert_eq!(taken.blob, pattern(10));
-            assert_eq!(taken.expires_in, MILLISECOND);
-
-            advance(MILLISECOND - Duration::from_nanos(1)).await;
-            assert_eq!(take(&store, &key).await.expires_in, Duration::from_nanos(1));
-            advance(Duration::from_nanos(1)).await;
-            assert_gone(&store, &key).await;
-        }
-
-        // A millisecond or more is taken as it is.
-        for ttl in [MILLISECOND, Duration::from_nanos(1_000_001), seconds(1)] {
-            let key = fresh_key();
-            store
-                .put(&key, pattern(10), Reads::Unlimited, ttl)
-                .await
-                .unwrap();
-            assert_eq!(take(&store, &key).await.expires_in, ttl);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_lifetime_the_clock_cannot_represent_is_refused() {
         let store = with_quota(charge(10));
         let key = fresh_key();
@@ -904,7 +926,7 @@ mod memory_only {
         assert_eq!(store.items_lost_at_shutdown(), Some(0));
         assert_gone(&store, &key).await;
         store.put(&key, blob, ONCE, 30 * 24 * HOUR).await.unwrap();
-        assert_eq!(take(&store, &key).await.expires_in, 30 * 24 * HOUR);
+        assert_all_but_a_moment_is_left(take(&store, &key).await.expires_in, 30 * 24 * HOUR);
     }
 
     #[tokio::test(start_paused = true)]
@@ -989,22 +1011,22 @@ mod memory_only {
     // ----- quota -----
 
     #[tokio::test(start_paused = true)]
-    async fn every_item_is_charged_its_length_plus_256_bytes() {
+    async fn every_item_is_charged_its_length_plus_the_overhead() {
         // An empty blob costs the overhead and nothing else.
-        let exact = with_quota(256);
+        let exact = with_quota(MEMORY_ITEM_OVERHEAD);
         exact
             .put(&fresh_key(), Bytes::new(), ONCE, HOUR)
             .await
             .unwrap();
-        let short = with_quota(255);
+        let short = with_quota(MEMORY_ITEM_OVERHEAD - 1);
         assert_eq!(
             short.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
             Err(StoreError::Full)
         );
 
-        // Three items of a hundred bytes need three times 356, whatever
-        // reads they allow.
-        for (quota, fit) in [(3 * 356, 3), (3 * 356 - 1, 2)] {
+        // Three items of a hundred bytes need three times the charge of
+        // one, whatever reads they allow.
+        for (quota, fit) in [(3 * charge(100), 3), (3 * charge(100) - 1, 2)] {
             let store = with_quota(quota);
             let mut stored = 0;
             for reads in [ONCE, limited(200), Reads::Unlimited, ONCE] {
@@ -1020,10 +1042,10 @@ mod memory_only {
 
     #[tokio::test(start_paused = true)]
     async fn an_item_that_exactly_fills_the_room_fits_and_one_byte_more_does_not() {
-        let store = with_quota(1_000);
+        let store = with_quota(charge(100) + charge(388));
         let (first, second) = (fresh_key(), fresh_key());
         store.put(&first, pattern(100), ONCE, HOUR).await.unwrap();
-        // 644 bytes are left: room for a blob of 388.
+        // What is left is room for a blob of 388 bytes, to the byte.
         assert_eq!(
             store.put(&second, pattern(389), ONCE, HOUR).await,
             Err(StoreError::Full)
@@ -1038,7 +1060,7 @@ mod memory_only {
         assert_eq!(take(&store, &second).await.blob, pattern(388));
 
         // The same for an item that has the store to itself.
-        let alone = with_quota(1_000);
+        let alone = with_quota(charge(744));
         assert_eq!(
             alone.put(&first, pattern(745), ONCE, HOUR).await,
             Err(StoreError::Full)
@@ -1048,7 +1070,8 @@ mod memory_only {
 
     #[tokio::test(start_paused = true)]
     async fn a_full_store_refuses_the_put_and_leaves_everything_as_it_was() {
-        let store = with_quota(1_000);
+        // Room for the two items below, and one byte short of a third.
+        let store = with_quota(charge(100) + charge(200) + charge(100) - 1);
         let (counted, unlimited, refused) = (fresh_key(), fresh_key(), fresh_key());
         store
             .put(&counted, pattern(100), limited(3), HOUR)
@@ -1060,7 +1083,7 @@ mod memory_only {
             .unwrap();
         assert_eq!(take(&store, &counted).await.remaining, Some(limited(2)));
 
-        // 188 bytes are left, and this needs 356.
+        // This needs one byte more than is left.
         let blob = pattern(100);
         assert_eq!(
             store.put(&refused, blob.clone(), ONCE, HOUR).await,
@@ -1081,11 +1104,11 @@ mod memory_only {
         let taken = take(&store, &counted).await;
         assert_eq!(taken.blob, pattern(100));
         assert_eq!(taken.remaining, Some(ONCE));
-        assert_eq!(taken.expires_in, HOUR);
+        assert_all_but_a_moment_is_left(taken.expires_in, HOUR);
         let taken = take(&store, &unlimited).await;
         assert_eq!(taken.blob, pattern(200));
         assert_eq!(taken.remaining, Some(Reads::Unlimited));
-        assert_eq!(taken.expires_in, seconds(90));
+        assert_all_but_a_moment_is_left(taken.expires_in, seconds(90));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1156,8 +1179,9 @@ mod memory_only {
 
         // The store is full now, and this needs the room of both expired
         // items, to the byte. No sweeper runs here: the put drops them.
+        let two_rooms = pattern_charged(2 * charge(100));
         store
-            .put(&large, pattern(100 + 356), ONCE, HOUR)
+            .put(&large, two_rooms.clone(), ONCE, HOUR)
             .await
             .unwrap();
         assert!(short.is_unique());
@@ -1172,7 +1196,7 @@ mod memory_only {
         );
         assert_eq!(take(&store, &long_key).await.blob, long);
         assert_eq!(take(&store, &fourth).await.blob, pattern(100));
-        assert_eq!(take(&store, &large).await.blob, pattern(456));
+        assert_eq!(take(&store, &large).await.blob, two_rooms);
     }
 
     /// Looking for room and taking it are one step: however many puts arrive

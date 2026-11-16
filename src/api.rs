@@ -1,0 +1,1500 @@
+//! The API: create, reveal and delete, the instance's public settings, and
+//! the one shape that every error has.
+//!
+//! Three rules run through this file:
+//!
+//! - A request is judged before it costs anything. Whatever can be told from
+//!   the request head is checked before a byte of the body is read, and
+//!   every refusal that does not need the secret comes before the secret is
+//!   touched. A refused reveal therefore never uses up a read.
+//! - A store operation, once begun, is finished and logged whether or not
+//!   the client is still there (see [`in_task`]).
+//! - Nothing but fixed text reaches a client: no text of a dependency, of a
+//!   parser or of a panic. Bodies are parsed here by hand for that reason,
+//!   not by extractors that answer for themselves.
+
+use std::{fmt, future::Future, sync::Arc, time::Duration};
+
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use http_body_util::BodyExt as _;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, MapAccess, Visitor},
+};
+use tokio::sync::oneshot;
+
+use crate::{
+    app::{self, AppState, RequestContext},
+    assets,
+    config::{Config, MIN_SECRET_BYTES, MIN_TTL_SECS},
+    limits::{CounterGuard, InflightPermit, RetryAfter, UploadReservation},
+    store::StoreError,
+    telemetry::{self, ErrorCode, Flow, StoreErrorKind, StoreOp},
+    types::{Reads, SecretId, StoreKey, write_hex},
+};
+
+/// The first byte of every blob: the version of the format. The server
+/// checks this byte and the length, and nothing else of a blob.
+const BLOB_VERSION: u8 = 0x01;
+
+/// The largest body of a reveal or a delete. `{"id":"<32 hex>"}` is 41 bytes.
+const MAX_ID_BODY_BYTES: u64 = 256;
+
+const JSON: &str = "application/json";
+const OCTET_STREAM: &str = "application/octet-stream";
+
+static X_READS_REMAINING: HeaderName = HeaderName::from_static("x-reads-remaining");
+static X_EXPIRES_IN: HeaderName = HeaderName::from_static("x-expires-in");
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// `Retry-After` of `503 busy`: transfers in progress end within seconds.
+const BUSY_RETRY_SECS: u64 = 2;
+
+/// `Retry-After` of `503 unavailable`: the store is given a moment.
+const UNAVAILABLE_RETRY_SECS: u64 = 5;
+
+/// An error response: a status and the body `{"error":"<code>"}`.
+///
+/// There is no field that could hold a message, so an error cannot quote a
+/// request, a dependency or a panic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApiError {
+    code: ErrorCode,
+    retry_after: Option<u64>,
+}
+
+impl From<ErrorCode> for ApiError {
+    fn from(code: ErrorCode) -> Self {
+        let retry_after = match code {
+            ErrorCode::Busy => Some(BUSY_RETRY_SECS),
+            ErrorCode::Unavailable => Some(UNAVAILABLE_RETRY_SECS),
+            _ => None,
+        };
+        Self { code, retry_after }
+    }
+}
+
+/// A rate limit's refusal: `429` with the wait that the limiter worked out.
+impl From<RetryAfter> for ApiError {
+    fn from(RetryAfter(seconds): RetryAfter) -> Self {
+        Self {
+            code: ErrorCode::RateLimited,
+            retry_after: Some(seconds),
+        }
+    }
+}
+
+const fn status(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::BadRequest => StatusCode::BAD_REQUEST,
+        ErrorCode::Forbidden | ErrorCode::CreateNotAllowed => StatusCode::FORBIDDEN,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+        ErrorCode::Timeout => StatusCode::REQUEST_TIMEOUT,
+        ErrorCode::LengthRequired => StatusCode::LENGTH_REQUIRED,
+        ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        ErrorCode::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::Busy | ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        // A label is a fixed lowercase word, so it needs no escaping.
+        let body = format!(r#"{{"error":"{}"}}"#, self.code.label());
+        let mut response = app::respond(status(self.code), JSON, body.into());
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        // For the access log, which has no other way to tell two errors
+        // with one status apart.
+        response.extensions_mut().insert(self.code);
+        response
+    }
+}
+
+fn json(status: StatusCode, body: &impl Serialize) -> Result<Response, ApiError> {
+    let body = serde_json::to_vec(body).map_err(|_| ErrorCode::Internal)?;
+    Ok(app::respond(status, JSON, body.into()))
+}
+
+// ---------------------------------------------------------------------------
+// Reading a request
+// ---------------------------------------------------------------------------
+
+/// A whole number written in decimal digits and nothing else. `u64::from_str`
+/// alone would also take a leading `+`.
+///
+/// A number with more digits than a `u64` holds is still a number, and it
+/// counts as the largest there is: every limit it is held against refuses
+/// it for being too large, and not for being no number.
+fn decimal(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let digits = std::str::from_utf8(text).ok()?;
+    Some(digits.parse().unwrap_or(u64::MAX))
+}
+
+/// Whether the request has one `Content-Type` and it names `expected`. Media
+/// types compare without regard to case, and parameters such as
+/// `; charset=utf-8` are ignored.
+///
+/// Both types that the API takes make a browser ask for permission before a
+/// page of another site may send them (a CORS preflight), and that request
+/// is never granted. So this check is also what keeps other sites' pages
+/// from calling the API.
+fn has_media_type(headers: &HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let media_type = value
+        .as_bytes()
+        .split(|byte| *byte == b';')
+        .next()
+        .unwrap_or_default();
+    media_type
+        .trim_ascii()
+        .eq_ignore_ascii_case(expected.as_bytes())
+}
+
+/// The length that the request declares for its body: its one
+/// `Content-Length`, if that is a plain number. The length cannot be slipped
+/// past this by sending `Transfer-Encoding` as well, because hyper removes
+/// `Content-Length` from such a request.
+pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    decimal(value.as_bytes())
+}
+
+/// Whether the client waits for `100 Continue` before it sends its body.
+/// hyper sends that when the body is first asked for, so a request that is
+/// refused without touching the body never has its body sent at all.
+fn expects_continue(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::EXPECT)
+        .iter()
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
+fn size(bytes: &Bytes) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+/// The next piece of the body, or `None` at its end. Every piece that is
+/// taken is counted for the access log, whatever becomes of it.
+async fn next_chunk(body: &mut Body, context: &RequestContext) -> Result<Option<Bytes>, ApiError> {
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| ErrorCode::BadRequest)?;
+        // What is not data is trailers, and no request here has a use for them.
+        if let Ok(chunk) = frame.into_data() {
+            context.body_bytes_read(size(&chunk));
+            return Ok(Some(chunk));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads a body of exactly `declared` bytes into one buffer of exactly that
+/// size.
+///
+/// The store keeps the buffer it is given and charges its length. A piece as
+/// hyper hands it out is a slice of a much larger read buffer, and keeping
+/// one would hold all of that buffer for as long as the secret lives. Hence
+/// one copy, into an allocation that is as long as the blob.
+///
+/// The declared length is not taken on trust: a body that ends early, goes
+/// on for longer or fails is refused.
+async fn read_exactly(
+    mut body: Body,
+    declared: u64,
+    context: &RequestContext,
+) -> Result<Bytes, ApiError> {
+    let mut buffer = Vec::new();
+    // The length is within the size cap and within the in-flight budget by
+    // now. Should the allocation fail all the same, that is this request's
+    // problem and not the end of the process.
+    usize::try_from(declared)
+        .ok()
+        .and_then(|declared| buffer.try_reserve_exact(declared).ok())
+        .ok_or(ErrorCode::Busy)?;
+    let mut missing = declared;
+    while let Some(chunk) = next_chunk(&mut body, context).await? {
+        missing = missing
+            .checked_sub(size(&chunk))
+            .ok_or(ErrorCode::BadRequest)?;
+        buffer.extend_from_slice(&chunk);
+    }
+    if missing != 0 {
+        return Err(ErrorCode::BadRequest.into());
+    }
+    // A boxed slice has no spare capacity, whatever the allocator gave.
+    Ok(Bytes::from(buffer.into_boxed_slice()))
+}
+
+/// Reads a body of at most [`MAX_ID_BODY_BYTES`], whatever length was
+/// declared, if any.
+async fn read_capped(mut body: Body, context: &RequestContext) -> Result<Vec<u8>, ApiError> {
+    let mut buffer = Vec::new();
+    let mut room = MAX_ID_BODY_BYTES;
+    while let Some(chunk) = next_chunk(&mut body, context).await? {
+        room = room.checked_sub(size(&chunk)).ok_or(ErrorCode::TooLarge)?;
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer)
+}
+
+/// Takes up to `declared` bytes of the body off the connection and keeps
+/// none of them.
+///
+/// hyper closes a connection whose request body was left unread, and a
+/// browser that is still sending then reports a broken connection instead of
+/// the answer. So a refused upload is read to its end first, and only then
+/// answered. Each piece is dropped before the next one is asked for, so no
+/// part of the body is ever held here: the reading costs the read buffer of
+/// its connection, which the memory ceiling counts with the connection
+/// (`config::CONNECTION_MEMORY_BYTES`), and nothing else.
+async fn discard(mut body: Body, declared: u64, context: &RequestContext) {
+    let mut left = declared;
+    while left > 0 {
+        let Ok(Some(chunk)) = next_chunk(&mut body, context).await else {
+            return;
+        };
+        left = left.saturating_sub(size(&chunk));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/config
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct Settings<'a> {
+    max_bytes: u64,
+    ttl: TtlBounds,
+    reads: ReadBounds,
+    create_allowed: bool,
+    logs_client_ip: bool,
+    contact: Option<&'a str>,
+    version: &'static str,
+    assets: String,
+}
+
+#[derive(Serialize)]
+struct TtlBounds {
+    min: u64,
+    default: u64,
+    max: u64,
+}
+
+#[derive(Serialize)]
+struct ReadBounds {
+    default: u8,
+    max: u8,
+    unlimited: bool,
+}
+
+/// What a client needs to know before it creates: the bounds, the defaults,
+/// and whether it may create at all. This is data for the pages; they are
+/// the same bytes on every instance and learn everything else from here.
+pub(crate) async fn config(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let context = RequestContext::of(request.extensions())?;
+    let config = &state.config;
+    if config.create_allow.is_some() {
+        context.asked_about_client();
+    }
+    let mut assets = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = write_hex(&mut assets, &assets::manifest_sha256());
+    json(
+        StatusCode::OK,
+        &Settings {
+            max_bytes: config.max_secret_bytes,
+            ttl: TtlBounds {
+                min: MIN_TTL_SECS,
+                default: config.default_ttl_secs,
+                max: config.max_ttl_secs,
+            },
+            reads: ReadBounds {
+                default: config.default_reads.get(),
+                max: config.max_reads.get(),
+                unlimited: config.allow_unlimited_reads,
+            },
+            create_allowed: config.may_create(&context.client),
+            logs_client_ip: config.log_client_ip,
+            contact: config.contact.as_deref(),
+            version: crate::VERSION,
+            assets,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/secrets
+// ---------------------------------------------------------------------------
+
+/// What an upload holds once it is admitted, and what it was asked to be.
+struct Upload {
+    ttl_secs: u64,
+    reads: Reads,
+    reservation: UploadReservation,
+    slot: CounterGuard,
+    permit: InflightPermit,
+}
+
+#[derive(Serialize)]
+struct Created {
+    id: String,
+    expires_in: u64,
+}
+
+/// The `ttl` and `reads` of a create. Each may be given once, as it is
+/// written and not percent-encoded, and nothing else may be given.
+fn lifetime_and_reads(query: Option<&str>, config: &Config) -> Result<(u64, Reads), ApiError> {
+    let mut ttl = None;
+    let mut reads = None;
+    let parameters = query
+        .filter(|query| !query.is_empty())
+        .into_iter()
+        .flat_map(|query| query.split('&'));
+    for parameter in parameters {
+        match parameter.split_once('=') {
+            Some(("ttl", value)) if ttl.is_none() => {
+                ttl = Some(decimal(value.as_bytes()).ok_or(ErrorCode::BadRequest)?);
+            }
+            Some(("reads", value)) if reads.is_none() => {
+                reads = Some(Reads::parse(value).ok_or(ErrorCode::BadRequest)?);
+            }
+            _ => return Err(ErrorCode::BadRequest.into()),
+        }
+    }
+    let ttl = ttl.unwrap_or(config.default_ttl_secs);
+    let reads = reads.unwrap_or(Reads::Limited(config.default_reads));
+    if config.allows_ttl(ttl) && config.allows_reads(reads) {
+        Ok((ttl, reads))
+    } else {
+        Err(ErrorCode::BadRequest.into())
+    }
+}
+
+/// Steps 3 to 8 of a create: everything that can refuse an upload of an
+/// acceptable declared length before its body is read. What it has taken
+/// when it refuses is given back before it returns.
+fn admit(
+    state: &AppState,
+    context: &RequestContext,
+    query: Option<&str>,
+    declared: u64,
+) -> Result<Upload, ApiError> {
+    if declared < MIN_SECRET_BYTES {
+        return Err(ErrorCode::BadRequest.into());
+    }
+    let (ttl_secs, reads) = lifetime_and_reads(query, &state.config)?;
+    context.asked_about_client();
+    let client = &context.client;
+    if !state.config.may_create(client) {
+        return Err(ErrorCode::CreateNotAllowed.into());
+    }
+    let reservation = state
+        .rate_limits
+        .reserve_upload(client.client, declared)
+        .inspect_err(|_| {
+            telemetry::rate_limited(Flow::Upload, state.config.loggable_client(client.address));
+        })?;
+    let slot = state
+        .transfers
+        .try_acquire(client.client)
+        .ok_or(ErrorCode::Busy)?;
+    let permit = state.inflight.try_upload(declared).ok_or(ErrorCode::Busy)?;
+    Ok(Upload {
+        ttl_secs,
+        reads,
+        reservation,
+        slot,
+        permit,
+    })
+}
+
+/// Stores a blob and answers with its new id.
+pub(crate) async fn create(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let (head, body) = request.into_parts();
+    let context = RequestContext::of(&head.extensions)?;
+    if !has_media_type(&head.headers, OCTET_STREAM) {
+        return Err(ErrorCode::UnsupportedMediaType.into());
+    }
+    let declared = declared_length(&head.headers).ok_or(ErrorCode::LengthRequired)?;
+    if declared > state.config.max_secret_bytes {
+        return Err(ErrorCode::TooLarge.into());
+    }
+    // From here on the body is no larger than a blob may be, so a refusal
+    // can afford to take it off the connection before it answers.
+    let upload = match admit(&state, context, head.uri.query(), declared) {
+        Ok(upload) => upload,
+        Err(refusal) => {
+            if !expects_continue(&head.headers) {
+                discard(body, declared, context).await;
+            }
+            return Err(refusal);
+        }
+    };
+    let blob = read_exactly(body, declared, context).await?;
+    if blob.first() != Some(&BLOB_VERSION) {
+        return Err(ErrorCode::BadRequest.into());
+    }
+    let id = SecretId::generate().map_err(|_| ErrorCode::Internal)?;
+    let expires_in = upload.ttl_secs;
+    put(state, id.store_key(), blob, upload).await?;
+    // The one place an id leaves the server, and only now that it is stored.
+    let id = id.expose_hex();
+    json(StatusCode::CREATED, &Created { id, expires_in })
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/secrets/reveal and /api/v1/secrets/delete
+// ---------------------------------------------------------------------------
+
+/// The body of a reveal or a delete: a JSON object with the one member
+/// `id`, which is a string.
+///
+/// It is read by hand because a derived reader takes more than that: it
+/// would also accept the array `["<id>"]` in place of the object.
+struct IdBody(String);
+
+impl<'de> Deserialize<'de> for IdBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+
+        impl<'de> Visitor<'de> for Object {
+            type Value = IdBody;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object with the one member id")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<IdBody, A::Error> {
+                let mut id = None;
+                while let Some(name) = members.next_key::<String>()? {
+                    if name != "id" || id.is_some() {
+                        return Err(A::Error::custom("not the one member id"));
+                    }
+                    id = Some(members.next_value::<String>()?);
+                }
+                id.map(IdBody).ok_or_else(|| A::Error::custom("no id"))
+            }
+        }
+
+        deserializer.deserialize_map(Object)
+    }
+}
+
+/// Steps 1 to 4 of reveal and delete, which are the same for both: the body
+/// is read and understood, and the request is counted against the limit that
+/// the two share. `None` is an id that is none.
+async fn requested_id(
+    state: &AppState,
+    context: &RequestContext,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Option<SecretId>, ApiError> {
+    if !has_media_type(headers, JSON) {
+        return Err(ErrorCode::UnsupportedMediaType.into());
+    }
+    if declared_length(headers).is_some_and(|declared| declared > MAX_ID_BODY_BYTES) {
+        return Err(ErrorCode::TooLarge.into());
+    }
+    let body = read_capped(body, context).await?;
+    // The parser's own message would quote the body, so it is dropped.
+    let IdBody(id) = serde_json::from_slice(&body).map_err(|_| ErrorCode::BadRequest)?;
+    context.asked_about_client();
+    let client = &context.client;
+    state.rate_limits.reveal(client.client).inspect_err(|_| {
+        telemetry::rate_limited(Flow::Reveal, state.config.loggable_client(client.address));
+    })?;
+    Ok(SecretId::parse(&id))
+}
+
+/// A blob on its way to a client, and what it holds until it has gone.
+///
+/// The response body is made of this, so the in-flight bytes and the
+/// client's transfer slot are given back when hyper has written the blob or
+/// has dropped it with the connection, and not when the handler returns.
+struct Outbound {
+    blob: Bytes,
+    _permit: InflightPermit,
+    _slot: CounterGuard,
+}
+
+impl AsRef<[u8]> for Outbound {
+    fn as_ref(&self) -> &[u8] {
+        &self.blob
+    }
+}
+
+/// One read of an item, as the store task hands it to the handler.
+struct Revealed {
+    body: Bytes,
+    remaining: Option<Reads>,
+    expires_in: Duration,
+}
+
+/// Whole seconds, rounded up: only an item that is gone has 0 left.
+fn whole_seconds(time: Duration) -> u64 {
+    time.as_secs()
+        .saturating_add(u64::from(time.subsec_nanos() > 0))
+}
+
+/// Hands out a blob and uses up one read.
+pub(crate) async fn reveal(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let (head, body) = request.into_parts();
+    let context = RequestContext::of(&head.extensions)?;
+    let not_found = ApiError::from(ErrorCode::NotFound);
+    let Some(id) = requested_id(&state, context, &head.headers, body).await? else {
+        telemetry::reveal_miss(None);
+        return Err(not_found);
+    };
+    let slot = state
+        .transfers
+        .try_acquire(context.client.client)
+        .ok_or(ErrorCode::Busy)?;
+    let permit = state.inflight.try_reveal().ok_or(ErrorCode::Busy)?;
+    // Only now is the secret touched: nothing above has used up a read.
+    let revealed = take(state, id.store_key(), slot, permit)
+        .await?
+        .ok_or(not_found)?;
+
+    let (remaining, expires_in) = match revealed.remaining {
+        // That was the last read, and the item no longer exists.
+        None => (HeaderValue::from_static("0"), 0),
+        Some(Reads::Unlimited) => (
+            HeaderValue::from_static("unlimited"),
+            whole_seconds(revealed.expires_in),
+        ),
+        Some(Reads::Limited(left)) => (
+            HeaderValue::from(u64::from(left.get())),
+            whole_seconds(revealed.expires_in),
+        ),
+    };
+    let mut response = app::respond(StatusCode::OK, OCTET_STREAM, revealed.body);
+    let headers = response.headers_mut();
+    headers.insert(&X_READS_REMAINING, remaining);
+    headers.insert(&X_EXPIRES_IN, HeaderValue::from(expires_in));
+    Ok(response)
+}
+
+/// Destroys an item. The answer is the same whether or not there was one.
+pub(crate) async fn delete(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let (head, body) = request.into_parts();
+    let context = RequestContext::of(&head.extensions)?;
+    if let Some(id) = requested_id(&state, context, &head.headers, body).await? {
+        // An error here is passed on: `204` is a promise that the item is
+        // gone, and without the store's word for it that cannot be said.
+        remove(state, id.store_key()).await?;
+    }
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Store calls
+// ---------------------------------------------------------------------------
+
+/// Runs one store operation in a task of its own and waits for what the
+/// task sends back.
+///
+/// The task does not end with the request. When the client disconnects or
+/// the deadline fires, this future is dropped, and the operation goes on to
+/// its end and to its log line all the same. A read that the store has
+/// counted is therefore always on record, even when nobody received it.
+async fn in_task<T, W, F>(op: StoreOp, work: W) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    W: FnOnce(oneshot::Sender<Result<T, ApiError>>) -> F,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (answer, answered) = oneshot::channel();
+    tokio::spawn(work(answer));
+    answered.await.unwrap_or_else(|_| {
+        // The task ended without a word: it panicked.
+        telemetry::store_error(op, StoreErrorKind::Internal);
+        Err(ErrorCode::Internal.into())
+    })
+}
+
+/// One call of the store, bounded by the store timeout, with its failure
+/// logged and turned into the answer for the client. Nothing is ever tried
+/// again: a write that is repeated is how a secret that was read comes back.
+async fn call<T>(
+    state: &AppState,
+    op: StoreOp,
+    operation: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, ApiError> {
+    let code = match tokio::time::timeout(state.config.store_timeout(), operation).await {
+        Ok(Ok(done)) => return Ok(done),
+        Ok(Err(StoreError::Full)) => {
+            telemetry::store_full();
+            ErrorCode::StorageFull
+        }
+        // The id was drawn at random a moment ago. If it is taken, the
+        // random numbers are not what they should be.
+        Ok(Err(StoreError::Conflict)) => {
+            telemetry::store_error(op, StoreErrorKind::Conflict);
+            ErrorCode::Internal
+        }
+        Ok(Err(StoreError::Unavailable(kind) | StoreError::Fatal(kind))) => {
+            telemetry::store_error(op, kind);
+            ErrorCode::Unavailable
+        }
+        Err(_) => {
+            telemetry::store_error(op, StoreErrorKind::Timeout);
+            ErrorCode::Unavailable
+        }
+    };
+    Err(code.into())
+}
+
+/// Stores `blob`. The task owns everything the upload holds, and settles it
+/// before it answers: a client that has its answer has its budgets back.
+async fn put(
+    state: Arc<AppState>,
+    key: StoreKey,
+    blob: Bytes,
+    upload: Upload,
+) -> Result<(), ApiError> {
+    in_task(StoreOp::Put, |answer| async move {
+        let Upload {
+            ttl_secs,
+            reads,
+            reservation,
+            slot,
+            permit,
+        } = upload;
+        let size = size(&blob);
+        let ttl = Duration::from_secs(ttl_secs);
+        let stored = call(
+            &state,
+            StoreOp::Put,
+            state.store.put(&key, blob, reads, ttl),
+        )
+        .await;
+        match stored {
+            // Only a secret that is stored counts against the hourly limit.
+            Ok(()) => reservation.keep(),
+            Err(_) => drop(reservation),
+        }
+        // The store has the blob now, or nobody has.
+        drop((slot, permit));
+        let delivered = answer.send(stored).is_ok();
+        if stored.is_ok() {
+            telemetry::secret_created(key.item_tag(), size, ttl_secs, reads, delivered);
+        }
+    })
+    .await
+}
+
+/// Takes one read of the item. The permit and the slot travel with the blob
+/// if there is one, and are given back here if there is none.
+async fn take(
+    state: Arc<AppState>,
+    key: StoreKey,
+    slot: CounterGuard,
+    mut permit: InflightPermit,
+) -> Result<Option<Revealed>, ApiError> {
+    in_task(StoreOp::Take, |answer| async move {
+        let item = key.item_tag();
+        match call(&state, StoreOp::Take, state.store.take(&key)).await {
+            Ok(Some(taken)) => {
+                let size = size(&taken.blob);
+                // The permit was taken for the largest blob there can be.
+                permit.trim(size);
+                let revealed = Revealed {
+                    body: Bytes::from_owner(Outbound {
+                        blob: taken.blob,
+                        _permit: permit,
+                        _slot: slot,
+                    }),
+                    remaining: taken.remaining,
+                    expires_in: taken.expires_in,
+                };
+                // If nobody is left to receive it, the blob comes back in
+                // the error and is dropped here, with all that it holds.
+                let delivered = answer.send(Ok(Some(revealed))).is_ok();
+                telemetry::secret_revealed(item, size, taken.remaining, delivered);
+            }
+            Ok(None) => {
+                drop((slot, permit));
+                let _ = answer.send(Ok(None));
+                telemetry::reveal_miss(Some(item));
+            }
+            Err(error) => {
+                drop((slot, permit));
+                let _ = answer.send(Err(error));
+            }
+        }
+    })
+    .await
+}
+
+/// Destroys the item, if there is one.
+async fn remove(state: Arc<AppState>, key: StoreKey) -> Result<(), ApiError> {
+    in_task(StoreOp::Delete, |answer| async move {
+        let deleted = call(&state, StoreOp::Delete, state.store.delete(&key)).await;
+        let _ = answer.send(deleted.map(|_| ()));
+        if deleted == Ok(true) {
+            telemetry::secret_deleted(key.item_tag());
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, net::SocketAddr, sync::Mutex, task::Poll};
+
+    use axum::{Router, extract::ConnectInfo};
+    use serde_json::Value;
+    use tokio::time::Instant;
+    use tower::ServiceExt as _;
+    use tracing::subscriber::DefaultGuard;
+
+    use super::*;
+    use crate::{
+        app::router,
+        store::{Failure, MemoryStore, Store},
+    };
+
+    const PEER: &str = "203.0.113.7";
+
+    /// What reached the log, in the bytes the production formatter wrote.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        /// Collects every line that is logged on this thread, from any
+        /// target and at any level, for as long as the guard is kept. The
+        /// tests run on a runtime of one thread, so that includes the lines
+        /// of the store tasks.
+        fn capture() -> (Self, DefaultGuard) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = telemetry::capture(move || writer.clone(), u32::MAX);
+            (log, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        fn lines(&self) -> Vec<Value> {
+            self.text()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        /// The lines of one event, each without the three fields that
+        /// every line has.
+        fn events(&self, event: &str) -> Vec<Value> {
+            let mut lines = self.lines();
+            lines.retain(|line| line["event"] == event);
+            for line in &mut lines {
+                let fields = line.as_object_mut().unwrap();
+                for common in ["timestamp", "level", "target", "event"] {
+                    assert!(fields.remove(common).is_some());
+                }
+            }
+            lines
+        }
+
+        /// The names of the events that were logged, in order, without the
+        /// access-log lines.
+        fn names(&self) -> Vec<String> {
+            self.lines()
+                .iter()
+                .map(|line| line["event"].as_str().unwrap().to_owned())
+                .filter(|event| event != "request")
+                .collect()
+        }
+    }
+
+    /// The state of an instance with these settings. Its store is the
+    /// memory store, or one that fails in the given way.
+    fn state(settings: &[(&str, &str)], failure: Option<Failure>) -> Arc<AppState> {
+        let config = Config::load(None, settings.iter().copied()).unwrap();
+        let store = match failure {
+            Some(failure) => Store::failing(failure),
+            None => Store::Memory(MemoryStore::new(config.memory_max_bytes)),
+        };
+        AppState::new(config, store)
+    }
+
+    /// The application over such a state.
+    fn app(settings: &[(&str, &str)], failure: Option<Failure>) -> Router {
+        router(state(settings, failure))
+    }
+
+    /// Room in flight for one upload and one reveal, and one upload an hour:
+    /// whatever a request fails to give back is missed by the next one.
+    const TIGHT: [(&str, &str); 4] = [
+        ("ST_MAX_SECRET_BYTES", "1024"),
+        ("ST_MAX_INFLIGHT_BYTES", "2048"),
+        ("ST_MEMORY_MAX_BYTES", "1048576"),
+        ("ST_UPLOAD_BYTES_PER_HOUR", "65536"),
+    ];
+
+    const AN_ID: &str = "00112233445566778899aabbccddeeff";
+
+    fn post(path: &str, content_type: &str, body: Vec<u8>) -> Request {
+        let peer = SocketAddr::new(PEER.parse().unwrap(), 40_000);
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .extension(ConnectInfo(peer))
+            .header("content-type", content_type)
+            .header("content-length", body.len())
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn blob(len: usize) -> Vec<u8> {
+        let mut blob = vec![0xa5; len];
+        blob[0] = BLOB_VERSION;
+        blob
+    }
+
+    fn create(query: &str, len: usize) -> Request {
+        post(&format!("/api/v1/secrets{query}"), OCTET_STREAM, blob(len))
+    }
+
+    fn reveal(id: &str) -> Request {
+        let body = format!(r#"{{"id":"{id}"}}"#);
+        post("/api/v1/secrets/reveal", JSON, body.into_bytes())
+    }
+
+    fn delete(id: &str) -> Request {
+        let body = format!(r#"{{"id":"{id}"}}"#);
+        post("/api/v1/secrets/delete", JSON, body.into_bytes())
+    }
+
+    /// The three operations on the store, each with the request that causes
+    /// it and with its name in the log.
+    fn operations() -> [(&'static str, Request); 3] {
+        [
+            ("put", create("", 64)),
+            ("take", reveal(AN_ID)),
+            ("delete", delete(AN_ID)),
+        ]
+    }
+
+    struct Reply {
+        status: u16,
+        retry_after: Option<String>,
+        reads_remaining: Option<String>,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn text(&self) -> &str {
+            std::str::from_utf8(&self.body).unwrap()
+        }
+
+        #[track_caller]
+        fn assert_error(&self, status: u16, code: &str) {
+            assert_eq!(
+                (self.status, self.text()),
+                (status, &*format!(r#"{{"error":"{code}"}}"#))
+            );
+        }
+
+        fn id(&self) -> String {
+            assert_eq!(self.status, 201, "{}", self.text());
+            let body: Value = serde_json::from_slice(&self.body).unwrap();
+            body["id"].as_str().unwrap().to_owned()
+        }
+    }
+
+    async fn send(app: &Router, request: Request) -> Reply {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let header = |name: &str| {
+            let value = response.headers().get(name)?;
+            Some(value.to_str().unwrap().to_owned())
+        };
+        // Whatever the store did, the answer passed the outermost layer.
+        assert_eq!(header("x-request-id").unwrap().len(), 16);
+        assert_eq!(header("cache-control").unwrap(), "no-store, no-transform");
+        assert!(header("content-security-policy").is_some());
+        Reply {
+            status: response.status().as_u16(),
+            retry_after: header("retry-after"),
+            reads_remaining: header("x-reads-remaining"),
+            // A copy: the buffer of a blob holds its permit and its slot.
+            body: response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        }
+    }
+
+    /// Polls `future` once and drops it, the way a request's future is
+    /// dropped when its connection goes away.
+    async fn poll_once_and_drop(future: impl Future) {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    // ----- errors -----
+
+    /// The table of the API, written out a second time.
+    #[tokio::test]
+    async fn every_code_has_its_status_and_its_retry_after() {
+        let table = [
+            (ErrorCode::BadRequest, 400, "bad_request", None),
+            (ErrorCode::Forbidden, 403, "forbidden", None),
+            (ErrorCode::CreateNotAllowed, 403, "create_not_allowed", None),
+            (ErrorCode::NotFound, 404, "not_found", None),
+            (ErrorCode::MethodNotAllowed, 405, "method_not_allowed", None),
+            (ErrorCode::Timeout, 408, "timeout", None),
+            (ErrorCode::LengthRequired, 411, "length_required", None),
+            (ErrorCode::TooLarge, 413, "too_large", None),
+            (
+                ErrorCode::UnsupportedMediaType,
+                415,
+                "unsupported_media_type",
+                None,
+            ),
+            (ErrorCode::RateLimited, 429, "rate_limited", None),
+            (ErrorCode::Internal, 500, "internal", None),
+            (ErrorCode::Busy, 503, "busy", Some("2")),
+            (ErrorCode::Unavailable, 503, "unavailable", Some("5")),
+            (ErrorCode::StorageFull, 507, "storage_full", None),
+        ];
+        let listed: Vec<ErrorCode> = table.iter().map(|row| row.0).collect();
+        for code in ErrorCode::ALL {
+            assert!(listed.contains(code), "{code:?} is not in the table");
+        }
+        assert_eq!(table.len(), ErrorCode::ALL.len());
+
+        for (code, status, label, retry_after) in table {
+            let response = ApiError::from(code).into_response();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let wait = response.headers().get("retry-after");
+            assert_eq!(wait.map(|wait| wait.to_str().unwrap()), retry_after);
+            // The code travels with the response, for the access log.
+            assert_eq!(response.extensions().get::<ErrorCode>(), Some(&code));
+            assert_eq!(response.headers().len(), 1 + usize::from(wait.is_some()));
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, format!(r#"{{"error":"{label}"}}"#));
+        }
+
+        // A rate limit's refusal carries the limiter's own wait.
+        for seconds in [1, 17, 3600] {
+            let response = ApiError::from(RetryAfter(seconds)).into_response();
+            assert_eq!(response.status().as_u16(), 429);
+            assert_eq!(
+                response.headers()["retry-after"],
+                seconds.to_string().as_str()
+            );
+            assert_eq!(
+                response.extensions().get::<ErrorCode>(),
+                Some(&ErrorCode::RateLimited)
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, r#"{"error":"rate_limited"}"#);
+        }
+    }
+
+    /// The handlers take the client's identity from the outermost layer.
+    /// Where that layer is missing they answer `500` and guess nothing.
+    #[tokio::test]
+    async fn a_handler_outside_the_layers_answers_500() {
+        use axum::routing::{get, post};
+        let bare = Router::new()
+            .route("/api/v1/config", get(config))
+            .route("/api/v1/secrets", post(super::create))
+            .route("/api/v1/secrets/reveal", post(super::reveal))
+            .route("/api/v1/secrets/delete", post(super::delete))
+            .with_state(state(&[], None));
+        let get_config = Request::builder()
+            .uri("/api/v1/config")
+            .body(Body::empty())
+            .unwrap();
+        for request in [get_config, create("", 64), reveal(AN_ID), delete(AN_ID)] {
+            let response = bare.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), 500);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, r#"{"error":"internal"}"#);
+        }
+    }
+
+    // ----- reading a request -----
+
+    #[test]
+    fn a_number_is_decimal_digits_and_nothing_else() {
+        assert_eq!(decimal(b"0"), Some(0));
+        assert_eq!(decimal(b"60"), Some(60));
+        assert_eq!(decimal(b"007"), Some(7));
+        assert_eq!(decimal(b"18446744073709551615"), Some(u64::MAX));
+        // Too large for a `u64` is the largest there is, not nothing.
+        assert_eq!(decimal(b"18446744073709551616"), Some(u64::MAX));
+        assert_eq!(decimal(&[b'9'; 300]), Some(u64::MAX));
+        for text in [
+            &b""[..],
+            b"+1",
+            b"-1",
+            b" 1",
+            b"1 ",
+            b"1.0",
+            b"1e3",
+            b"0x10",
+            b"1_000",
+            b"1,000",
+            b"18446744073709551616x",
+            "\u{661}".as_bytes(),
+            b"\xff",
+        ] {
+            assert_eq!(decimal(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_declared_length_is_the_one_plain_content_length() {
+        let headers = |lengths: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for length in lengths {
+                headers.append(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+            }
+            headers
+        };
+        assert_eq!(declared_length(&headers(&["0"])), Some(0));
+        assert_eq!(declared_length(&headers(&["1053"])), Some(1053));
+        assert_eq!(declared_length(&headers(&[])), None);
+        assert_eq!(declared_length(&headers(&["10", "10"])), None);
+        assert_eq!(declared_length(&headers(&["10, 10"])), None);
+        assert_eq!(declared_length(&headers(&["ten"])), None);
+        assert_eq!(declared_length(&headers(&["-1"])), None);
+    }
+
+    #[test]
+    fn a_client_that_waits_for_100_continue_is_recognised() {
+        let headers = |values: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::EXPECT, HeaderValue::from_static(value));
+            }
+            headers
+        };
+        assert!(expects_continue(&headers(&["100-continue"])));
+        // hyper compares the token without regard to case, and so does this.
+        assert!(expects_continue(&headers(&["100-Continue"])));
+        assert!(!expects_continue(&headers(&[])));
+        assert!(!expects_continue(&headers(&["100"])));
+        assert!(!expects_continue(&headers(&["200-ok"])));
+    }
+
+    #[test]
+    fn a_lifetime_is_rounded_up_to_whole_seconds() {
+        assert_eq!(whole_seconds(Duration::ZERO), 0);
+        assert_eq!(whole_seconds(Duration::from_nanos(1)), 1);
+        assert_eq!(whole_seconds(Duration::from_millis(999)), 1);
+        assert_eq!(whole_seconds(Duration::from_secs(1)), 1);
+        assert_eq!(whole_seconds(Duration::new(1, 1)), 2);
+        assert_eq!(whole_seconds(Duration::from_millis(59_500)), 60);
+        assert_eq!(whole_seconds(Duration::from_secs(604_800)), 604_800);
+        assert_eq!(whole_seconds(Duration::MAX), u64::MAX);
+    }
+
+    // ----- the events of a secret's life -----
+
+    #[tokio::test]
+    async fn every_step_of_a_secrets_life_is_logged_under_one_tag() {
+        let app = app(&[], None);
+        let (log, _guard) = Log::capture();
+
+        let id = send(&app, create("?ttl=600&reads=2", 1053)).await.id();
+        let created = log.events("secret_created");
+        assert_eq!(created.len(), 1);
+        let item = created[0]["item"].as_str().unwrap().to_owned();
+        assert_eq!(
+            created[0],
+            serde_json::json!({
+                "item": item, "size": 1053, "ttl_secs": 600, "reads": 2, "delivered": true,
+            })
+        );
+        // The tag opens nothing: it is no part of the id, nor the id of it.
+        assert!(item.len() == 12 && item.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!id.contains(&item));
+
+        assert_eq!(send(&app, reveal(&id)).await.status, 200);
+        assert_eq!(send(&app, reveal(&id)).await.status, 200);
+        assert_eq!(
+            log.events("secret_revealed"),
+            [
+                serde_json::json!({"item": item, "size": 1053, "remaining": 1, "delivered": true}),
+                serde_json::json!({"item": item, "size": 1053, "remaining": 0, "delivered": true}),
+            ]
+        );
+        // A miss of an id that is one names the item it looked for; a miss
+        // of anything else looked for nothing.
+        send(&app, reveal(&id)).await.assert_error(404, "not_found");
+        send(&app, reveal("no id"))
+            .await
+            .assert_error(404, "not_found");
+        assert_eq!(
+            log.events("reveal_miss"),
+            [serde_json::json!({"item": item}), serde_json::json!({})]
+        );
+
+        // Unlimited reads are the byte 255, and a delete is logged only
+        // when it destroyed something.
+        let other = send(&app, create("?reads=unlimited", 29)).await.id();
+        assert_eq!(send(&app, reveal(&other)).await.status, 200);
+        assert_eq!(send(&app, delete(&other)).await.status, 204);
+        assert_eq!(send(&app, delete(&other)).await.status, 204);
+        assert_eq!(send(&app, delete("no id")).await.status, 204);
+        let created = log.events("secret_created");
+        let other_item = created[1]["item"].as_str().unwrap().to_owned();
+        assert_ne!(other_item, item);
+        assert_eq!(created[1]["reads"], 255);
+        assert_eq!(created[1]["ttl_secs"], 86_400);
+        assert_eq!(log.events("secret_revealed")[2]["remaining"], 255);
+        assert_eq!(
+            log.events("secret_deleted"),
+            [serde_json::json!({"item": other_item})]
+        );
+
+        assert_eq!(
+            log.names(),
+            [
+                "secret_created",
+                "secret_revealed",
+                "secret_revealed",
+                "reveal_miss",
+                "reveal_miss",
+                "secret_created",
+                "secret_revealed",
+                "secret_deleted",
+            ]
+        );
+        // No line holds an id, whole or in part.
+        let text = log.text();
+        for id in [&id, &other] {
+            assert!(!text.contains(&id[..16]) && !text.contains(&id[16..]));
+        }
+    }
+
+    // ----- a store that fails -----
+
+    /// Every failure of the store, for every operation: the answer, the one
+    /// line that is logged for it, and that nothing is said to have happened
+    /// to a secret.
+    #[tokio::test]
+    async fn a_failing_store_is_answered_by_the_kind_of_its_failure() {
+        use StoreErrorKind::{Auth, Connection, Protocol, Server};
+        let failures = [
+            (StoreError::Full, 507, "storage_full", None),
+            (StoreError::Conflict, 500, "internal", Some("conflict")),
+            (
+                StoreError::Unavailable(Connection),
+                503,
+                "unavailable",
+                Some("connection"),
+            ),
+            (
+                StoreError::Unavailable(Server),
+                503,
+                "unavailable",
+                Some("server"),
+            ),
+            (StoreError::Fatal(Auth), 503, "unavailable", Some("auth")),
+            (
+                StoreError::Fatal(Protocol),
+                503,
+                "unavailable",
+                Some("protocol"),
+            ),
+        ];
+        for (error, status, code, kind) in failures {
+            let app = app(&[], Some(Failure::Error(error)));
+            for (op, request) in operations() {
+                let (log, _guard) = Log::capture();
+                let reply = send(&app, request).await;
+                reply.assert_error(status, code);
+                let retry_after = (code == "unavailable").then_some("5");
+                assert_eq!(reply.retry_after.as_deref(), retry_after);
+                match kind {
+                    Some(kind) => {
+                        assert_eq!(log.names(), ["store_error"], "{error:?} {op}");
+                        let line = &log.events("store_error")[0];
+                        assert_eq!(*line, serde_json::json!({"op": op, "kind": kind}));
+                    }
+                    None => assert_eq!(log.names(), ["store_full"], "{error:?} {op}"),
+                }
+                // The request's own line carries the same code.
+                let request = &log.events("request")[0];
+                assert_eq!(
+                    (&request["status"], &request["error"]),
+                    (&status.into(), &code.into())
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_does_not_answer_is_given_up_after_the_store_timeout() {
+        let app = app(&[], Some(Failure::Hang));
+        for (op, request) in operations() {
+            let (log, _guard) = Log::capture();
+            let started = Instant::now();
+            let reply = send(&app, request).await;
+            reply.assert_error(503, "unavailable");
+            assert_eq!(reply.retry_after.as_deref(), Some("5"));
+            // 5 s, and the largest blob at 4 MiB/s: 2.5 s for 10 MiB. That
+            // is before the request's own deadline, so the client is told.
+            assert_eq!(started.elapsed(), Duration::from_millis(7500), "{op}");
+            assert_eq!(log.names(), ["store_error"]);
+            assert_eq!(
+                log.events("store_error")[0],
+                serde_json::json!({"op": op, "kind": "timeout"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_task_that_panics_is_a_500() {
+        let app = app(&[], Some(Failure::Panic));
+        for (op, request) in operations() {
+            let (log, _guard) = Log::capture();
+            let reply = send(&app, request).await;
+            reply.assert_error(500, "internal");
+            assert_eq!(reply.retry_after, None);
+            // Whatever else is running in this process may have the panic
+            // hook that logs a line of its own at this moment.
+            let errors = log.events("store_error");
+            assert_eq!(errors, [serde_json::json!({"op": op, "kind": "internal"})]);
+            let request = &log.events("request")[0];
+            assert_eq!(request["error"], "internal");
+            assert!(!log.text().contains("told to panic"));
+        }
+    }
+
+    /// Nothing is ever tried again, whatever went wrong: a write that is
+    /// repeated is how a secret that was read comes back. A client cannot
+    /// tell, because a second attempt fails like the first. So the count is
+    /// taken where the attempts arrive, in the store.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_call_that_fails_is_made_exactly_once() {
+        use StoreErrorKind::{Auth, Connection};
+        let failures = [
+            Failure::Error(StoreError::Full),
+            Failure::Error(StoreError::Conflict),
+            Failure::Error(StoreError::Unavailable(Connection)),
+            Failure::Error(StoreError::Fatal(Auth)),
+            Failure::Hang,
+            Failure::Panic,
+        ];
+        for failure in failures {
+            let state = state(&[], Some(failure));
+            let app = router(Arc::clone(&state));
+            assert_eq!(state.store().calls(), 0);
+            for (asked, (op, request)) in (1..).zip(operations()) {
+                let reply = send(&app, request).await;
+                assert!(reply.status >= 500, "{failure:?} {op}");
+                assert_eq!(state.store().calls(), asked, "{failure:?} {op}");
+            }
+        }
+    }
+
+    /// Whatever a request held, a store call that fails gives it back before
+    /// the client has its answer: the in-flight bytes, the transfer slot,
+    /// and for an upload its reservation, which only a stored secret keeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_store_call_gives_everything_back() {
+        let unavailable = StoreError::Unavailable(StoreErrorKind::Connection);
+        let failures = [
+            (Failure::Error(StoreError::Full), 507, "storage_full"),
+            (Failure::Error(StoreError::Conflict), 500, "internal"),
+            (Failure::Error(unavailable), 503, "unavailable"),
+            (Failure::Hang, 503, "unavailable"),
+            (Failure::Panic, 500, "internal"),
+        ];
+        for (failure, status, code) in failures {
+            let app = app(&TIGHT, Some(failure));
+            // More requests than there are transfer slots, each as large as
+            // the whole budget in flight and the whole hour's uploads.
+            for _ in 0..6 {
+                let reply = send(&app, create("", 1024)).await;
+                reply.assert_error(status, code);
+                let reply = send(&app, reveal(AN_ID)).await;
+                reply.assert_error(status, code);
+            }
+        }
+    }
+
+    /// A delete is confirmed only on the store's word.
+    #[tokio::test]
+    async fn a_delete_is_confirmed_only_if_the_store_confirmed_it() {
+        let down = StoreError::Unavailable(StoreErrorKind::Connection);
+        let failing = app(&[], Some(Failure::Error(down)));
+        send(&failing, delete(AN_ID))
+            .await
+            .assert_error(503, "unavailable");
+        // An id that is none never reaches the store, so there is nothing
+        // that could fail.
+        assert_eq!(send(&failing, delete("no id")).await.status, 204);
+        send(&failing, reveal("no id"))
+            .await
+            .assert_error(404, "not_found");
+
+        let working = app(&[], None);
+        let id = send(&working, create("", 64)).await.id();
+        for id in [&id, AN_ID, "no id"] {
+            let reply = send(&working, delete(id)).await;
+            assert_eq!((reply.status, reply.text()), (204, ""));
+        }
+        send(&working, reveal(&id))
+            .await
+            .assert_error(404, "not_found");
+    }
+
+    // ----- a client that goes away -----
+
+    /// The store operation of a request that is dropped runs to its end and
+    /// is logged, with `delivered` false. Here it is a create: the request
+    /// is dropped while its store task waits to run.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_whose_request_is_dropped_is_still_stored_and_logged() {
+        let state = state(&TIGHT, None);
+        let app = router(Arc::clone(&state));
+        let items = || state.store().items_lost_at_shutdown().unwrap();
+
+        let (log, guard) = Log::capture();
+        poll_once_and_drop(app.clone().oneshot(create("?ttl=60&reads=3", 1024))).await;
+        assert_eq!((items(), log.names().len()), (0, 0));
+        tokio::task::yield_now().await;
+        assert_eq!(items(), 1);
+        let created = log.events("secret_created");
+        assert_eq!(created.len(), 1);
+        let item = created[0]["item"].clone();
+        assert_eq!(
+            created[0],
+            serde_json::json!({
+                "item": item, "size": 1024, "ttl_secs": 60, "reads": 3, "delivered": false,
+            })
+        );
+        assert_eq!(log.events("request")[0]["error"], "cancelled");
+        drop(guard);
+
+        // It is stored, so it is charged: the hour's one upload is used,
+        // though nobody was told the id. What it held in flight is free, or
+        // this upload would be refused as `busy` before the limit was asked.
+        let reply = send(&app, create("", 1024)).await;
+        reply.assert_error(429, "rate_limited");
+        assert_eq!(reply.retry_after.as_deref(), Some("3600"));
+    }
+
+    /// A read that nobody received is still a read that was used, and it
+    /// is on record.
+    #[tokio::test]
+    async fn a_reveal_whose_request_is_dropped_still_uses_the_read_and_is_logged() {
+        let app = app(&TIGHT, None);
+        let id = send(&app, create("?reads=1", 1024)).await.id();
+        let (log, guard) = Log::capture();
+        poll_once_and_drop(app.clone().oneshot(reveal(&id))).await;
+        assert_eq!(log.names().len(), 0);
+        tokio::task::yield_now().await;
+        let revealed = log.events("secret_revealed");
+        assert_eq!(revealed.len(), 1);
+        assert_eq!(revealed[0]["delivered"], false);
+        assert_eq!(revealed[0]["remaining"], 0);
+        assert_eq!(revealed[0]["size"], 1024);
+        assert_eq!(log.events("request")[0]["error"], "cancelled");
+        drop(guard);
+        // The read is gone, and the blob that nobody took holds nothing:
+        // the next reveal is a miss, not `busy`, however often it is tried.
+        for _ in 0..6 {
+            let reply = send(&app, reveal(&id)).await;
+            reply.assert_error(404, "not_found");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_whose_request_is_dropped_still_destroys_and_is_logged() {
+        let app = app(&[], None);
+        let id = send(&app, create("?reads=unlimited", 64)).await.id();
+        let (log, _guard) = Log::capture();
+        poll_once_and_drop(app.clone().oneshot(delete(&id))).await;
+        assert_eq!(log.names().len(), 0);
+        // The delete runs before the take that this reveal then waits for.
+        assert_eq!(send(&app, reveal(&id)).await.status, 404);
+        assert_eq!(log.names(), ["secret_deleted", "reveal_miss"]);
+    }
+
+    /// A request whose client is still there is told `delivered`, and one
+    /// that fails is not logged as a secret at all.
+    #[tokio::test]
+    async fn a_failed_create_is_not_logged_as_a_secret() {
+        let app = app(&TIGHT, None);
+        let (log, _guard) = Log::capture();
+        let mut wrong_version = blob(64);
+        wrong_version[0] = 0x02;
+        let request = post("/api/v1/secrets", OCTET_STREAM, wrong_version);
+        send(&app, request).await.assert_error(400, "bad_request");
+        send(&app, create("?ttl=1", 64))
+            .await
+            .assert_error(400, "bad_request");
+        assert_eq!(log.names(), [] as [&str; 0]);
+        let reply = send(&app, create("", 64)).await;
+        assert_eq!(reply.status, 201);
+        assert_eq!(reply.reads_remaining, None);
+        assert_eq!(log.names(), ["secret_created"]);
+    }
+}

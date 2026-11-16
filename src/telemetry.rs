@@ -325,6 +325,34 @@ labelled! {
 }
 
 labelled! {
+    /// How a connection ended when it did not end well.
+    ///
+    /// The log does not show all of these. A request that is not HTTP is
+    /// answered by the HTTP library itself, below the application, and a
+    /// connection can end before its request has reached the application:
+    /// neither has a `request` line. So every connection that ends in a
+    /// failure is counted, under one of these kinds and never by the text
+    /// of an error.
+    pub enum ConnectionFailure {
+        /// The request head was not HTTP/1.1. It was answered with a bare 400.
+        Malformed => "malformed",
+        /// The request head was larger than a head may be. It was answered
+        /// with a bare 431.
+        HeadTooLarge => "head_too_large",
+        /// The request head did not arrive in time.
+        HeadTimeout => "head_timeout",
+        /// The client closed the connection in the middle of a message, or
+        /// before its request was answered.
+        Incomplete => "incomplete",
+        /// The connection reached its total deadline and was cut.
+        Deadline => "deadline",
+        /// Anything else: as a rule an I/O error, such as a connection that
+        /// was reset while its response was written.
+        Other => "other",
+    }
+}
+
+labelled! {
     /// Which of its three forms `ST_TRUSTED_PROXIES` takes.
     pub enum ProxyMode {
         Unset => "unset",
@@ -933,6 +961,7 @@ pub struct Metrics {
     client_ip_unresolved: AtomicU64,
     connections_active: AtomicU64,
     connections_rejected: AtomicU64,
+    connections_failed: Counters<{ ConnectionFailure::ALL.len() }>,
     inflight_bytes: Counters<{ Flow::ALL.len() }>,
     tls_reload_failures: AtomicU64,
     panics: AtomicU64,
@@ -983,6 +1012,7 @@ impl Metrics {
             client_ip_unresolved: AtomicU64::new(0),
             connections_active: AtomicU64::new(0),
             connections_rejected: AtomicU64::new(0),
+            connections_failed: Counters::new(),
             inflight_bytes: Counters::new(),
             tls_reload_failures: AtomicU64::new(0),
             panics: AtomicU64::new(0),
@@ -1023,6 +1053,11 @@ impl Metrics {
     /// A connection was refused because of a connection cap.
     pub fn connection_rejected(&self) {
         self.connections_rejected.fetch_add(1, Relaxed);
+    }
+
+    /// A connection ended in a failure below the application.
+    pub fn connection_failed(&self, kind: ConnectionFailure) {
+        self.connections_failed.add(kind as usize, 1);
     }
 
     /// Blob bytes entered the in-flight budget.
@@ -1218,6 +1253,24 @@ impl Metrics {
             &[],
             self.connections_rejected.load(Relaxed),
         );
+
+        family(
+            &mut out,
+            "connections_failed_total",
+            "counter",
+            "Connections that ended in a failure below the application, by kind.",
+        );
+        for (kind, count) in ConnectionFailure::ALL
+            .iter()
+            .zip(self.connections_failed.values())
+        {
+            sample(
+                &mut out,
+                "connections_failed_total",
+                &[("kind", kind.label())],
+                count,
+            );
+        }
 
         family(
             &mut out,
@@ -2966,6 +3019,12 @@ mod tests {
         let _third = metrics.connection_opened();
         drop(first);
         metrics.connection_rejected();
+        // Each kind a number of its own, so that no two can be mixed up.
+        for (times, kind) in (1..).zip(ConnectionFailure::ALL) {
+            for _ in 0..times {
+                metrics.connection_failed(*kind);
+            }
+        }
         metrics.inflight_add(Flow::Upload, 1_048_576);
         metrics.inflight_add(Flow::Reveal, 10_485_760);
         metrics.inflight_sub(Flow::Reveal, 10_485_000);
@@ -3018,7 +3077,7 @@ mod tests {
                 assert!(value.parse::<f64>().is_ok(), "{line}");
             }
         }
-        assert_eq!(families.len(), 22);
+        assert_eq!(families.len(), 23);
         // Every histogram has the mandatory +Inf bucket, equal to its count.
         assert_eq!(text.matches("le=\"+Inf\"").count(), Route::ALL.len());
     }
@@ -3215,6 +3274,14 @@ secrets_transfer_connections_active 2
 # HELP secrets_transfer_connections_rejected_total Connections refused by a connection cap.
 # TYPE secrets_transfer_connections_rejected_total counter
 secrets_transfer_connections_rejected_total 1
+# HELP secrets_transfer_connections_failed_total Connections that ended in a failure below the application, by kind.
+# TYPE secrets_transfer_connections_failed_total counter
+secrets_transfer_connections_failed_total{kind="malformed"} 1
+secrets_transfer_connections_failed_total{kind="head_too_large"} 2
+secrets_transfer_connections_failed_total{kind="head_timeout"} 3
+secrets_transfer_connections_failed_total{kind="incomplete"} 4
+secrets_transfer_connections_failed_total{kind="deadline"} 5
+secrets_transfer_connections_failed_total{kind="other"} 6
 # HELP secrets_transfer_inflight_bytes Blob bytes reserved in the in-flight budget.
 # TYPE secrets_transfer_inflight_bytes gauge
 secrets_transfer_inflight_bytes{direction="upload"} 1048576

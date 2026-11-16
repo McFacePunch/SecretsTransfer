@@ -23,6 +23,8 @@
 //!   logs what happened to an item; the one exception is the corrupt counter
 //!   above, which only the store gets to see.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -45,6 +47,72 @@ const MIN_TTL: Duration = Duration::from_millis(1);
 pub enum Store {
     /// Everything is held in this process and lost with it.
     Memory(MemoryStore),
+    /// No backend at all: every operation ends the way a test chose. The
+    /// tests of the HTTP layer use it for the failures that no real backend
+    /// produces on demand. Made by [`Store::failing`].
+    #[cfg(test)]
+    Failing(Failing),
+}
+
+/// How every operation of [`Store::Failing`] ends.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub enum Failure {
+    /// With this error.
+    Error(StoreError),
+    /// Not at all: only the caller's timeout ends the wait.
+    Hang,
+    /// In a panic.
+    Panic,
+}
+
+#[cfg(test)]
+impl Failure {
+    async fn end<T>(self) -> Result<T, StoreError> {
+        match self {
+            Failure::Error(error) => Err(error),
+            Failure::Hang => std::future::pending().await,
+            Failure::Panic => panic!("the store was told to panic"),
+        }
+    }
+}
+
+/// The state of [`Store::Failing`]: how its operations end, and how many of
+/// them were asked for.
+#[cfg(test)]
+pub struct Failing {
+    failure: Failure,
+    calls: AtomicUsize,
+}
+
+#[cfg(test)]
+impl Failing {
+    /// A put, a take or a delete: counted, and then ended as chosen.
+    async fn call<T>(&self) -> Result<T, StoreError> {
+        self.calls.fetch_add(1, Relaxed);
+        self.failure.end().await
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// A store without a backend, whose every operation ends in `failure`.
+    pub fn failing(failure: Failure) -> Self {
+        Store::Failing(Failing {
+            failure,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    /// How many puts, takes and deletes a store without a backend was asked
+    /// for. A caller that tries a failed operation a second time shows here,
+    /// and nowhere else: its client gets the same answer either way.
+    pub fn calls(&self) -> usize {
+        match self {
+            Store::Memory(_) => panic!("only a store without a backend counts its calls"),
+            Store::Failing(failing) => failing.calls.load(Relaxed),
+        }
+    }
 }
 
 /// What one successful [`Store::take`] hands out.
@@ -84,13 +152,18 @@ impl Store {
     /// and is left untouched, and an expired one counts as absent. An item
     /// that does not fit gives [`StoreError::Full`]. The item becomes
     /// unreadable `ttl` after this call, or one millisecond after it if `ttl`
-    /// is shorter than that. The memory backend counts that time on a clock
-    /// that stands still while the host is suspended: see [`memory`].
+    /// is shorter than that. The memory backend counts that time on two
+    /// clocks, the monotonic one and the wall clock, and the item is gone as
+    /// soon as either has counted it down. So neither a wall clock that is
+    /// set back nor a host that is suspended, which stops the monotonic
+    /// clock, keeps an item readable for longer: see [`memory`].
     ///
     /// The memory backend keeps `blob` itself and counts its length against
-    /// the quota, so `blob` has to be a buffer of its own. A slice of a
-    /// larger buffer, such as a frame of a request body, keeps all of that
-    /// buffer alive, and the quota sees none of the rest.
+    /// the quota, so `blob` has to be a buffer of its own, and no larger
+    /// than its length. A slice of a larger buffer, such as a frame of a
+    /// request body, keeps all of that buffer alive, and so does a buffer
+    /// that was allocated with room to grow. The quota sees none of the
+    /// rest.
     pub async fn put(
         &self,
         key: &StoreKey,
@@ -101,6 +174,8 @@ impl Store {
         let ttl = ttl.max(MIN_TTL);
         match self {
             Store::Memory(store) => store.put(key, blob, reads, ttl),
+            #[cfg(test)]
+            Store::Failing(failing) => failing.call().await,
         }
     }
 
@@ -111,6 +186,8 @@ impl Store {
     pub async fn take(&self, key: &StoreKey) -> Result<Option<Taken>, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.take(key)),
+            #[cfg(test)]
+            Store::Failing(failing) => failing.call().await,
         }
     }
 
@@ -118,6 +195,8 @@ impl Store {
     pub async fn delete(&self, key: &StoreKey) -> Result<bool, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.delete(key)),
+            #[cfg(test)]
+            Store::Failing(failing) => failing.call().await,
         }
     }
 
@@ -126,6 +205,21 @@ impl Store {
         match self {
             // The map is in this process: there is nothing to reach.
             Store::Memory(_) => Ok(()),
+            #[cfg(test)]
+            Store::Failing(failing) => failing.failure.end().await,
+        }
+    }
+
+    /// Whether the store is working, as far as this process knows. This is
+    /// the flag that `GET /readyz` reads: it is answered from memory and
+    /// never calls the store.
+    pub fn is_up(&self) -> bool {
+        match self {
+            // The map is in this process: it cannot be down while this runs.
+            // A full store is up too, and serves every read.
+            Store::Memory(_) => true,
+            #[cfg(test)]
+            Store::Failing(_) => false,
         }
     }
 
@@ -134,6 +228,8 @@ impl Store {
     pub async fn run_maintenance(&self) {
         match self {
             Store::Memory(store) => store.sweep_forever().await,
+            #[cfg(test)]
+            Store::Failing(_) => std::future::pending().await,
         }
     }
 
@@ -142,6 +238,8 @@ impl Store {
     pub fn items_lost_at_shutdown(&self) -> Option<u64> {
         match self {
             Store::Memory(store) => Some(store.live_items()),
+            #[cfg(test)]
+            Store::Failing(_) => None,
         }
     }
 }

@@ -1,0 +1,1279 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+//! Log hygiene: nothing that a client sends reaches the log, and nothing
+//! that names a secret.
+//!
+//! The service runs here as it does in production: the accept loop of
+//! `server::serve` over the router of `app::router`, on a loopback socket,
+//! spoken to in raw HTTP/1.1. Its log goes through the production formatter
+//! into a buffer. The subscriber is installed for the whole process and
+//! admits every target down to TRACE, which is more than production lets
+//! through: a line of a dependency would show up here as well.
+//!
+//! The test puts a canary, a marker that occurs nowhere else, into every
+//! place of a request that a client controls, and into the settings. It then
+//! drives every route, and every refusal that a client can cause over a
+//! socket without waiting for a deadline, and holds the log to three rules:
+//!
+//! - every event that those requests must cause was logged, so the test
+//!   cannot pass because nothing was written;
+//! - every line is one flat JSON object with allow-listed field names;
+//! - no canary and no id of a stored secret is in any line: not as it is,
+//!   not in another letter case, not as hex, not as the decimal numbers of
+//!   its bytes, not as base64 in either alphabet at any alignment, not
+//!   broken up by punctuation, and not cut down to a piece of it.
+
+use std::{
+    collections::BTreeSet,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use aws_lc_rs::digest;
+use secrets_transfer::{
+    app::{AppState, router},
+    assets,
+    config::{Config, MEMORY_ITEM_OVERHEAD},
+    server::{Limits, serve},
+    store::{MemoryStore, Store},
+    telemetry::{self, LOG_KEYS},
+};
+use serde_json::{Map, Value};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
+
+/// No step below takes a second. This only keeps a broken one from hanging
+/// the test run.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+// ---------------------------------------------------------------------------
+// What must stay out of the log, and how it is looked for
+// ---------------------------------------------------------------------------
+
+/// How long a piece of a hidden value has to be for the search to report
+/// it. Long enough that no piece occurs by chance, and short enough that a
+/// value which was cut off on its way into a line is still found.
+const PIECE: usize = 12;
+
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    assert!(text.len().is_multiple_of(2));
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+/// The bytes as decimal numbers, one after the other.
+fn decimal(bytes: &[u8]) -> String {
+    bytes.iter().map(u8::to_string).collect()
+}
+
+/// Base64 without padding.
+fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+        let mut bits = 0_u32;
+        for index in 0..3 {
+            bits = (bits << 8) | u32::from(group.get(index).copied().unwrap_or(0));
+        }
+        // One byte fills two characters, two fill three, three fill four.
+        for index in 0..=group.len() {
+            let six = (bits >> (18 - 6 * index)) & 0x3f;
+            text.push(char::from(alphabet[usize::try_from(six).unwrap()]));
+        }
+    }
+    text
+}
+
+/// The base64 characters that `bytes` produce wherever they stand in a
+/// longer run of bytes: one text for each of the three positions they can
+/// have within a group of three. The characters at either end that also
+/// depend on the neighbouring bytes are left out.
+fn base64_at_any_alignment(bytes: &[u8], alphabet: &[u8; 64]) -> Vec<String> {
+    (0..3)
+        .map(|before| {
+            let mut shifted = vec![0_u8; before];
+            shifted.extend_from_slice(bytes);
+            let encoded = base64(&shifted, alphabet);
+            let first = (8 * before).div_ceil(6);
+            let end = 8 * shifted.len() / 6;
+            encoded[first..end].to_owned()
+        })
+        .collect()
+}
+
+/// `text` in lower case, with everything taken out that is neither a letter
+/// nor a digit.
+///
+/// A value does not have to stand in a line in one piece. The bytes of an
+/// id that are formatted for debugging are numbers with brackets, commas
+/// and spaces between them, an id can be written with dashes like a UUID,
+/// and a path can be percent-encoded. Without what stands in between, each
+/// of these is the value again, in a form that the search knows.
+fn squeezed(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// One value that must not reach the log, and where the test put it.
+struct Hidden {
+    place: String,
+    bytes: Vec<u8>,
+}
+
+/// Where a form of a hidden value is looked for.
+#[derive(Clone, Copy)]
+enum Haystack {
+    /// The log as it is. Base64 means something only in its own letters.
+    AsWritten,
+    /// The log after [`squeezed`]: for what is spelled in letters and digits
+    /// alone, in either case, and may be broken up by anything else.
+    Squeezed,
+}
+
+/// Every form in which `hidden` could stand in a line, by name, and where
+/// each is looked for.
+fn forms(hidden: &Hidden) -> Vec<(&'static str, String, Haystack)> {
+    let mut forms = Vec::new();
+    // A header name is put into lower case by the HTTP library, and hex is
+    // written in either case: both are found in the squeezed log.
+    if let Ok(text) = std::str::from_utf8(&hidden.bytes)
+        && text.is_ascii()
+    {
+        forms.push(("as it is", squeezed(text), Haystack::Squeezed));
+    }
+    forms.push(("in hex", hex(&hidden.bytes), Haystack::Squeezed));
+    forms.push((
+        "as decimal numbers",
+        decimal(&hidden.bytes),
+        Haystack::Squeezed,
+    ));
+    for (name, alphabet) in [("in base64", STANDARD), ("in URL-safe base64", URL_SAFE)] {
+        for text in base64_at_any_alignment(&hidden.bytes, alphabet) {
+            forms.push((name, text, Haystack::AsWritten));
+        }
+    }
+    forms
+}
+
+/// The hidden values of which `log` holds a piece, each with its place and
+/// the form it was found in.
+fn found_in(log: &str, hidden: &[Hidden]) -> Vec<String> {
+    let squeezed = squeezed(log);
+    let mut found = Vec::new();
+    for value in hidden {
+        for (form, needle, haystack) in forms(value) {
+            let haystack = match haystack {
+                Haystack::AsWritten => log,
+                Haystack::Squeezed => squeezed.as_str(),
+            };
+            // A form that is shorter than a piece would be looked for
+            // whole, and a few characters are found anywhere.
+            assert!(needle.len() >= PIECE, "{}: too short {form}", value.place);
+            // Every form is ASCII, so any window of it is text.
+            let pieces = needle.as_bytes().windows(PIECE);
+            let leaked = pieces
+                .map(|piece| std::str::from_utf8(piece).unwrap())
+                .any(|piece| haystack.contains(piece));
+            if leaked {
+                found.push(format!("{} ({form})", value.place));
+            }
+        }
+    }
+    found
+}
+
+/// The canaries and ids of one test run.
+#[derive(Default)]
+struct Secrets(Vec<Hidden>);
+
+impl Secrets {
+    fn hide(&mut self, place: &str, bytes: Vec<u8>) {
+        assert!(bytes.len() >= PIECE, "{place}: too short to be told apart");
+        self.0.push(Hidden {
+            place: place.to_owned(),
+            bytes,
+        });
+    }
+
+    /// A canary for `place`: 32 letters and digits that look random and are
+    /// the same on every run, so that a failure can be repeated.
+    fn canary(&mut self, place: &str) -> String {
+        assert!(
+            self.0.iter().all(|hidden| hidden.place != place),
+            "{place} has a canary already"
+        );
+        let seed = digest::digest(&digest::SHA256, format!("canary for {place}").as_bytes());
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let text: String = seed
+            .as_ref()
+            .iter()
+            .map(|byte| char::from(letters[usize::from(*byte) % letters.len()]))
+            .collect();
+        self.hide(place, text.clone().into_bytes());
+        text
+    }
+
+    /// A canary that has the shape of an id: 32 lowercase hex characters.
+    fn id_shaped_canary(&mut self, place: &str) -> String {
+        let seed = digest::digest(&digest::SHA256, format!("id for {place}").as_bytes());
+        let id = hex(&seed.as_ref()[..16]);
+        self.id(place, &id);
+        id
+    }
+
+    /// An id: neither its text nor the sixteen bytes it stands for may be
+    /// logged in any form.
+    fn id(&mut self, place: &str, id: &str) {
+        assert_eq!(id.len(), 32, "{place}");
+        self.hide(place, id.as_bytes().to_vec());
+        self.hide(&format!("the bytes of {place}"), unhex(id));
+    }
+}
+
+/// The search is what the test rests on, so it is tried on values that are
+/// known to be there, in every form, and on text that holds none.
+#[test]
+fn the_search_finds_a_hidden_value_in_every_form() {
+    // RFC 4648, section 10, without the padding.
+    for (bytes, encoded) in [
+        ("", ""),
+        ("f", "Zg"),
+        ("fo", "Zm8"),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg"),
+        ("fooba", "Zm9vYmE"),
+        ("foobar", "Zm9vYmFy"),
+    ] {
+        assert_eq!(base64(bytes.as_bytes(), STANDARD), encoded);
+    }
+    assert_eq!(base64(&[0xfb, 0xff, 0xbf], STANDARD), "+/+/");
+    assert_eq!(base64(&[0xfb, 0xff, 0xbf], URL_SAFE), "-_-_");
+    assert_eq!(unhex("000fa0ff"), [0x00, 0x0f, 0xa0, 0xff]);
+    assert_eq!(hex(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+
+    let mut secrets = Secrets::default();
+    let canary = secrets.canary("a header");
+    let id = secrets.id_shaped_canary("an id");
+    assert_eq!(canary.len(), 32);
+    assert!(canary.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    assert_ne!(canary, Secrets::default().canary("another header"));
+    assert_eq!(id.len(), 32);
+    assert!(
+        id.bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    let hidden = &secrets.0;
+    let found = |text: &str| found_in(text, hidden);
+
+    // A log that holds none of them, though it holds much that looks alike.
+    let innocent = r#"{"timestamp":"2026-11-15T08:12:34.123456Z","level":"INFO","event":"request","request_id":"597f15378d2359e9","item":"0f1e2d3c4b5a","assets_sha256":"f9c6f871e41c80bab96432490ecf6d465f88fe9a99121b0d474053d8b41b0b96","client":"127.0.0.1"}"#;
+    assert_eq!(found(innocent), [] as [&str; 0]);
+
+    let line = |value: &str| format!(r#"{{"event":"request","leak":"{value}"}}"#);
+    // As it is, in another case, and cut down to a piece from its start,
+    // its middle or its end.
+    assert_eq!(found(&line(&canary)), ["a header (as it is)"]);
+    assert_eq!(
+        found(&line(&canary.to_lowercase())),
+        ["a header (as it is)"]
+    );
+    for piece in [&canary[..12], &canary[..15], &canary[13..31], &canary[20..]] {
+        assert_eq!(found(&line(piece)), ["a header (as it is)"], "{piece}");
+    }
+    // A piece that is too short to mean anything is not reported.
+    assert_eq!(found(&line(&canary[..11])), [] as [&str; 0]);
+    // Broken up by something that is neither a letter nor a digit.
+    let dashed: Vec<&str> = (0..canary.len())
+        .step_by(4)
+        .map(|at| &canary[at..at + 4])
+        .collect();
+    assert_eq!(found(&line(&dashed.join("-"))), ["a header (as it is)"]);
+    // In hex, in either case, and percent-encoded.
+    assert_eq!(found(&line(&hex(canary.as_bytes()))), ["a header (in hex)"]);
+    assert_eq!(
+        found(&line(&hex(canary.as_bytes()).to_uppercase())),
+        ["a header (in hex)"]
+    );
+    let percent_encoded: String = canary.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    assert_eq!(found(&line(&percent_encoded)), ["a header (in hex)"]);
+    // The way bytes are formatted for debugging: as numbers.
+    assert_eq!(
+        found(&line(&format!("{:?}", canary.as_bytes()))),
+        ["a header (as decimal numbers)"]
+    );
+    assert_eq!(
+        found(&line(&format!("{:02x?}", &canary.as_bytes()[..10]))),
+        ["a header (in hex)"]
+    );
+    // In base64, wherever it stands within what was encoded.
+    for before in ["", "x", "xy", "xyz", "Cookie: session="] {
+        let wrapped = format!("{before}{canary}; path=/");
+        for (alphabet, form) in [
+            (STANDARD, "a header (in base64)"),
+            (URL_SAFE, "a header (in URL-safe base64)"),
+        ] {
+            let encoded = base64(wrapped.as_bytes(), alphabet);
+            let found = found(&line(&encoded));
+            assert!(found.contains(&form.to_owned()), "{before:?}: {found:?}");
+        }
+    }
+
+    // An id is looked for as its text and as the bytes it stands for.
+    assert_eq!(
+        found(&line(&id)),
+        ["an id (as it is)", "the bytes of an id (in hex)"]
+    );
+    assert_eq!(
+        found(&line(&id.to_uppercase())),
+        ["an id (as it is)", "the bytes of an id (in hex)"]
+    );
+    let in_base64 = found(&line(&base64(&unhex(&id), STANDARD)));
+    assert!(in_base64.contains(&"the bytes of an id (in base64)".to_owned()));
+    let in_base64 = found(&line(&base64(id.as_bytes(), URL_SAFE)));
+    assert!(in_base64.contains(&"an id (in URL-safe base64)".to_owned()));
+    // The first and the last twelve characters of an id are found, and so
+    // is an id that is written like a UUID.
+    let both = ["an id (as it is)", "the bytes of an id (in hex)"];
+    assert_eq!(found(&line(&id[..12])), both);
+    assert_eq!(found(&line(&id[20..])), both);
+    assert_eq!(found(&line(&id[..11])), [] as [&str; 0]);
+    let like_a_uuid = [&id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..]].join("-");
+    assert_eq!(found(&line(&like_a_uuid)), both);
+    // Its sixteen bytes, formatted for debugging, in decimal and in hex.
+    let bytes = unhex(&id);
+    assert_eq!(
+        found(&line(&format!("{bytes:?}"))),
+        ["the bytes of an id (as decimal numbers)"]
+    );
+    assert_eq!(found(&line(&format!("{bytes:02x?}"))), both);
+    assert_eq!(found(&line(&format!("{bytes:02X?}"))), both);
+    assert_eq!(decimal(&[0, 7, 42, 255]), "0742255");
+    assert_eq!(squeezed("[De, AD]-%be:ef\n"), "deadbeef");
+}
+
+// ---------------------------------------------------------------------------
+// The log
+// ---------------------------------------------------------------------------
+
+/// What the production formatter wrote.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type Line = Map<String, Value>;
+
+/// The name of the event that `line` reports. Every line of this crate has
+/// one. A line without one is a line of somebody else's, which the log of
+/// this service must not hold.
+fn event_of(line: &Line) -> &str {
+    line.get("event")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("a line that reports no event: {line:?}"))
+}
+
+/// The lines of a log, each of which has to be one JSON object.
+fn lines_of(text: &str) -> Vec<Line> {
+    assert!(text.is_empty() || text.ends_with('\n'));
+    text.lines()
+        .map(|line| {
+            serde_json::from_str::<Line>(line)
+                .unwrap_or_else(|_| panic!("not a JSON object: {line}"))
+        })
+        .collect()
+}
+
+impl Log {
+    /// Sends every line of this process to a new buffer, whatever thread
+    /// writes it. This can be done once in a process, which is why the whole
+    /// run is one test.
+    fn of_the_process() -> Self {
+        let log = Self::default();
+        let writer = log.clone();
+        // Every target at TRACE, and a budget that suppresses nothing.
+        let subscriber = telemetry::capture(move || writer.clone(), u32::MAX);
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other logger is installed in this process");
+        log
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("the log is UTF-8")
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        lines_of(&self.text())
+    }
+
+    fn events(&self, event: &str) -> Vec<Line> {
+        let mut lines = self.lines();
+        lines.retain(|line| event_of(line) == event);
+        lines
+    }
+
+    /// The names of the events that were logged so far.
+    fn names(&self) -> BTreeSet<String> {
+        let lines = self.lines();
+        lines.iter().map(|line| event_of(line).to_owned()).collect()
+    }
+
+    /// The access-log line of the request that was answered last.
+    fn last_request(&self) -> Line {
+        self.events("request").pop().expect("a request was logged")
+    }
+
+    /// Waits until `holds` of the log. The line of a request is written
+    /// before its answer is sent, but what a store task logs, and the line
+    /// of a request that got no answer, come when they come.
+    async fn until(&self, what: &str, holds: impl Fn(&Self) -> bool) {
+        let waiting = async {
+            while !holds(self) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, waiting)
+            .await
+            .unwrap_or_else(|_| panic!("never logged: {what}\n{}", self.text()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The service and its clients
+// ---------------------------------------------------------------------------
+
+/// One instance of the service on a loopback port of its own.
+struct Instance {
+    address: SocketAddr,
+    state: Arc<AppState>,
+    stop: oneshot::Sender<()>,
+    served: JoinHandle<()>,
+}
+
+impl Instance {
+    async fn start(settings: &[(&str, &str)]) -> Self {
+        let config = Config::load(None, settings.iter().copied()).unwrap();
+        let limits = Limits::from_config(&config);
+        let store = Store::Memory(MemoryStore::new(config.memory_max_bytes));
+        let state = AppState::new(config, store);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let app = router(Arc::clone(&state));
+        let served = tokio::spawn(serve(listener, app, None, limits, async move {
+            let _ = stopped.await;
+        }));
+        Self {
+            address,
+            state,
+            stop,
+            served,
+        }
+    }
+
+    /// Sends `request` whole and returns what came back.
+    async fn send(&self, request: &[u8]) -> Wire {
+        let mut stream = TcpStream::connect(self.address).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        Wire::read(&mut stream).await
+    }
+
+    /// Sends the head of an upload that waits to be asked for its body, and
+    /// returns once the server has asked. It asks when the handler starts
+    /// to read, so from then on the upload is admitted and in progress.
+    async fn begin_upload(&self, head: &[u8]) -> TcpStream {
+        let mut stream = TcpStream::connect(self.address).await.unwrap();
+        stream.write_all(head).await.unwrap();
+        let mut interim = [0_u8; 25];
+        tokio::time::timeout(PATIENCE, stream.read_exact(&mut interim))
+            .await
+            .expect("the server asks for the body")
+            .unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream
+    }
+
+    /// Stops the listener and waits for every connection to end, so that
+    /// every request has written its line.
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        tokio::time::timeout(PATIENCE, self.served)
+            .await
+            .expect("the instance drains")
+            .unwrap();
+    }
+}
+
+/// What came back on a connection, up to its end.
+struct Wire {
+    status: u16,
+    /// The header lines, in lower case.
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Wire {
+    /// Reads until the server closes the connection, which it does after
+    /// every response.
+    async fn read(stream: &mut TcpStream) -> Self {
+        let mut received = Vec::new();
+        tokio::time::timeout(PATIENCE, stream.read_to_end(&mut received))
+            .await
+            .expect("the server answers")
+            .unwrap();
+        let end = received
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("a complete response head");
+        let head = String::from_utf8(received[..end].to_vec())
+            .unwrap()
+            .to_lowercase();
+        let status = head
+            .strip_prefix("http/1.1 ")
+            .and_then(|rest| rest.get(..3))
+            .expect("a status line")
+            .parse()
+            .unwrap();
+        Self {
+            status,
+            head,
+            body: received[end + 4..].to_vec(),
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    /// The id that a create answered with.
+    #[track_caller]
+    fn id(&self) -> String {
+        assert_eq!(self.status, 201);
+        let body: Value = serde_json::from_slice(&self.body).unwrap();
+        body["id"].as_str().unwrap().to_owned()
+    }
+
+    /// The answer is the API's refusal `code` and nothing else.
+    #[track_caller]
+    fn assert_error(&self, status: u16, code: &str) {
+        assert_eq!(
+            (self.status, String::from_utf8_lossy(&self.body).as_ref()),
+            (status, format!(r#"{{"error":"{code}"}}"#).as_str())
+        );
+    }
+}
+
+const OCTET_STREAM: &str = "Content-Type: application/octet-stream";
+const JSON: &str = "Content-Type: application/json";
+const CHUNKED: &str = "Transfer-Encoding: chunked";
+
+/// The headers that every request of the test carries, whatever it is
+/// about: each of them holds a canary, and none of them is the server's
+/// business.
+#[derive(Clone)]
+struct Carrier(String);
+
+impl Carrier {
+    fn new(secrets: &mut Secrets) -> Self {
+        let mut headers = String::new();
+        for (name, before, place) in [
+            ("Host", "", "the Host header"),
+            ("User-Agent", "Mozilla/5.0 ", "the User-Agent header"),
+            ("Cookie", "session=", "the Cookie header"),
+            ("Authorization", "Bearer ", "the Authorization header"),
+            ("Referer", "https://example.com/s#1.", "the Referer header"),
+            ("Origin", "https://", "the Origin header"),
+            ("Accept-Language", "", "the Accept-Language header"),
+            ("X-Api-Key", "", "the value of a header of the client's own"),
+        ] {
+            let canary = secrets.canary(place);
+            headers.push_str(&format!("{name}: {before}{canary}\r\n"));
+        }
+        let name = secrets.canary("the name of a header of the client's own");
+        headers.push_str(&format!("X-{name}: 1\r\n"));
+        Self(headers)
+    }
+
+    /// The same headers and `line` as one more.
+    fn with(&self, line: &str) -> Self {
+        Self(format!("{}{line}\r\n", self.0))
+    }
+
+    /// `method target` with the carried headers, the header lines of
+    /// `more`, and `body` as it is. The request says nothing about its body
+    /// that `more` does not say.
+    fn request(&self, method: &str, target: &str, more: &[&str], body: &[u8]) -> Vec<u8> {
+        let mut head = format!("{method} {target} HTTP/1.1\r\n{}", self.0);
+        for line in more {
+            head.push_str(line);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
+
+    fn get(&self, target: &str) -> Vec<u8> {
+        self.request("GET", target, &[], b"")
+    }
+
+    /// A POST to `target` whose head says `more` about `body`, true or not.
+    fn post(&self, target: &str, more: &[&str], body: &[u8]) -> Vec<u8> {
+        self.request("POST", target, more, body)
+    }
+
+    /// A create as a client sends it: `blob` with its type and its length.
+    fn create(&self, query: &str, blob: &[u8]) -> Vec<u8> {
+        let target = format!("/api/v1/secrets{query}");
+        let length = format!("Content-Length: {}", blob.len());
+        self.post(&target, &[OCTET_STREAM, &length], blob)
+    }
+
+    /// A reveal or a delete as a client sends it: `body` as JSON, with its
+    /// length.
+    fn ask(&self, target: &str, body: &str) -> Vec<u8> {
+        let length = format!("Content-Length: {}", body.len());
+        self.post(target, &[JSON, &length], body.as_bytes())
+    }
+
+    fn reveal(&self, id: &str) -> Vec<u8> {
+        self.ask(REVEAL, &format!(r#"{{"id":"{id}"}}"#))
+    }
+
+    fn delete(&self, id: &str) -> Vec<u8> {
+        self.ask(DELETE, &format!(r#"{{"id":"{id}"}}"#))
+    }
+}
+
+const CREATE: &str = "/api/v1/secrets";
+const REVEAL: &str = "/api/v1/secrets/reveal";
+const DELETE: &str = "/api/v1/secrets/delete";
+
+/// A blob of `len` bytes that the server accepts, with a canary in it.
+fn blob(secrets: &mut Secrets, place: &str, len: usize) -> Vec<u8> {
+    let canary = secrets.canary(place);
+    let mut blob = vec![0x01];
+    blob.extend_from_slice(canary.as_bytes());
+    assert!(blob.len() <= len);
+    blob.resize(len, 0x5a);
+    blob
+}
+
+// ---------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------
+
+/// Every event that the run below has to cause, and no event besides them
+/// may be logged: a `panic`, a `store_error` or an `accept_error` would
+/// mean that something went wrong on the way.
+const EXPECTED_EVENTS: [&str; 10] = [
+    "startup",
+    "config_error",
+    "request",
+    "secret_created",
+    "secret_revealed",
+    "reveal_miss",
+    "secret_deleted",
+    "rate_limited",
+    "store_full",
+    "client_ip_unresolved",
+];
+
+/// Every refusal of the API that a client can cause over a socket without
+/// waiting for a deadline. `timeout` is left to the tests that can stop the
+/// clock, and `internal` to those that can break the store.
+const EXPECTED_REFUSALS: [&str; 12] = [
+    "bad_request",
+    "forbidden",
+    "create_not_allowed",
+    "not_found",
+    "method_not_allowed",
+    "length_required",
+    "too_large",
+    "unsupported_media_type",
+    "rate_limited",
+    "busy",
+    "unavailable",
+    "storage_full",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_a_client_sends_and_no_id_reaches_the_log() {
+    let log = Log::of_the_process();
+    let mut secrets = Secrets::default();
+    let carrier = Carrier::new(&mut secrets);
+
+    what_the_settings_put_into_a_line(&mut secrets);
+    an_open_instance(&log, &carrier, &mut secrets).await;
+    what_hyper_refuses_itself(&carrier, &mut secrets).await;
+    rate_limits(&carrier, &mut secrets).await;
+    a_full_store(&carrier, &mut secrets).await;
+    behind_a_proxy(&log, &carrier, &mut secrets).await;
+
+    // What a store task logs comes after the answer that the test waited
+    // for, so the last of those lines may still be on its way.
+    let expected: BTreeSet<String> = EXPECTED_EVENTS.map(str::to_owned).into();
+    let all_logged = |log: &Log| log.names().is_superset(&expected);
+    log.until("every expected event", all_logged).await;
+    // One reading of the log, for all three rules.
+    let text = log.text();
+    let lines = lines_of(&text);
+
+    // Rule 1: every expected event was logged, and nothing else was.
+    let logged: BTreeSet<String> = lines.iter().map(|line| event_of(line).to_owned()).collect();
+    assert_eq!(logged, expected);
+    // The lines are about the requests that were sent: every refusal is
+    // among them, and every route under its fixed name.
+    let requests = lines.iter().filter(|line| event_of(line) == "request");
+    let requests: Vec<&Line> = requests.collect();
+    let field = |name: &'static str| -> BTreeSet<&str> {
+        let values = requests.iter().filter_map(|line| line.get(name)?.as_str());
+        values.collect()
+    };
+    let mut refusals = field("error");
+    // The request whose client went away may have had no answer at all.
+    refusals.remove("cancelled");
+    assert_eq!(refusals, BTreeSet::from(EXPECTED_REFUSALS));
+    let routes = [
+        "static",
+        "unmatched",
+        "/api/v1/config",
+        CREATE,
+        REVEAL,
+        DELETE,
+        "/healthz",
+        "/readyz",
+    ];
+    assert_eq!(field("route"), BTreeSet::from(routes));
+
+    // Rule 2: every line is one flat JSON object with allow-listed fields.
+    for line in &lines {
+        for (key, value) in line {
+            assert!(LOG_KEYS.contains(&key.as_str()), "{key} is not allowed");
+            let plain = value.is_string() || value.is_number() || value.is_boolean();
+            assert!(plain, "{key} is not a plain value");
+        }
+        assert_eq!(line["target"], "secrets_transfer");
+    }
+
+    // Rule 3: no canary and no id is in any line, in any form.
+    // About a hundred values: every step above hid at least one.
+    let hidden = &secrets.0;
+    assert!(hidden.len() > 80);
+    let leaked = found_in(&text, hidden);
+    assert!(leaked.is_empty(), "the log holds {leaked:?}\n{text}");
+}
+
+/// The settings are the operator's, and some of them are credentials or
+/// say where credentials are. The two kinds of line that are made from
+/// settings hold none of their text.
+fn what_the_settings_put_into_a_line(secrets: &mut Secrets) {
+    // Settings that are refused: the errors name the setting, never a value.
+    let value = secrets.canary("a value in the config file");
+    let no_name = secrets.canary("a line of the config file that names no setting");
+    let name = secrets.canary("a name in the config file that is no setting's");
+    let name = name.to_uppercase();
+    let user = secrets.canary("the user name in a refused Redis URL");
+    let password = secrets.canary("the password in a refused Redis URL");
+    let file = format!(
+        "ST_LISTEN={value}\n{no_name}={value}\nST_{name}=1\n\
+         ST_REDIS_URL=redis://{user}:{password}@valkey.internal:6379/x\n"
+    );
+    let name = secrets.canary("a name in the environment that is no setting's");
+    let value = secrets.canary("a value in the environment");
+    let environment = [
+        ("ST_MAX_SECRET_BYTES".to_owned(), value.clone()),
+        (format!("ST_{}", name.to_uppercase()), value),
+    ];
+    let errors = Config::load(Some(&file), environment).unwrap_err();
+    assert_eq!(errors.len(), 6);
+    for error in &errors {
+        error.log();
+    }
+
+    // Settings that are accepted: the startup line says what is in effect
+    // in numbers, flags and fixed words.
+    let certificate = secrets.canary("the path of the certificate");
+    let key = secrets.canary("the path of the key");
+    let origin = secrets.canary("the public origin");
+    let user = secrets.canary("the user name in the Redis URL");
+    let password = secrets.canary("the password in the Redis URL");
+    let host = secrets.canary("the host in the Redis URL");
+    let authority = secrets.canary("the path of the Redis CA");
+    let settings = [
+        ("ST_LISTEN", "0.0.0.0:443".to_owned()),
+        ("ST_TLS_CERT", format!("/etc/{certificate}/fullchain.pem")),
+        ("ST_TLS_KEY", format!("/etc/{key}/privkey.pem")),
+        ("ST_HTTP_REDIRECT_LISTEN", "0.0.0.0:80".to_owned()),
+        ("ST_PUBLIC_ORIGIN", format!("https://{origin}.example")),
+        (
+            "ST_REDIS_URL",
+            format!("rediss://{user}:{password}@{host}.internal:6380/0"),
+        ),
+        ("ST_REDIS_CA_FILE", format!("/etc/{authority}/ca.pem")),
+        ("ST_CONTACT", secrets.canary("the contact")),
+    ];
+    let config = Config::load(None, settings).unwrap();
+    telemetry::startup(&config.startup(assets::manifest_sha256()));
+}
+
+/// An instance with the default settings, where the peer is the client:
+/// every route, and every refusal that needs no special setting.
+async fn an_open_instance(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
+    let instance = Instance::start(&[]).await;
+    // The peer is no proxy, so what it says about its address is ignored.
+    let forwarded = secrets.canary("X-Forwarded-For from a peer that is no proxy");
+    let carrier = carrier.with(&format!("X-Forwarded-For: {forwarded}, 192.0.2.99"));
+
+    // ----- what is read -----
+    for path in [
+        "/",
+        "/s",
+        "/generate",
+        "/about",
+        "/robots.txt",
+        "/favicon.ico",
+        "/assets/app.css",
+        "/assets/crypto.mjs",
+        "/healthz",
+        "/readyz",
+        "/api/v1/config",
+    ] {
+        // A query is the client's text as well, and is never read here.
+        let query = secrets.canary(&format!("the query of GET {path}"));
+        let target = format!("{path}?{query}={query}&ttl={query}");
+        let reply = instance.send(&carrier.get(&target)).await;
+        assert_eq!(reply.status, 200, "{path}");
+        let head = carrier.request("HEAD", &target, &[], b"");
+        assert_eq!(instance.send(&head).await.status, 200, "{path}");
+    }
+    // Of those, only the settings are written: twice, by their fixed name.
+    let line = log.last_request();
+    assert_eq!(line["route"], "/api/v1/config");
+    assert_eq!(line["method"], "HEAD");
+    assert_eq!(line["client"], "127.0.0.1");
+    assert_eq!(log.events("request").len(), 2);
+
+    // ----- what is not there -----
+    let page = secrets.canary("the path of a page that is not there");
+    let target = format!("/{page}/{page}.html");
+    let reply = instance.send(&carrier.get(&target)).await;
+    assert_eq!(reply.status, 404);
+    let html = Some("text/html; charset=utf-8");
+    assert_eq!(reply.header("content-type"), html);
+    assert_eq!(log.last_request()["route"], "unmatched");
+    let path = secrets.canary("a path under /api/ that is not there");
+    let query = secrets.canary("the query of a path that is not there");
+    let target = format!("/api/v1/secrets/{path}?id={query}");
+    let reply = instance.send(&carrier.get(&target)).await;
+    reply.assert_error(404, "not_found");
+    let id = secrets.canary("a body for a path that is not there");
+    let request = carrier.ask(&target, &format!(r#"{{"id":"{id}"}}"#));
+    let reply = instance.send(&request).await;
+    reply.assert_error(404, "not_found");
+    let line = log.last_request();
+    assert_eq!(line["route"], "unmatched");
+    assert_eq!(line["method"], "POST");
+
+    // ----- another method -----
+    let method = secrets.canary("the method");
+    let request = carrier.request(&method, CREATE, &[], b"");
+    let reply = instance.send(&request).await;
+    reply.assert_error(405, "method_not_allowed");
+    let line = log.last_request();
+    assert_eq!(line["method"], "OTHER");
+    assert_eq!(line["route"], CREATE);
+    for (method, path) in [
+        ("POST", "/"),
+        ("PUT", "/assets/app.css"),
+        ("DELETE", REVEAL),
+        ("GET", DELETE),
+        ("PATCH", "/healthz"),
+        ("POST", "/readyz"),
+    ] {
+        let request = carrier.request(method, path, &[], b"");
+        let reply = instance.send(&request).await;
+        reply.assert_error(405, "method_not_allowed");
+    }
+    // A preflight, which is how a page of another site asks for permission.
+    let asked = secrets.canary("Access-Control-Request-Headers");
+    let asked = format!("Access-Control-Request-Headers: {asked}");
+    let method = "Access-Control-Request-Method: POST";
+    let preflight = carrier.request("OPTIONS", CREATE, &[method, &asked], b"");
+    let reply = instance.send(&preflight).await;
+    reply.assert_error(405, "method_not_allowed");
+
+    // ----- create: refused by its head, and its body never sent -----
+    let media_type = secrets.canary("the Content-Type of a create");
+    let media_type = format!("Content-Type: text/{media_type}");
+    let request = carrier.post(CREATE, &[&media_type, "Content-Length: 64"], b"");
+    let reply = instance.send(&request).await;
+    reply.assert_error(415, "unsupported_media_type");
+    let request = carrier.post(CREATE, &[OCTET_STREAM], b"");
+    let reply = instance.send(&request).await;
+    reply.assert_error(411, "length_required");
+    let chunk = secrets.canary("a chunked blob");
+    let chunks = format!("20\r\n{chunk}\r\n0\r\n\r\n");
+    let request = carrier.post(CREATE, &[OCTET_STREAM, CHUNKED], chunks.as_bytes());
+    let reply = instance.send(&request).await;
+    reply.assert_error(411, "length_required");
+    let huge = "Content-Length: 99999999999";
+    let request = carrier.post(CREATE, &[OCTET_STREAM, huge], b"");
+    let reply = instance.send(&request).await;
+    reply.assert_error(413, "too_large");
+
+    // ----- create: refused after its body was read away -----
+    let refused = blob(secrets, "a blob that is refused for its query", 1024);
+    for (place, query) in [
+        ("a lifetime that is no number", "?ttl={}"),
+        ("a number of reads that is none", "?reads={}"),
+        ("a parameter that there is none of", "?{}=1"),
+        ("a second lifetime", "?ttl=600&ttl={}"),
+        ("an encoded parameter", "?ttl=%36%30&x={}"),
+    ] {
+        let query = query.replace("{}", &secrets.canary(place));
+        let reply = instance.send(&carrier.create(&query, &refused)).await;
+        reply.assert_error(400, "bad_request");
+        assert_eq!(log.last_request()["bytes_in"], 1024, "{place}");
+    }
+    // One byte less than the smallest blob there is.
+    let reply = instance.send(&carrier.create("", &[0x01; 28])).await;
+    reply.assert_error(400, "bad_request");
+    let mut wrong_version = blob(secrets, "a blob of another version", 512);
+    wrong_version[0] = 0x02;
+    let reply = instance.send(&carrier.create("", &wrong_version)).await;
+    reply.assert_error(400, "bad_request");
+
+    // ----- create: a body that ends early -----
+    let cut_short = blob(secrets, "a blob that is cut off", 4096);
+    let declared = "Content-Length: 4096";
+    let partial = carrier.post(CREATE, &[OCTET_STREAM, declared], &cut_short[..1000]);
+    // The client says that it is done: the answer still reaches it.
+    let mut stream = TcpStream::connect(instance.address).await.unwrap();
+    stream.write_all(&partial).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let reply = Wire::read(&mut stream).await;
+    reply.assert_error(400, "bad_request");
+    assert_eq!(log.last_request()["bytes_in"], 1000);
+    // The client is gone altogether: there is nobody to answer, and the
+    // request is logged all the same.
+    let before = log.events("request").len();
+    let mut stream = TcpStream::connect(instance.address).await.unwrap();
+    stream.write_all(&partial).await.unwrap();
+    drop(stream);
+    let one_more = |log: &Log| log.events("request").len() > before;
+    log.until("the request that was cut off", one_more).await;
+    let line = log.last_request();
+    assert_eq!(line["route"], CREATE);
+    let refused_or_dropped =
+        line.get("status") == Some(&400.into()) || line["error"] == "cancelled";
+    assert!(refused_or_dropped, "{line:?}");
+
+    // ----- a secret from its upload to its last read -----
+    let content = blob(secrets, "a blob that is stored and read twice", 1053);
+    let request = carrier.create("?ttl=600&reads=2", &content);
+    let id = instance.send(&request).await.id();
+    secrets.id("the id of a secret that is read twice", &id);
+    for remaining in ["1", "0"] {
+        let revealed = instance.send(&carrier.reveal(&id)).await;
+        assert_eq!(revealed.status, 200);
+        assert!(revealed.body == content);
+        assert_eq!(revealed.header("x-reads-remaining"), Some(remaining));
+    }
+    // Gone: the id of a secret that was read is still an id.
+    let reply = instance.send(&carrier.reveal(&id)).await;
+    reply.assert_error(404, "not_found");
+
+    // ----- reveal: what names nothing, and what is no request for an id -----
+    let unknown = secrets.id_shaped_canary("an id that names nothing");
+    let reply = instance.send(&carrier.reveal(&unknown)).await;
+    reply.assert_error(404, "not_found");
+    let malformed = secrets.canary("an id that is none");
+    let reply = instance.send(&carrier.reveal(&malformed)).await;
+    reply.assert_error(404, "not_found");
+    let member = secrets.canary("a member that a reveal may not have");
+    for body in [
+        format!(r#"{{"id":"{unknown}","{member}":"{member}"}}"#),
+        format!(r#"["{unknown}"]"#),
+        format!(r#"{{"id":{{"{member}":1}}}}"#),
+        format!(r#"{{"id":"{unknown}"#),
+        secrets.canary("a body that is no JSON"),
+    ] {
+        let reply = instance.send(&carrier.ask(REVEAL, &body)).await;
+        reply.assert_error(400, "bad_request");
+    }
+    let media_type = secrets.canary("the Content-Type of a reveal");
+    let media_type = format!("Content-Type: text/{media_type}");
+    let body = format!(r#"{{"id":"{unknown}"}}"#);
+    let request = carrier.post(REVEAL, &[&media_type], body.as_bytes());
+    let reply = instance.send(&request).await;
+    reply.assert_error(415, "unsupported_media_type");
+    // More than the 256 bytes that a request for an id may have: once with
+    // its length declared, and once without.
+    let long = secrets.canary("a body that is too long").repeat(10);
+    let reply = instance.send(&carrier.ask(DELETE, &long)).await;
+    reply.assert_error(413, "too_large");
+    let chunks = format!("{:x}\r\n{long}\r\n0\r\n\r\n", long.len());
+    let request = carrier.post(REVEAL, &[JSON, CHUNKED], chunks.as_bytes());
+    let reply = instance.send(&request).await;
+    reply.assert_error(413, "too_large");
+
+    // ----- delete -----
+    let content = blob(secrets, "a blob that is destroyed", 2048);
+    let request = carrier.create("?reads=unlimited", &content);
+    let id = instance.send(&request).await.id();
+    secrets.id("the id of a secret that is destroyed", &id);
+    let revealed = instance.send(&carrier.reveal(&id)).await;
+    assert_eq!(revealed.header("x-reads-remaining"), Some("unlimited"));
+    // Destroyed, destroyed again, and what never was: one answer.
+    for id in [&id, &id, &unknown, &malformed] {
+        let reply = instance.send(&carrier.delete(id)).await;
+        assert_eq!((reply.status, reply.body.len()), (204, 0));
+    }
+    let reply = instance.send(&carrier.reveal(&id)).await;
+    reply.assert_error(404, "not_found");
+
+    // ----- requests from other sites -----
+    let content = blob(secrets, "a blob that another site must not reach", 64);
+    let id = instance.send(&carrier.create("", &content)).await.id();
+    secrets.id("the id of a secret that another site asks for", &id);
+    let site = secrets.canary("Sec-Fetch-Site");
+    for site in ["cross-site", "same-site", site.as_str()] {
+        let other = carrier.with(&format!("Sec-Fetch-Site: {site}"));
+        let requests = [
+            other.reveal(&id),
+            other.delete(&id),
+            other.create("", &content),
+        ];
+        for request in requests {
+            let reply = instance.send(&request).await;
+            reply.assert_error(403, "forbidden");
+        }
+    }
+    // None of them used the read up or destroyed anything.
+    let own_pages = carrier.with("Sec-Fetch-Site: same-origin");
+    let revealed = instance.send(&own_pages.reveal(&id)).await;
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == content);
+
+    // ----- more transfers at once than one client may have -----
+    let content = blob(secrets, "a blob of an upload that has to wait", 1024);
+    let wait = "Expect: 100-continue";
+    let head = carrier.post(CREATE, &[OCTET_STREAM, "Content-Length: 1024", wait], b"");
+    let mut uploads = Vec::new();
+    for _ in 0..4 {
+        uploads.push(instance.begin_upload(&head).await);
+    }
+    // A fifth one has its body read away and is told to come back.
+    let turned_away = blob(secrets, "a blob that finds the client busy", 1024);
+    let reply = instance.send(&carrier.create("", &turned_away)).await;
+    reply.assert_error(503, "busy");
+    assert_eq!(reply.header("retry-after"), Some("2"));
+    assert_eq!(log.last_request()["bytes_in"], 1024);
+    // The four go through once their bodies arrive.
+    for (number, mut upload) in uploads.into_iter().enumerate() {
+        upload.write_all(&content).await.unwrap();
+        let id = Wire::read(&mut upload).await.id();
+        secrets.id(&format!("the id of upload {number} of four at once"), &id);
+    }
+
+    // ----- shutdown has begun -----
+    instance.state.start_draining();
+    let query = secrets.canary("the query of a readiness check that fails");
+    let reply = instance
+        .send(&carrier.get(&format!("/readyz?{query}")))
+        .await;
+    reply.assert_error(503, "unavailable");
+
+    instance.stop().await;
+}
+
+/// Requests that never reach the application: hyper answers them itself,
+/// and nothing of them is logged at all. They are counted, each under the
+/// kind of what was wrong with it.
+async fn what_hyper_refuses_itself(carrier: &Carrier, secrets: &mut Secrets) {
+    let instance = Instance::start(&[]).await;
+
+    // A request line that is none.
+    let garbage = secrets.canary("a request line that is none");
+    let request = format!("{garbage}\r\n\r\n");
+    assert_eq!(instance.send(request.as_bytes()).await.status, 400);
+    let path = secrets.canary("the path of a request in no known version");
+    let request = format!("GET /{path} HTTP/9.9\r\nHost: test\r\n\r\n");
+    assert_eq!(instance.send(request.as_bytes()).await.status, 400);
+    let name = secrets.canary("a header line without a colon");
+    let request = format!("GET / HTTP/1.1\r\n{name}\r\n\r\n");
+    assert_eq!(instance.send(request.as_bytes()).await.status, 400);
+    // A length that is no number.
+    let length = secrets.canary("a Content-Length that is no number");
+    let length = format!("Content-Length: {length}");
+    let request = carrier.post(CREATE, &[OCTET_STREAM, &length], b"");
+    assert_eq!(instance.send(&request).await.status, 400);
+
+    // A head that has not ended when the 16 KiB that a head may have are
+    // used up. It is sent to exactly that length: the server has then read
+    // all of it, and the answer is not lost to a connection reset.
+    let name = secrets.canary("the name of a header in an oversized head");
+    let value = secrets.canary("the value of a header in an oversized head");
+    let mut head = carrier.get("/");
+    head.truncate(head.len() - 2);
+    head.extend_from_slice(format!("X-{name}: ").as_bytes());
+    while head.len() < 16 * 1024 {
+        head.extend_from_slice(value.as_bytes());
+    }
+    head.truncate(16 * 1024);
+    assert_eq!(instance.send(&head).await.status, 431);
+
+    // Every connection has ended, and has been counted, when this returns.
+    instance.stop().await;
+    // Nothing else in this process sends what is no HTTP, so these counts
+    // are those of the five requests above.
+    let counted = |kind: &str| -> u64 {
+        let series = format!("secrets_transfer_connections_failed_total{{kind=\"{kind}\"}} ");
+        let metrics = telemetry::metrics().render();
+        let line = metrics.lines().find(|line| line.starts_with(&series));
+        line.unwrap()[series.len()..].parse().unwrap()
+    };
+    assert_eq!(counted("malformed"), 4);
+    assert_eq!(counted("head_too_large"), 1);
+}
+
+/// One upload an hour and one reveal a minute: the second of each is
+/// refused, and the refusal is logged with the limit and the client.
+async fn rate_limits(carrier: &Carrier, secrets: &mut Secrets) {
+    let instance = Instance::start(&[
+        ("ST_MAX_SECRET_BYTES", "1024"),
+        ("ST_UPLOAD_BYTES_PER_HOUR", "65536"),
+        ("ST_REVEALS_PER_MIN", "1"),
+    ])
+    .await;
+
+    let content = blob(secrets, "a blob that uses the hour's uploads up", 1024);
+    let id = instance.send(&carrier.create("", &content)).await.id();
+    secrets.id("the id of a secret behind a rate limit", &id);
+    let refused = blob(secrets, "a blob that is refused by the upload limit", 1024);
+    let reply = instance.send(&carrier.create("", &refused)).await;
+    reply.assert_error(429, "rate_limited");
+    assert!(reply.header("retry-after").is_some());
+
+    let unknown = secrets.id_shaped_canary("an id that is asked for too often");
+    let reply = instance.send(&carrier.reveal(&unknown)).await;
+    reply.assert_error(404, "not_found");
+    // Reveal and delete share the limit, and neither gets as far as the id.
+    for request in [carrier.reveal(&id), carrier.delete(&id)] {
+        let reply = instance.send(&request).await;
+        reply.assert_error(429, "rate_limited");
+        assert!(reply.header("retry-after").is_some());
+    }
+
+    instance.stop().await;
+}
+
+/// A store with room for one secret: the second is refused, and nothing is
+/// dropped to make room for it.
+async fn a_full_store(carrier: &Carrier, secrets: &mut Secrets) {
+    // What one secret of the largest size is charged, whatever the overhead.
+    let quota = (1024 + MEMORY_ITEM_OVERHEAD).to_string();
+    let instance = Instance::start(&[
+        ("ST_MAX_SECRET_BYTES", "1024"),
+        ("ST_MAX_INFLIGHT_BYTES", "2048"),
+        ("ST_MEMORY_MAX_BYTES", &quota),
+        ("ST_UPLOAD_BYTES_PER_HOUR", "0"),
+    ])
+    .await;
+
+    let content = blob(secrets, "the blob that fills the store", 1024);
+    let id = instance.send(&carrier.create("", &content)).await.id();
+    secrets.id("the id of the secret that fills the store", &id);
+    let refused = blob(secrets, "a blob that finds the store full", 1024);
+    for _ in 0..2 {
+        let reply = instance.send(&carrier.create("", &refused)).await;
+        reply.assert_error(507, "storage_full");
+    }
+    // What is stored is still there.
+    let revealed = instance.send(&carrier.reveal(&id)).await;
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == content);
+
+    instance.stop().await;
+}
+
+/// Behind a proxy that is trusted, the client is whom the proxy names in
+/// `X-Forwarded-For`. That address is logged, as an address. Nothing else
+/// of the header is, whatever the client wrote into it.
+async fn behind_a_proxy(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
+    let instance = Instance::start(&[
+        ("ST_TRUSTED_PROXIES", "127.0.0.1/32"),
+        ("ST_CREATE_ALLOW_CIDRS", "192.0.2.0/24"),
+    ])
+    .await;
+    let unknown = secrets.id_shaped_canary("an id that is asked for through a proxy");
+
+    // The proxy names nobody: the client cannot be told, which is logged
+    // as a fault of the proxy the first time it matters.
+    let reply = instance.send(&carrier.reveal(&unknown)).await;
+    reply.assert_error(404, "not_found");
+    assert_eq!(log.events("client_ip_unresolved").len(), 1);
+    // The proxy names someone, to the right of what the client wrote.
+    let spoofed = secrets.canary("X-Forwarded-For to the left of the proxy's entry");
+    let named = carrier.with(&format!("X-Forwarded-For: {spoofed}, 203.0.113.50"));
+    let reply = instance.send(&named.reveal(&unknown)).await;
+    reply.assert_error(404, "not_found");
+    assert_eq!(log.last_request()["client"], "203.0.113.50");
+    // Two header lines, and the last entry cannot be read: the client is
+    // not known, and the proxy's own address stands in for it.
+    let garbage = secrets.canary("X-Forwarded-For that is no address");
+    let unreadable = named.with(&format!("X-Forwarded-For: {garbage}"));
+    let reply = instance.send(&unreadable.reveal(&unknown)).await;
+    reply.assert_error(404, "not_found");
+    assert_eq!(log.last_request()["client"], "127.0.0.1");
+
+    // The allow-list: a client outside it, and two that cannot be told.
+    let content = blob(secrets, "a blob from outside the allow-list", 512);
+    for refused in [&named, &unreadable, carrier] {
+        let reply = instance.send(&refused.create("", &content)).await;
+        reply.assert_error(403, "create_not_allowed");
+        assert_eq!(log.last_request()["bytes_in"], 512);
+    }
+    // And one inside it.
+    let allowed = carrier.with(&format!("X-Forwarded-For: {spoofed}, 192.0.2.7"));
+    let content = blob(secrets, "a blob from inside the allow-list", 512);
+    let id = instance.send(&allowed.create("", &content)).await.id();
+    secrets.id("the id of a secret that came through a proxy", &id);
+    assert_eq!(log.last_request()["client"], "192.0.2.7");
+    let settings = instance.send(&allowed.get("/api/v1/config")).await;
+    assert_eq!(settings.status, 200);
+
+    instance.stop().await;
+}

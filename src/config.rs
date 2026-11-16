@@ -45,11 +45,64 @@ pub const MIN_TTL_SECS: u64 = 60;
 /// The largest `ST_MAX_TTL_SECS`: 30 days.
 pub const MAX_TTL_CEILING_SECS: u64 = 30 * 24 * 60 * 60;
 
-/// What the memory store charges for each item on top of its length.
-pub const MEMORY_ITEM_OVERHEAD: u64 = 256;
+/// What the memory store charges for each item on top of its length, so that
+/// its quota bounds the memory that the stored items take and not only the
+/// bytes of their blobs.
+///
+/// It is the most that the smallest item can cost, worked out for the
+/// standard library's hash map as it is today (hashbrown: a table with a
+/// power of two of buckets, of which at most 7/8 are in use):
+///
+/// - 775 bytes for its share of the map's table. A bucket is 112 bytes, the
+///   32-byte key and the 80-byte item, and has one control byte. A table of
+///   N buckets is replaced by one of 2N when an insert finds no free slot
+///   while more than half of the capacity of 7N/8 is in use. That is the
+///   case in a full table, and also in a half-full one in which items have
+///   come and gone: the slot of an item that has gone is often free again
+///   only in a new table. While the items are moved, both tables exist. So
+///   there are 3N buckets for as few as 7N/16 items, 48/7 for each of them,
+///   and 48/7 x 113 = 775. A table whose items have gone would have more:
+///   the store gives it back before that (`Inner::removed` in
+///   `store/memory.rs`).
+/// - 24 bytes for what its blob takes beyond its length: the smallest blob
+///   has 29 bytes and fills a 48-byte slot of musl's allocator, whose own
+///   records come to about 5 bytes a slot.
+/// - 53 bytes for the header that `Bytes` allocates when a buffer comes to
+///   be shared, as it is by a read that leaves reads behind: 40 bytes at
+///   the most, in another such slot.
+///
+/// That is 852 bytes, and 1024 leaves a sixth of itself as a margin. A test
+/// in `store/memory.rs` fails when a bucket grows beyond 112 bytes.
+///
+/// Measured on Linux with musl, a store filled to its quota with 29-byte
+/// blobs took 0.41 of the quota at the most while it was filled, and 0.81
+/// when its table then grew under a churn of reads and puts. With 512 bytes
+/// charged, the second number is 1.58. What no constant covers is said in
+/// `store/memory.rs`.
+pub const MEMORY_ITEM_OVERHEAD: u64 = 1024;
 
 /// How long a client has to send its request head.
 pub const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What one open connection may take of this process's memory besides the
+/// blob bytes that `ST_MAX_INFLIGHT_BYTES` counts. It is a term of
+/// [`Config::worst_case_memory_bytes`].
+///
+/// Nearly all of it is the buffers that the HTTP library reads a request
+/// into. The accept loop (`server.rs`) lets such a buffer grow to the size
+/// of the largest request head, 16 KiB, and a buffer can come out at just
+/// under twice that, because it grows in steps. A connection can hold four
+/// of them at once while a body arrives: the one that is being filled, two
+/// whose last pieces are still on their way to the handler, and the one
+/// that the request's headers point into. An allocator may round each up by
+/// a quarter. With 32 KiB for the rest (the buffer for the response head,
+/// the parsed headers, the futures of the request) that is 192 KiB, and
+/// 256 KiB leaves a quarter of itself as a margin. A test in `server.rs`
+/// holds the two numbers together.
+///
+/// Measured on Linux with musl, a connection whose refused upload was being
+/// read away took 45 to 80 KiB.
+pub const CONNECTION_MEMORY_BYTES: u64 = 256 * KIB;
 
 /// More connections than a process usually has file descriptors is not a
 /// limit, and the accept loop's semaphore must not be asked for it.
@@ -230,7 +283,7 @@ mod reason {
         "cannot be enforced with ST_TRUSTED_PROXIES=none: no client address is known";
     pub const CA_NEEDS_TLS: &str = "requires an ST_REDIS_URL that starts with rediss://";
     pub const QUOTA_TOO_SMALL: &str =
-        "must hold at least one item of ST_MAX_SECRET_BYTES plus 256 bytes";
+        "must hold at least one item of ST_MAX_SECRET_BYTES plus 1024 bytes";
     pub const INFLIGHT_TOO_SMALL: &str =
         "must be at least twice ST_MAX_SECRET_BYTES: uploads and reveals each get half";
     pub const DEFAULT_TTL: &str = "must be between 60 and ST_MAX_TTL_SECS";
@@ -244,6 +297,9 @@ mod reason {
         "the config file cannot be read; it must be a file that this user may read";
     pub const FILE_NOT_UTF8: &str = "the config file is not valid UTF-8 text";
     pub const FILE_TOO_LARGE: &str = "the config file is larger than 1 MiB";
+
+    /// TEMPORARY: goes with `Config::refuse_unbuilt`.
+    pub const NOT_BUILT: &str = "asks for a feature that this version does not have yet (built-in TLS, the redirect and metrics listeners, the Redis backend); remove the setting";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1243,22 +1299,40 @@ impl Config {
         self.max_inflight_bytes / 2
     }
 
-    /// An upper estimate of the memory this process needs for blobs: the
-    /// store quota (memory backend only) plus every in-flight byte times the
-    /// copies that exist of it at the worst moment.
+    /// An upper estimate of the memory this process needs: what the store
+    /// holds (memory backend only), every in-flight byte times the copies
+    /// that exist of it at the worst moment, and what the connections take
+    /// besides.
+    ///
+    /// The memory store is counted at five quarters of its quota. The quota
+    /// bounds what the items are charged, and an allocator hands out more
+    /// than it is asked for: the size classes of musl's, which the released
+    /// binary uses, are up to a quarter apart (see `store/memory.rs`).
     ///
     /// Memory backend: an upload is held as received frames and as the one
     /// buffer handed to the store (2); a reveal shares the stored buffer (1).
     /// Redis backend: the client library holds about 5 copies of a value on
     /// create and 2 on take.
+    ///
+    /// Every connection that `ST_MAX_CONNECTIONS` allows is counted with
+    /// [`CONNECTION_MEMORY_BYTES`].
     pub fn worst_case_memory_bytes(&self) -> u64 {
-        let (quota, upload_copies, reveal_copies) = match self.backend() {
-            Backend::Memory => (self.memory_max_bytes, 2, 1),
+        let (store, upload_copies, reveal_copies) = match self.backend() {
+            Backend::Memory => (
+                self.memory_max_bytes
+                    .saturating_add(self.memory_max_bytes / 4),
+                2,
+                1,
+            ),
             Backend::Redis => (0, 5, 2),
         };
-        quota
+        let connections = u64::try_from(self.max_connections)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(CONNECTION_MEMORY_BYTES);
+        store
             .saturating_add(self.inflight_upload_bytes().saturating_mul(upload_copies))
             .saturating_add(self.inflight_reveal_bytes().saturating_mul(reveal_copies))
+            .saturating_add(connections)
     }
 
     /// Every setting with its effective value and where that came from, for
@@ -1344,6 +1418,48 @@ impl Config {
             log_client_ip: self.log_client_ip,
             hsts: self.hsts(),
             memory_ceiling_bytes: self.worst_case_memory_bytes(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TEMPORARY: settings whose feature is not built yet
+// ---------------------------------------------------------------------------
+
+impl Config {
+    /// TEMPORARY. Phase 4 takes its five settings out of the list and phase 5
+    /// the last two. Whichever comes second deletes this function, the
+    /// reason `NOT_BUILT`, the one call in `main.rs` and the tests that are
+    /// marked like this.
+    ///
+    /// Refuses the settings that are valid but ask for something this
+    /// version cannot do yet: serve TLS, redirect, expose metrics, keep the
+    /// secrets in Redis. A service that started all the same would run
+    /// without what its operator asked for, in plain HTTP for one, and
+    /// nothing would say so. So every such setting that is set is an error,
+    /// for `check` as for the service.
+    pub fn refuse_unbuilt(&self) -> Result<(), Vec<ConfigError>> {
+        const NOT_BUILT: [Key; 7] = [
+            // Phase 4.
+            Key::TlsCert,
+            Key::TlsKey,
+            Key::HttpRedirectListen,
+            Key::PublicOrigin,
+            Key::MetricsListen,
+            // Phase 5.
+            Key::RedisUrl,
+            Key::RedisCaFile,
+        ];
+        // None of them has a default, so one that has a source was set.
+        let refused: Vec<ConfigError> = NOT_BUILT
+            .into_iter()
+            .filter(|key| self.source(*key) != Source::Default)
+            .map(|key| ConfigError::setting(Place::Combined, key, reason::NOT_BUILT))
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(refused)
         }
     }
 }
@@ -2557,20 +2673,22 @@ mod tests {
 
     #[test]
     fn the_memory_quota_holds_at_least_one_maximum_size_item() {
-        // 1 MiB + 256 bytes of overhead = 1048832.
-        let with_quota = |quota: &'static str| {
+        // One item of 1 MiB with its overhead, to the byte.
+        let least = MIB + MEMORY_ITEM_OVERHEAD;
+        let with_quota = |quota: u64| {
             from_env(&[
                 ("ST_MAX_SECRET_BYTES", "1048576"),
-                ("ST_MEMORY_MAX_BYTES", quota),
+                ("ST_MEMORY_MAX_BYTES", &quota.to_string()),
             ])
         };
+        // The message names the overhead, so it has to follow the constant.
         assert_eq!(
-            shown(with_quota("1048831")),
-            [
-                "ST_MEMORY_MAX_BYTES: must hold at least one item of ST_MAX_SECRET_BYTES plus 256 bytes"
-            ]
+            shown(with_quota(least - 1)),
+            [format!(
+                "ST_MEMORY_MAX_BYTES: must hold at least one item of ST_MAX_SECRET_BYTES plus {MEMORY_ITEM_OVERHEAD} bytes"
+            )]
         );
-        assert_eq!(with_quota("1048832").unwrap().memory_max_bytes, 1_048_832);
+        assert_eq!(with_quota(least).unwrap().memory_max_bytes, least);
         // The default quota is too small for nothing the cap allows.
         assert!(
             from_env(&[
@@ -3222,7 +3340,9 @@ mod tests {
 
     #[test]
     fn worst_case_memory_depends_on_the_backend() {
-        // Memory: quota + uploads x2 + reveals x1.
+        // What 512 connections take, which is the default number of them.
+        let connections = 512 * CONNECTION_MEMORY_BYTES;
+        // Memory: the quota and a quarter + uploads x2 + reveals x1.
         let memory = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "1073741824"),
             ("ST_MAX_INFLIGHT_BYTES", "104857600"),
@@ -3230,7 +3350,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             memory.worst_case_memory_bytes(),
-            1024 * MIB + 50 * MIB * 2 + 50 * MIB
+            1280 * MIB + 50 * MIB * 2 + 50 * MIB + connections
         );
         // Redis: no quota in this process; uploads x5 + reveals x2.
         let redis = from_env(&[
@@ -3239,10 +3359,14 @@ mod tests {
             ("ST_REDIS_URL", "redis://127.0.0.1:6379"),
         ])
         .unwrap();
-        assert_eq!(redis.worst_case_memory_bytes(), 50 * MIB * 5 + 50 * MIB * 2);
-        // The defaults: 256 MiB + 128 MiB + 64 MiB.
+        assert_eq!(
+            redis.worst_case_memory_bytes(),
+            50 * MIB * 5 + 50 * MIB * 2 + connections
+        );
+        // The defaults: 320 MiB for a quota of 256 MiB, 128 MiB and 64 MiB
+        // in flight, and 128 MiB for the connections.
         let default = Config::load(None, NO_ENV).unwrap();
-        assert_eq!(default.worst_case_memory_bytes(), 448 * MIB);
+        assert_eq!(default.worst_case_memory_bytes(), 640 * MIB);
         // Absurd numbers saturate instead of wrapping.
         let huge = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "18446744073709551615"),
@@ -3250,6 +3374,43 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(huge.worst_case_memory_bytes(), u64::MAX);
+    }
+
+    /// The memory store takes more than its quota says: a quota that is no
+    /// multiple of four is still counted with the quarter of it, rounded
+    /// down, and the other terms do not move with it.
+    #[test]
+    fn worst_case_memory_counts_the_memory_quota_at_five_quarters() {
+        let ceiling = |quota: u64| {
+            from_env(&[
+                ("ST_MAX_SECRET_BYTES", "1024"),
+                ("ST_MEMORY_MAX_BYTES", &quota.to_string()),
+            ])
+            .unwrap()
+            .worst_case_memory_bytes()
+        };
+        let rest = ceiling(4096) - 5120;
+        assert_eq!(ceiling(8192), rest + 10_240);
+        assert_eq!(ceiling(8195), rest + 8195 + 2048);
+        assert_eq!(ceiling(1_000_000), rest + 1_250_000);
+    }
+
+    /// Every connection that the operator allows is counted, whatever the
+    /// backend: a larger `ST_MAX_CONNECTIONS` is a larger ceiling.
+    #[test]
+    fn worst_case_memory_grows_with_the_connections() {
+        for backend in [&[][..], &[("ST_REDIS_URL", "redis://127.0.0.1:6379")]] {
+            let ceiling = |connections: &str| {
+                let mut settings = backend.to_vec();
+                settings.push(("ST_MAX_CONNECTIONS", connections));
+                from_env(&settings).unwrap().worst_case_memory_bytes()
+            };
+            let one = ceiling("1");
+            assert_eq!(ceiling("2"), one + CONNECTION_MEMORY_BYTES);
+            assert_eq!(ceiling("512"), one + 511 * CONNECTION_MEMORY_BYTES);
+            assert_eq!(ceiling("65535"), one + 65_534 * CONNECTION_MEMORY_BYTES);
+        }
+        assert_eq!(CONNECTION_MEMORY_BYTES, 262_144);
     }
 
     #[test]
@@ -3347,6 +3508,90 @@ mod tests {
             !from_env(&[("ST_TRUSTED_PROXIES", "none")])
                 .unwrap()
                 .per_client_limits()
+        );
+    }
+
+    // ----- TEMPORARY: settings whose feature is not built yet -----
+
+    /// TEMPORARY: goes with `Config::refuse_unbuilt`.
+    #[test]
+    fn settings_whose_feature_is_not_built_yet_are_refused_by_name() {
+        // What this version can do passes, whatever it is set to.
+        let defaults = Config::load(None, NO_ENV).unwrap();
+        assert_eq!(defaults.refuse_unbuilt(), Ok(()));
+        let built: Vec<(&str, &str)> = FULL
+            .into_iter()
+            .filter(|(key, _)| {
+                !key.starts_with("ST_TLS_")
+                    && !key.starts_with("ST_REDIS_")
+                    && !matches!(
+                        *key,
+                        "ST_HTTP_REDIRECT_LISTEN" | "ST_PUBLIC_ORIGIN" | "ST_METRICS_LISTEN"
+                    )
+            })
+            .collect();
+        assert_eq!(built.len(), FULL.len() - 7);
+        assert_eq!(from_env(&built).unwrap().refuse_unbuilt(), Ok(()));
+
+        let refused = |config: Config| -> Vec<String> {
+            let errors = config.refuse_unbuilt().unwrap_err();
+            for error in &errors {
+                // The log line names the setting, and there is no line to cite.
+                assert!(error.key().is_some());
+                assert_eq!(error.line(), None);
+                assert_eq!(error.reason(), reason::NOT_BUILT);
+            }
+            errors.iter().map(ConfigError::to_string).collect()
+        };
+        let named = |keys: &[&str]| -> Vec<String> {
+            keys.iter()
+                .map(|key| format!("{key}: {}", reason::NOT_BUILT))
+                .collect()
+        };
+
+        // Each feature on its own, with every setting that it takes.
+        let features: [&[(&str, &str)]; 5] = [
+            &[
+                ("ST_TLS_CERT", "/tls/fullchain.pem"),
+                ("ST_TLS_KEY", "/tls/privkey.pem"),
+            ],
+            &[
+                ("ST_HTTP_REDIRECT_LISTEN", "127.0.0.1:8081"),
+                ("ST_PUBLIC_ORIGIN", "https://secrets.example.com"),
+            ],
+            &[("ST_METRICS_LISTEN", "127.0.0.1:9090")],
+            &[("ST_REDIS_URL", "redis://app:CANARY@valkey.internal:6379")],
+            &[
+                ("ST_REDIS_URL", "rediss://valkey.internal:6380"),
+                ("ST_REDIS_CA_FILE", "/etc/secrets-transfer/valkey-ca.pem"),
+            ],
+        ];
+        for settings in features {
+            // Every setting of the feature is named, and no other.
+            let keys: Vec<&str> = settings.iter().map(|(key, _)| *key).collect();
+            // From the environment and from the file alike.
+            assert_eq!(refused(from_env(settings).unwrap()), named(&keys));
+            let file: String = settings
+                .iter()
+                .map(|(key, value)| format!("{key}={value}\n"))
+                .collect();
+            let shown = refused(from_file(&file).unwrap());
+            assert_eq!(shown, named(&keys));
+            assert!(!shown.concat().contains(CANARY));
+        }
+
+        // All of them at once: every one is named, in the order of `check`.
+        assert_eq!(
+            refused(from_file(&full_file()).unwrap()),
+            named(&[
+                "ST_TLS_CERT",
+                "ST_TLS_KEY",
+                "ST_HTTP_REDIRECT_LISTEN",
+                "ST_PUBLIC_ORIGIN",
+                "ST_METRICS_LISTEN",
+                "ST_REDIS_URL",
+                "ST_REDIS_CA_FILE",
+            ])
         );
     }
 }
