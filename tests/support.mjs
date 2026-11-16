@@ -14,6 +14,18 @@
 //                         path beside a newer build for another target.
 //   E2E_ORIGIN            test the instance that already runs at this origin instead of starting
 //                         one. Whatever needs the server's output or its settings is then skipped.
+//   E2E_TLS_CERT, E2E_TLS_KEY
+//                         every instance that the test starts serves TLS itself, with the
+//                         binary's own TLS (ST_TLS_CERT, ST_TLS_KEY), and is reached as
+//                         https://localhost:<port>. The two name a certificate chain and its
+//                         key: PEM files, the first certificate for the name localhost. Both
+//                         or neither, and not together with E2E_ORIGIN. NODE_EXTRA_CA_CERTS
+//                         then has to name the CA that signed the certificate.
+//   E2E_TLS_RENEWED_CERT, E2E_TLS_RENEWED_KEY
+//                         a second certificate for localhost from the same CA, and its key:
+//                         what a renewal brings. tests/e2e.mjs needs the two in a run with
+//                         E2E_TLS_CERT and E2E_TLS_KEY, for the reload on SIGHUP, and says how
+//                         such files are made; tests/browser.mjs does not look at them.
 // Node's own NODE_EXTRA_CA_CERTS is the only way a private certificate becomes acceptable.
 // Certificate checking is never switched off, and a run against an https origin refuses to
 // start where the environment switches it off (NODE_TLS_REJECT_UNAUTHORIZED=0).
@@ -25,7 +37,7 @@
 // this process holds open, and does the same when the pipe closes without a word.
 
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { X509Certificate, createHash, createPrivateKey, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -533,6 +545,10 @@ export function describeBinary(binary) {
   return `${binary} (built ${built})`;
 }
 
+const CHECKING_IS_OFF =
+  'NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which switches the checking of certificates off: unset it. ' +
+  'A certificate from a private CA is accepted when NODE_EXTRA_CA_CERTS names that CA, and in no other way';
+
 /**
  * The origin of E2E_ORIGIN, or null when the variable is not set and the test starts its own
  * instance.
@@ -553,12 +569,164 @@ export function givenOrigin() {
   );
   // Node takes any certificate when this is set: the test would then vouch for an instance
   // that nobody vouches for. Nothing is sent before this is seen.
-  check(
-    url.protocol !== 'https:' || process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0',
-    'NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which switches the checking of certificates off: unset it. ' +
-      'A certificate from a private CA is accepted when NODE_EXTRA_CA_CERTS names that CA, and in no other way',
-  );
+  check(url.protocol !== 'https:' || process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', CHECKING_IS_OFF);
   return url.origin;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instances that serve TLS themselves
+// ---------------------------------------------------------------------------------------------
+//
+// With E2E_TLS_CERT and E2E_TLS_KEY every instance that startInstance() starts is given the two
+// files as ST_TLS_CERT and ST_TLS_KEY and is reached as https://localhost:<port>. What is wrong
+// with the variables or with the files is said before anything is started, in one line that
+// names what to set. The files are looked at here only to say that early: whether a certificate
+// is accepted is decided on every connection, by Node and by the CA of NODE_EXTRA_CA_CERTS.
+
+/** The certificates of the PEM file that the environment variable `variable` names, in the order of the file. */
+function certificatesOf(variable) {
+  let text;
+  try {
+    text = readFileSync(process.env[variable], 'latin1');
+  } catch {
+    return fail(`${variable} does not name a file that can be read`);
+  }
+  const sections = text.match(/-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/g) ?? [];
+  check(sections.length > 0, `${variable} names a file without a certificate in PEM: no section of it begins with -----BEGIN CERTIFICATE-----`);
+  return sections.map((section) => {
+    try {
+      return new X509Certificate(section);
+    } catch {
+      return fail(`${variable} names a file with a certificate that cannot be read`);
+    }
+  });
+}
+
+/**
+ * The certificate chain and the key that two environment variables name, held to be a pair
+ * that an instance can serve and that Node then accepts under the name localhost:
+ *
+ *   cert, key   the two files, as absolute paths
+ *   served      the first certificate of the chain, which is the one a server presents (DER)
+ *   publicKey   the public key of that certificate (the DER of its SubjectPublicKeyInfo)
+ *   secrets     the numbers of the private key that are secret, as bytes: no output of a
+ *               server may hold them, and a test searches for them as for every hidden value
+ *
+ * @param {X509Certificate[]} authorities the certificates of NODE_EXTRA_CA_CERTS
+ */
+function pairOf(certVariable, keyVariable, authorities) {
+  const chain = certificatesOf(certVariable);
+  const [own] = chain;
+  let key;
+  let numbers;
+  try {
+    key = createPrivateKey(readFileSync(process.env[keyVariable]));
+    numbers = key.export({ format: 'jwk' });
+  } catch {
+    // Nothing of the reason is repeated: its text is not this test's, and it is about a key.
+    return fail(`${keyVariable} does not name a file with a private key in PEM that is not encrypted (an RSA or an elliptic-curve key)`);
+  }
+  check(own.checkPrivateKey(key), `${keyVariable} does not name the key of the first certificate of ${certVariable}: name the key that the certificate was made for`);
+  check(
+    own.checkHost('localhost') !== undefined,
+    `the first certificate of ${certVariable} is not for the name localhost, under which the instances are reached: make one with subjectAltName=DNS:localhost`,
+  );
+  const now = Date.now();
+  check(
+    Date.parse(own.validFrom) <= now && now < Date.parse(own.validTo),
+    `the first certificate of ${certVariable} is not valid at this time (it has expired, or its time has not come): make a new one`,
+  );
+  check(
+    chain.some((certificate) => authorities.some((authority) => certificate.checkIssued(authority) && certificate.verify(authority.publicKey))),
+    `no certificate of ${certVariable} is signed by a CA in the file that NODE_EXTRA_CA_CERTS names: set NODE_EXTRA_CA_CERTS to the CA that signed the certificate`,
+  );
+  // Of an RSA key the private exponent, the primes and what is derived from them; of a key on
+  // a curve its one secret number. (The modulus and the public point are in the certificate.)
+  const secrets = ['d', 'p', 'q', 'dp', 'dq', 'qi']
+    .filter((name) => typeof numbers[name] === 'string')
+    .map((name) => Buffer.from(numbers[name], 'base64url'))
+    .filter((bytes) => bytes.length >= PIECE);
+  check(secrets.length > 0, `${keyVariable} names a key of a kind that this test cannot take apart: it takes RSA and elliptic-curve keys`);
+  return {
+    cert: resolve(process.env[certVariable]),
+    key: resolve(process.env[keyVariable]),
+    served: own.raw,
+    publicKey: own.publicKey.export({ type: 'spki', format: 'der' }),
+    secrets,
+  };
+}
+
+let ownTls; // undefined: the environment was not looked at yet; null: the instances serve plain HTTP
+
+/**
+ * The certificate and the key of E2E_TLS_CERT and E2E_TLS_KEY, with which the instances of this
+ * run serve TLS themselves (see pairOf() for what is returned, and `authorities` is the file of
+ * NODE_EXTRA_CA_CERTS as an absolute path), or null when the variables are not set and the
+ * instances serve plain HTTP on loopback.
+ */
+export function givenTls() {
+  if (ownTls !== undefined) return ownTls;
+  const [cert, key] = [process.env.E2E_TLS_CERT, process.env.E2E_TLS_KEY];
+  if (!cert && !key) {
+    ownTls = null;
+    return ownTls;
+  }
+  check(
+    cert && key,
+    `${cert ? 'E2E_TLS_CERT' : 'E2E_TLS_KEY'} is set and ${cert ? 'E2E_TLS_KEY' : 'E2E_TLS_CERT'} is not: set both, ` +
+      'to a certificate chain for the name localhost and to its key (PEM files), or neither',
+  );
+  check(
+    !process.env.E2E_ORIGIN,
+    'E2E_TLS_CERT and E2E_TLS_KEY are for the instances that the test starts itself, and E2E_ORIGIN names one that runs already: unset E2E_ORIGIN, or the other two',
+  );
+  // As for an https origin: with this set, Node would take any certificate from the instances.
+  check(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', CHECKING_IS_OFF);
+  check(
+    process.env.NODE_EXTRA_CA_CERTS,
+    'E2E_TLS_CERT and E2E_TLS_KEY are set and NODE_EXTRA_CA_CERTS is not: set it to the CA that signed the certificate (a PEM file). ' +
+      'Node reads it when it starts, and a certificate from a private CA is accepted in no other way',
+  );
+  const pair = pairOf('E2E_TLS_CERT', 'E2E_TLS_KEY', certificatesOf('NODE_EXTRA_CA_CERTS'));
+  ownTls = { ...pair, authorities: resolve(process.env.NODE_EXTRA_CA_CERTS) };
+  return ownTls;
+}
+
+/**
+ * The second certificate and its key, of E2E_TLS_RENEWED_CERT and E2E_TLS_RENEWED_KEY: what a
+ * renewal puts in the place of the pair that givenTls() returns. A test that asks for it needs
+ * it in every run with E2E_TLS_CERT and E2E_TLS_KEY; null in a run without them.
+ */
+export function givenRenewedTls() {
+  const first = givenTls();
+  const [cert, key] = [process.env.E2E_TLS_RENEWED_CERT, process.env.E2E_TLS_RENEWED_KEY];
+  if (first === null) {
+    check(
+      !cert && !key,
+      'E2E_TLS_RENEWED_CERT and E2E_TLS_RENEWED_KEY belong to a run with E2E_TLS_CERT and E2E_TLS_KEY: set those two as well, or unset these',
+    );
+    return null;
+  }
+  check(
+    cert && key,
+    'with E2E_TLS_CERT and E2E_TLS_KEY this test also needs E2E_TLS_RENEWED_CERT and E2E_TLS_RENEWED_KEY: set them to a second certificate ' +
+      'for localhost from the same CA and to its key. The reload of the certificate on SIGHUP is tested with them',
+  );
+  const renewed = pairOf('E2E_TLS_RENEWED_CERT', 'E2E_TLS_RENEWED_KEY', certificatesOf('NODE_EXTRA_CA_CERTS'));
+  check(
+    !renewed.served.equals(first.served),
+    'E2E_TLS_RENEWED_CERT names the certificate of E2E_TLS_CERT: the reload is tested with a second certificate, so make one more',
+  );
+  return renewed;
+}
+
+/**
+ * The settings with which an instance serves TLS itself, in a run with E2E_TLS_CERT and
+ * E2E_TLS_KEY: startInstance() adds them. None in any other run.
+ */
+export function tlsSettings() {
+  const pair = givenTls();
+  return pair === null ? {} : { ST_TLS_CERT: pair.cert, ST_TLS_KEY: pair.key };
 }
 
 // The environment of everything that is started from the binary: the settings the test chose
@@ -611,7 +779,9 @@ export function runBinary(binary, args = [], { settings = {}, timeout = 15_000, 
  * One running instance of the service, and everything it has written so far.
  *
  *   origin, listen       where it serves: read from its `startup` line, never chosen by the test
+ *   tls                  whether it was given a certificate and a key, and is reached over https
  *   startup              that line, parsed
+ *   signal(name)         sends it a signal that does not end it (SIGHUP)
  *   directory            the new, empty directory it runs in; filesLeft() lists what is in it
  *   lines                every complete line of standard output: {text, json}; `json` is the
  *                        parsed line if it is a JSON object, and null otherwise
@@ -644,6 +814,7 @@ class Instance {
     this.stopping = false;
     this.origin = null;
     this.listen = null;
+    this.tls = false;
     this.startup = null;
     this.spawnError = null;
     child.stdout?.on('data', (chunk) => this.#read(chunk));
@@ -697,6 +868,11 @@ class Instance {
 
   mark() {
     return this.lines.length;
+  }
+
+  /** Sends `signal` to the process and waits for nothing. False if the process has ended, or the signal could not be sent. */
+  signal(signal) {
+    return !this.ended && this.#child.kill(signal);
   }
 
   /** The files in the directory that the instance runs in, by their paths below it. */
@@ -761,6 +937,11 @@ class Instance {
  * empty directory, so that a file it writes is seen (it has to write none) and does not land
  * in the checkout.
  *
+ * In a run with E2E_TLS_CERT and E2E_TLS_KEY the instance is also given that certificate and
+ * key (ST_TLS_CERT, ST_TLS_KEY), and its origin is https://localhost:<the port it listens on>:
+ * the name that the certificate is for. `settings` may name two files of its own in their
+ * place, for a check that replaces them while the instance runs.
+ *
  * @param {string} binary
  * @param {Record<string, string>} [settings]
  * @param {{name?: string, timeout?: number}} [options] `name` is used in messages
@@ -768,7 +949,11 @@ class Instance {
  */
 export async function startInstance(binary, settings = {}, { name = 'the instance', timeout = 15_000 } = {}) {
   if ('ST_LISTEN' in settings) throw new Error('test bug: startInstance() chooses ST_LISTEN itself');
-  const environment = { ...settingsOnly(settings), ST_LISTEN: '127.0.0.1:0' };
+  const tls = givenTls() !== null;
+  if (!tls && ('ST_TLS_CERT' in settings || 'ST_TLS_KEY' in settings)) {
+    throw new Error('test bug: an instance is given a certificate only in a run with E2E_TLS_CERT and E2E_TLS_KEY');
+  }
+  const environment = { ...tlsSettings(), ...settingsOnly(settings), ST_LISTEN: '127.0.0.1:0' };
   const directory = tempDir('secrets-transfer-cwd-');
   const child = trackProcess(spawn(binary, [], { cwd: directory, env: environment, stdio: ['ignore', 'pipe', 'pipe'] }));
   const instance = new Instance(child, name, environment, directory);
@@ -792,7 +977,9 @@ export async function startInstance(binary, settings = {}, { name = 'the instanc
   );
   instance.startup = startup;
   instance.listen = startup.listen;
-  instance.origin = `http://${startup.listen}`;
+  instance.tls = tls;
+  // Under the name of the certificate, not under the address: the address is in no certificate.
+  instance.origin = tls ? `https://localhost:${startup.listen.slice(startup.listen.lastIndexOf(':') + 1)}` : `http://${startup.listen}`;
   return instance;
 }
 

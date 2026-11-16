@@ -9,6 +9,35 @@
 // With E2E_ORIGIN the test talks to the instance that already runs at that origin. It then runs
 // sections B to F only and says what it skips: the rest needs the server's output or settings.
 //
+// With E2E_TLS_CERT and E2E_TLS_KEY (tests/support.mjs) the instances that the test starts serve
+// TLS themselves, with the binary's own TLS, and are reached as https://localhost:<port>. Every
+// check of the plain run is made over TLS, the answers of every instance carry
+// Strict-Transport-Security, every instance says tls_loaded after its startup line, the secret
+// numbers of the keys are among the values that no output may hold (section H), and section T
+// is added. The certificates are throwaway ones from a CA of one's own. In a new, empty
+// directory:
+//
+//   openssl req -newkey rsa:2048 -nodes -keyout ca.key -out ca.csr -subj "/CN=throwaway test CA"
+//   printf 'basicConstraints=critical,CA:TRUE\n' > ca.ext
+//   openssl x509 -req -in ca.csr -signkey ca.key -days 2 -extfile ca.ext -out ca.pem
+//   printf 'subjectAltName=DNS:localhost\n' > leaf.ext
+//   for name in first renewed; do
+//     openssl req -newkey rsa:2048 -nodes -keyout $name.key -out $name.csr -subj "/CN=localhost"
+//     openssl x509 -req -in $name.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out $name.pem
+//   done
+//
+// and then, in the checkout, with the path of that directory as $tls:
+//
+//   E2E_TLS_CERT=$tls/first.pem E2E_TLS_KEY=$tls/first.key \
+//   E2E_TLS_RENEWED_CERT=$tls/renewed.pem E2E_TLS_RENEWED_KEY=$tls/renewed.key \
+//   NODE_EXTRA_CA_CERTS=$tls/ca.pem node tests/e2e.mjs
+//
+// The second certificate is what a renewal brings: the instance of one check is started with
+// the first, is given the second in its place, and is sent SIGHUP. It comes in two files of
+// its own, like the first, because that is what a renewal is: the test can then put the new
+// pair where the old one was in one step, as a renewal should, and tell the two certificates
+// apart on the wire. NODE_EXTRA_CA_CERTS is how Node comes to accept them, and the only way.
+//
 //   A  the binary: --version, the hash of the embedded pages against web/, and the defaults of
 //      the plan as "check" prints them
 //   B  static files: every file under web/, byte for byte, with its content type; the 404 page
@@ -24,6 +53,12 @@
 //      the events that must occur, a request line for every answer, no id, key, link, secret
 //      or canary in any line, in any encoding, and no file in the directory it ran in
 //   I  the end: SIGTERM gives exit code 0, a wrong setting 2, a taken port 1
+//   T  only with E2E_TLS_CERT and E2E_TLS_KEY, what the binary's own TLS has to do: TLS 1.3 and
+//      1.2 and nothing older; the certificate that it was given; HTTP/1.1 as the only protocol,
+//      so that a client which offers only h2 is refused in the handshake; no HTTP answer to a
+//      client that speaks no TLS, which is counted and not logged; the listener that sends
+//      plain HTTP on to HTTPS (ST_HTTP_REDIRECT_LISTEN), with nothing of a request in where it
+//      sends; and a renewed certificate after SIGHUP, served by the process that was there
 //
 // Rules this file keeps:
 // - Nothing secret is printed. A failure never shows a link, a key, an id or content: values
@@ -47,7 +82,7 @@
 
 import { spawn } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import tls from 'node:tls';
@@ -71,10 +106,13 @@ import {
   filesIn,
   findBinary,
   givenOrigin,
+  givenRenewedTls,
+  givenTls,
   runBinary,
   sha256Hex,
   startInstance,
   tempDir,
+  tlsSettings,
   trackProcess,
   untilClock,
   withTimeout,
@@ -248,6 +286,16 @@ const complaints = []; // what was wrong with answers that only the reference cl
 const outputs = []; // what every process of the run wrote: {name, stdout, stderr, directory, instance?, seen?}
 const started = []; // the name of every instance that was started: each has to be in `outputs` in the end
 const spent = { requests: 0, revealsAndDeletes: 0, uploadBytes: 0 };
+// The certificate and the key with which the instances of this run serve TLS themselves
+// (E2E_TLS_CERT, E2E_TLS_KEY), and the pair of the renewal; both null in a run over plain HTTP.
+let ownTls = null;
+let renewedTls = null;
+
+/**
+ * Whether an instance of this test's own sends Strict-Transport-Security when it was told of
+ * no proxy in front of it: only where it serves TLS itself (plan, "Response headers").
+ */
+const hstsByItself = () => (ownTls === null ? 'absent' : 'present');
 
 // ---------------------------------------------------------------------------------------------
 // Pace
@@ -293,13 +341,18 @@ async function pace(count = 1) {
 function clientOf(origin, { name, own, hsts, logsClients = true, instance = null, main = false }) {
   const url = new URL(origin);
   const secure = url.protocol === 'https:';
+  const host = url.hostname.replace(/^\[|\]$/g, '');
   return {
     origin,
     name,
     own,
     hsts,
     secure,
-    host: url.hostname.replace(/^\[|\]$/g, ''),
+    host,
+    // Where a connection of this test is made to. An instance of its own that serves TLS is
+    // known by the name in its certificate, localhost, and listens on 127.0.0.1 and nowhere
+    // else: the name may be looked up as ::1 first, so the connection is made to the address.
+    connectTo: own && secure ? '127.0.0.1' : host,
     port: Number(url.port) || (secure ? 443 : 80),
     authority: url.host,
     // The X-Forwarded-For header of every request, for an instance that trusts this test as
@@ -470,12 +523,18 @@ const CERTIFICATE_ERRORS = new Set([
  * @param {string | null} [request.host] the Host header; null for none
  * @param {Uint8Array | null} [request.bytes] send exactly these bytes instead: for what is
  *   not a well-formed request
+ * @param {object | null} [request.handshake] over TLS, what the handshake is held to beyond
+ *   what every connection of this test asks for: minVersion and maxVersion, ALPNProtocols
+ * @param {object | null} [request.over] a connection from openConnection(), which is made
+ *   already: the request is sent over it, and it is closed with the answer like any other
  * @param {number} [request.timeout]
  * @returns {Promise<{status: number, version: string, headers: [string, string][], body: Buffer,
- *   extra: number, closedByServer: boolean}>} header names in lower case, in the order they came
+ *   extra: number, closedByServer: boolean, protocol: string | null, alpn: string | null}>}
+ *   header names in lower case, in the order they came; over TLS, `protocol` is the version of
+ *   TLS that was agreed on ("TLSv1.3") and `alpn` the protocol, if one was
  */
 function exchange(target, request) {
-  const { label, method = 'GET', path = '/', headers = [], body = null, endAfter = null, bytes = null, timeout = 20_000 } = request;
+  const { label, method = 'GET', path = '/', headers = [], body = null, endAfter = null, bytes = null, handshake = null, over = null, timeout = 20_000 } = request;
   const host = request.host === undefined ? target.authority : request.host;
   let message = bytes;
   if (message === null) {
@@ -494,29 +553,38 @@ function exchange(target, request) {
 
   // The reading side stays open when the sending side is closed, so that the answer to a body
   // that ended early can still be read.
-  const options = { host: target.host, port: target.port, allowHalfOpen: true };
+  const options = { host: target.connectTo, port: target.port, allowHalfOpen: true };
   // The certificate is checked whatever the environment says (NODE_TLS_REJECT_UNAUTHORIZED):
   // this test never talks to a server that nobody vouches for.
-  const socket = target.secure
-    ? tls.connect({
-      ...options,
-      servername: net.isIP(target.host) ? undefined : target.host,
-      ALPNProtocols: ['http/1.1'],
-      rejectUnauthorized: true,
-    })
-    : net.connect(options);
+  const socket =
+    over ??
+    (target.secure
+      ? tls.connect({
+        ...options,
+        servername: net.isIP(target.host) ? undefined : target.host,
+        ALPNProtocols: ['http/1.1'],
+        ...handshake,
+        rejectUnauthorized: true,
+      })
+      : net.connect(options));
   const incoming = new Incoming(method, label);
   let linger = null;
+  const agreed = { protocol: null, alpn: null };
   const answered = new Promise((resolve, reject) => {
-    const done = (closedByServer) => resolve({ ...incoming.answer, extra: incoming.extra, closedByServer });
-    socket.once(target.secure ? 'secureConnect' : 'connect', () => {
+    const done = (closedByServer) => resolve({ ...incoming.answer, extra: incoming.extra, closedByServer, ...agreed });
+    const send = () => {
       if (target.secure && socket.authorized !== true) {
         reject(new Failure(`a TLS connection to ${target.name} was made without its certificate being accepted: nothing is sent over it`));
         return;
       }
+      if (target.secure) {
+        agreed.protocol = socket.getProtocol();
+        agreed.alpn = socket.alpnProtocol || null;
+      }
       if (endAfter === null) socket.write(message);
       else socket.end(message);
-    });
+    };
+    if (over === null) socket.once(target.secure ? 'secureConnect' : 'connect', send);
     socket.on('data', (piece) => {
       try {
         if (!incoming.take(piece)) return;
@@ -550,10 +618,47 @@ function exchange(target, request) {
         reject(new Failure(`the connection for ${label} failed (${code})`));
       }
     });
+    // A connection that was made before has nothing to wait for. If the server has closed it
+    // meanwhile, that was said before anyone listened here, and no answer will come.
+    if (over !== null) {
+      if (over.destroyed || over.readableEnded || !over.writable) reject(new Failure(`${target.name} closed the connection for ${label} before the request was sent over it`));
+      else send();
+    }
   });
   return withTimeout(answered, timeout, `the answer to ${label}`).finally(() => {
     clearTimeout(linger);
     socket.destroy();
+  });
+}
+
+/**
+ * A TLS connection to `target` on which the handshake is done and nothing was sent: for a
+ * request that follows later (`over`, in exchange()). `handshake` holds the handshake to more
+ * than every connection of this test asks for, as in exchange(). The certificate is checked
+ * as on every connection. Whoever opens one destroys it, whatever becomes of it.
+ */
+async function openConnection(target, what, handshake = null) {
+  await pace();
+  const socket = tls.connect({
+    host: target.connectTo,
+    port: target.port,
+    allowHalfOpen: true,
+    servername: net.isIP(target.host) ? undefined : target.host,
+    ALPNProtocols: ['http/1.1'],
+    ...handshake,
+    rejectUnauthorized: true,
+  });
+  const made = new Promise((resolve, reject) => {
+    socket.once('secureConnect', () => {
+      if (socket.authorized === true) resolve(socket);
+      else reject(new Failure(`${what} was made without the certificate of ${target.name} being accepted`));
+    });
+    // What goes wrong with it later is seen by the request that is sent over it.
+    socket.on('error', (error) => reject(new Failure(`${what} could not be made (${errorCode(error)})`)));
+  });
+  return withTimeout(made, 15_000, what).catch((error) => {
+    socket.destroy();
+    throw error;
   });
 }
 
@@ -595,7 +700,12 @@ function checkEnvelope(target, label, view) {
 
   const hsts = view.value('strict-transport-security');
   if (target.hsts === 'present') {
-    check(hsts === STRICT_TRANSPORT_SECURITY, `the answer to ${label} has no Strict-Transport-Security: ${STRICT_TRANSPORT_SECURITY}`);
+    // Which of the two it is: a header that is missing, or one that says something else.
+    check(hsts !== null, `the answer to ${label} has no Strict-Transport-Security: ${STRICT_TRANSPORT_SECURITY}`);
+    check(
+      hsts === STRICT_TRANSPORT_SECURITY,
+      `the answer to ${label} has another Strict-Transport-Security than ${STRICT_TRANSPORT_SECURITY}: a value of ${hsts.length} characters`,
+    );
   } else if (target.hsts === 'absent') {
     check(hsts === null, `the answer to ${label} carries Strict-Transport-Security, on plain HTTP on loopback with no proxy declared`);
   } else {
@@ -712,6 +822,11 @@ async function ask(target, request) {
     },
   };
   check(got.extra === 0, `${got.extra} bytes followed the answer to ${request.label}`);
+  // An instance of our own that serves TLS speaks HTTP/1.1 and nothing else, and says so in
+  // the handshake to every client that offers it, as every request of this test does.
+  if (target.own && target.secure && !(request.handshake && 'ALPNProtocols' in request.handshake)) {
+    check(got.alpn === 'http/1.1', `the connection for ${request.label} was made without http/1.1 being agreed on in the handshake (ALPN)`);
+  }
   if (request.bare) {
     const names = got.headers.map(([name]) => name);
     check(
@@ -1159,7 +1274,9 @@ function studyLink(link, target, place) {
  */
 async function runClient(args, input, directory) {
   await pace(3);
-  const environment = process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {};
+  // The command runs in another directory: for the instances of this run the file is named in full.
+  const authorities = ownTls?.authorities ?? process.env.NODE_EXTRA_CA_CERTS;
+  const environment = authorities ? { NODE_EXTRA_CA_CERTS: authorities } : {};
   const child = trackProcess(
     spawn(process.execPath, [join(ROOT, 'examples', 'st.mjs'), ...args], {
       cwd: directory,
@@ -1870,7 +1987,9 @@ async function acceptedSpellings(target) {
 async function bodyEndsEarly(target) {
   const blob = blobOf();
   // 500 of the 1053 declared bytes, and then the sending side is closed. The connection stays
-  // open for the answer.
+  // open for the answer. Over the TLS of an instance of our own that is the alert with which
+  // a client says that it will send no more, and the connection is held to TLS 1.3, which
+  // lets a side that has said so go on reading.
   const answer = await ask(target, {
     label: `POST ${CREATE} whose body ends after 500 of 1053 declared bytes`,
     method: 'POST',
@@ -1878,8 +1997,10 @@ async function bodyEndsEarly(target) {
     headers: [OCTETS],
     body: blob,
     endAfter: 500,
+    handshake: target.secure ? { minVersion: 'TLSv1.3' } : null,
   });
   refused(answer, 400, 'bad_request');
+  return target.secure ? 'over TLS 1.3, after the alert that closes the sending side' : undefined;
 }
 
 async function malformedIdBodies(target) {
@@ -2472,8 +2593,29 @@ function retryAfter(answer, most) {
 }
 
 /**
+ * Holds the startup line of an instance to say of the instance what a check has seen it do:
+ * "tls", whether it serves TLS itself, as it does where it was given a certificate; and "hsts",
+ * whether its answers carry Strict-Transport-Security, as every answer that the check got was
+ * held to (`hsts`).
+ */
+function startupSaysWhatWasSeen(instance, hsts) {
+  const { name, startup } = instance;
+  const said = (value) => (typeof value === 'boolean' ? String(value) : 'something that is neither true nor false');
+  check(
+    startup.tls === instance.tls,
+    `the startup line of ${name} says "tls": ${said(startup.tls)}, and the instance serves ${instance.tls ? 'TLS itself' : 'plain HTTP'}`,
+  );
+  check(
+    startup.hsts === hsts,
+    `the startup line of ${name} says "hsts": ${said(startup.hsts)}, and its answers ${hsts ? 'carry' : 'carry no'} Strict-Transport-Security`,
+  );
+}
+
+/**
  * Starts an instance for one check, runs `body` against it, ends it with SIGTERM and keeps what
- * it wrote for section H. Section I, for this instance: SIGTERM must give exit code 0.
+ * it wrote for section H. What its startup line says of TLS and of Strict-Transport-Security
+ * is held to what `body` saw (the main instance is held to the same where it is started).
+ * Section I, for this instance: SIGTERM must give exit code 0.
  */
 async function onInstance(binary, name, settings, facts, body) {
   const instance = await startInstance(binary, settings, { name });
@@ -2483,6 +2625,7 @@ async function onInstance(binary, name, settings, facts, body) {
   let detail;
   try {
     detail = await body(instance, target);
+    startupSaysWhatWasSeen(instance, facts.hsts === 'present');
   } catch (error) {
     broken = error;
   }
@@ -2646,7 +2789,7 @@ async function uploadLimit(binary) {
 async function storeFull(binary) {
   // Room for three blobs of 1053 bytes: each is charged its length and 1024 bytes.
   const settings = { ST_MEMORY_MAX_BYTES: '8192', ST_MAX_SECRET_BYTES: '4096', ST_UPLOAD_BYTES_PER_HOUR: '0', ST_REVEALS_PER_MIN: '0' };
-  return onInstance(binary, 'the instance with ST_MEMORY_MAX_BYTES=8192', settings, { hsts: 'absent' }, async (instance, target) => {
+  return onInstance(binary, 'the instance with ST_MEMORY_MAX_BYTES=8192', settings, { hsts: hstsByItself() }, async (instance, target) => {
     const query = '?ttl=300&reads=1';
     const kept = [];
     for (const nth of ['first', 'second', 'third']) {
@@ -2812,7 +2955,7 @@ async function operatorBounds(binary) {
     ST_UPLOAD_BYTES_PER_HOUR: '0',
     ST_REVEALS_PER_MIN: '0',
   };
-  const facts = { hsts: 'absent', logsClients: false, clients: [] };
+  const facts = { hsts: hstsByItself(), logsClients: false, clients: [] };
   return onInstance(binary, 'the instance with bounds of its own', settings, facts, async (instance, target) => {
     const config = studyConfig(await ask(target, { label: `GET ${CONFIG}`, path: CONFIG }));
     const told = {
@@ -2910,6 +3053,483 @@ async function operatorBounds(binary) {
     // Three items are left: two with a view each, and the one at the bounds.
     instance.left = 3;
     return 'the config tells them, the API holds uploads to them, and the reference client asks first';
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// T: what only an instance that serves TLS itself has
+// ---------------------------------------------------------------------------------------------
+
+const TLS_VERSIONS = { 'TLSv1.3': 'TLS 1.3', 'TLSv1.2': 'TLS 1.2', 'TLSv1.1': 'TLS 1.1', TLSv1: 'TLS 1.0' };
+
+// The fatal alerts that this test names (RFC 8446, 6.2, and RFC 7301 for the last).
+const ALERTS = { 40: 'handshake_failure', 70: 'protocol_version', 120: 'no_application_protocol' };
+const alertName = (number) => (ALERTS[number] ? `${ALERTS[number]} (${number})` : `number ${number}`);
+
+/**
+ * The number of the fatal alert that the other side ended a handshake with, or null if `error`
+ * is not of such an end. OpenSSL closes the text of that error with "SSL alert number <n>" in
+ * every version, while the code of the error is spelled differently from one version to the
+ * next. Only the number is taken from the text; nothing of the text is printed.
+ */
+function alertIn(error) {
+  const number = /\bSSL alert number ([0-9]{1,3})\b/.exec(typeof error?.message === 'string' ? error.message : '');
+  return number ? Number(number[1]) : null;
+}
+
+/**
+ * One TLS handshake with `target` and nothing after it, and how it ended:
+ *   {done: true, protocol, alpn, certificate}   it was completed: the version of TLS and the
+ *       protocol that were agreed on, and the server's own certificate (DER)
+ *   {done: false, alert, code}   it was not: `alert` is the number of the fatal alert that the
+ *       server sent, or null if it ended in another way, and `code` is for a message
+ * `options` hold the handshake to more than every connection of this test asks for. The
+ * certificate is checked as on every connection, whatever they say.
+ */
+async function handshakeWith(target, options, what) {
+  await pace();
+  let socket;
+  try {
+    socket = tls.connect({
+      host: target.connectTo,
+      port: target.port,
+      servername: net.isIP(target.host) ? undefined : target.host,
+      ALPNProtocols: ['http/1.1'],
+      ...options,
+      rejectUnauthorized: true,
+    });
+  } catch (error) {
+    // This Node does not know what it was asked to offer.
+    return { done: false, alert: null, code: errorCode(error) };
+  }
+  const ended = new Promise((resolve, reject) => {
+    socket.once('secureConnect', () => {
+      if (socket.authorized !== true) {
+        reject(new Failure(`a TLS connection to ${target.name} was made without its certificate being accepted`));
+        return;
+      }
+      resolve({
+        done: true,
+        protocol: socket.getProtocol(),
+        alpn: socket.alpnProtocol || null,
+        certificate: socket.getPeerX509Certificate()?.raw ?? null,
+      });
+    });
+    socket.once('error', (error) => {
+      const code = errorCode(error);
+      if (CERTIFICATE_ERRORS.has(code)) {
+        reject(new Failure(`the certificate of ${target.name} was not accepted (${code}); a private CA is named with NODE_EXTRA_CA_CERTS`));
+      } else {
+        resolve({ done: false, alert: alertIn(error), code });
+      }
+    });
+    socket.once('close', () => resolve({ done: false, alert: null, code: 'the connection was closed without a word' }));
+  });
+  return withTimeout(ended, 15_000, what).finally(() => socket.destroy());
+}
+
+/** How a handshake that was not completed ended, for a message. */
+const refusalOf = (made) => (made.alert === null ? `without an alert from the server: ${made.code}` : `with the alert ${alertName(made.alert)}`);
+
+async function tlsVersions(target) {
+  // The two versions that are served: a handshake that is held to each, and then a whole
+  // request over such a connection, which the application answers like any other.
+  for (const version of ['TLSv1.3', 'TLSv1.2']) {
+    const name = TLS_VERSIONS[version];
+    const held = { minVersion: version, maxVersion: version };
+    const made = await handshakeWith(target, held, `a handshake of ${name}`);
+    check(made.done, () => `${target.name} did not complete a handshake of ${name} (it ended ${refusalOf(made)}): it has to serve TLS 1.3 and TLS 1.2`);
+    check(made.protocol === version, `a handshake that this test held to ${name} was completed as ${TLS_VERSIONS[made.protocol] ?? 'something else'}`);
+    const answer = await ask(target, { label: `GET ${CONFIG} over ${name}`, path: CONFIG, handshake: held });
+    check(answer.status === 200, () => `GET ${CONFIG} over ${name} was answered ${said(answer)}, not 200`);
+    check(answer.protocol === version, `the request that this test held to ${name} went over ${TLS_VERSIONS[answer.protocol] ?? 'something else'}`);
+  }
+  // And nothing older. At the level that OpenSSL starts with, a client does not offer these
+  // versions at all: it would refuse by itself, and the server would not have been asked.
+  // SECLEVEL=0 makes this client offer them, and the refusal then has to be the server's:
+  // that is seen in the alert, which only the server can have sent.
+  for (const version of ['TLSv1.1', 'TLSv1']) {
+    const name = TLS_VERSIONS[version];
+    const made = await handshakeWith(target, { minVersion: version, maxVersion: version, ciphers: 'DEFAULT@SECLEVEL=0' }, `a handshake of ${name}`);
+    check(!made.done, `${target.name} completed a handshake of ${name}: it has to serve TLS 1.3 and TLS 1.2 and nothing older`);
+    check(
+      made.alert !== null,
+      `a handshake of ${name} ended ${refusalOf(made)}. Either this Node cannot offer ${name}, or the server gave no answer: it was not seen to refuse ${name}`,
+    );
+    // No version in common, said in one of the two ways that a server has for it.
+    check(made.alert === 70 || made.alert === 40, `${target.name} refused a handshake of ${name} with the alert ${alertName(made.alert)}, not with protocol_version or handshake_failure`);
+  }
+  return 'a handshake and a request over TLS 1.3 and over TLS 1.2; TLS 1.1 and TLS 1.0 were offered and refused by the server with a fatal alert';
+}
+
+async function certificateServed(target) {
+  const made = await handshakeWith(target, {}, `a handshake with ${target.name}`);
+  check(made.done, () => `${target.name} did not complete a handshake (it ended ${refusalOf(made)})`);
+  check(
+    made.certificate !== null && made.certificate.equals(ownTls.served),
+    () => `${target.name} presents another certificate than the first one of E2E_TLS_CERT, which it was given (${made.certificate?.length ?? 0} bytes, and the one of the file has ${ownTls.served.length})`,
+  );
+  return `${ownTls.served.length} bytes, the same as the first certificate of the file`;
+}
+
+async function onlyHttpOnePointOne(target) {
+  // The service speaks no HTTP/2. A client that will speak nothing else has to be told in the
+  // handshake: once the connection stands, it could only be answered in a protocol that it
+  // did not ask for.
+  const only = await handshakeWith(target, { ALPNProtocols: ['h2'] }, 'a handshake that offers only h2');
+  check(
+    !only.done,
+    `${target.name} completed a handshake with a client that offers only h2${only.alpn === 'h2' ? ', and agreed on h2' : ''}: it speaks HTTP/1.1 and nothing else, and has to refuse`,
+  );
+  check(only.alert === 120, () => `a handshake that offers only h2 ended ${refusalOf(only)}, not with the alert no_application_protocol`);
+  // What a browser offers: h2 first, and http/1.1 after it.
+  const both = await handshakeWith(target, { ALPNProtocols: ['h2', 'http/1.1'] }, 'a handshake that offers h2 and http/1.1');
+  check(both.done, () => `${target.name} did not complete a handshake with a client that offers h2 and http/1.1 (it ended ${refusalOf(both)})`);
+  check(both.alpn === 'http/1.1', `with a client that offers h2 and http/1.1, ${target.name} agreed on ${both.alpn === 'h2' ? 'h2' : 'no protocol, or on another one'}, not on http/1.1`);
+  return 'h2 alone is refused with no_application_protocol; h2 and http/1.1 together give http/1.1';
+}
+
+/**
+ * Writes `bytes` to the port of `target` as they are, with no TLS around them, and resolves
+ * with what came back by the time the server closed the connection.
+ */
+async function inTheClear(target, bytes, what) {
+  await pace();
+  const socket = net.connect({ host: target.connectTo, port: target.port });
+  const pieces = [];
+  const closed = new Promise((resolve, reject) => {
+    socket.once('connect', () => socket.write(bytes));
+    socket.on('data', (piece) => pieces.push(piece));
+    socket.once('end', resolve);
+    socket.once('error', (error) => {
+      // A server that closes while bytes of the client are unread may be seen to reset the
+      // connection. It is closed all the same, and what came before that is kept.
+      if (error?.code === 'ECONNRESET' || error?.code === 'EPIPE') resolve();
+      else reject(new Failure(`the connection for ${what} failed (${errorCode(error)})`));
+    });
+  });
+  await withTimeout(closed, 15_000, `${target.name} to close the connection of ${what}`).finally(() => socket.destroy());
+  return Buffer.concat(pieces);
+}
+
+/** A listener of `instance` that speaks plain HTTP beside the application: where it is, from the startup line. */
+function sideListener(instance, field, what) {
+  const listen = instance.startup[field];
+  check(
+    typeof listen === 'string' && /^127\.0\.0\.1:[0-9]{1,5}$/.test(listen) && !listen.endsWith(':0') && listen !== instance.listen,
+    `the startup line of ${instance.name} does not name, as "${field}", the address and the port that ${what} got`,
+  );
+  return clientOf(`http://${listen}`, { name: `${what} of ${instance.name}`, own: true, hsts: 'absent' });
+}
+
+/** How many connections failed in their TLS handshake, as the metrics listener counts them. */
+async function failedHandshakes(metrics) {
+  const answer = await ask(metrics, { label: 'GET /metrics', path: '/metrics', bare: true });
+  check(
+    answer.status === 200 && answer.get('content-type') === 'text/plain; version=0.0.4; charset=utf-8',
+    `GET /metrics was answered ${answer.status} by ${metrics.name}, or not as the text of Prometheus`,
+  );
+  const count = /^secrets_transfer_connections_failed_total\{kind="tls_handshake"\} ([0-9]{1,15})$/m.exec(answer.text());
+  check(count, 'the metrics do not count the connections that failed in their TLS handshake (secrets_transfer_connections_failed_total{kind="tls_handshake"})');
+  return Number(count[1]);
+}
+
+/**
+ * Resolves when every line that `instance` has written until now has come, with the place of
+ * the last of them. Nothing tells when a line has come that was written a moment ago, nor
+ * that a line which is never written is not on its way. So a request that is logged is sent,
+ * and its line is waited for: the lines come in the order in which they were written.
+ * `from` is a place before which the line is not looked for; `when` says what the request
+ * comes after, for its label.
+ */
+async function caughtUp(instance, target, from, when) {
+  const probe = refused(await postId(target, REVEAL, unknownId(), { label: `POST ${REVEAL} of an unknown id, ${when}` }), 404, 'not_found');
+  const id = probe.get('x-request-id');
+  const line = await instance.waitForLine((json) => json?.event === 'request' && json.request_id === id, {
+    from,
+    what: 'the request line of a reveal that was sent to see the end of the log',
+  });
+  return line.index;
+}
+
+/**
+ * Holds `instance` to have written no line for `what`, which happened below its application
+ * since the place `mark` in its output: a place that caughtUp() gave, and one further. Between
+ * that place and the line of one more request that is logged, nothing may stand but the miss
+ * that this request is.
+ */
+async function quietSince(instance, target, mark, what) {
+  const end = await caughtUp(instance, target, mark, `which follows ${what}`);
+  const between = instance.lines.slice(mark, end);
+  const own = between.some((each) => each.json?.event === 'reveal_miss') ? 1 : 0;
+  check(between.length === own, () => {
+    const first = between.find((each) => each.json?.event !== 'reveal_miss') ?? between[0];
+    const stray = between.length - own;
+    return (
+      `${instance.name} wrote ${stray} ${stray === 1 ? 'line' : 'lines'} for ${what}, the first of the event ${eventName(first.json?.event)}: ` +
+      'of what happens below the application the log has no line'
+    );
+  });
+}
+
+async function withoutTls(binary) {
+  const name = 'the instance with ST_METRICS_LISTEN';
+  const settings = { ST_METRICS_LISTEN: '127.0.0.1:0', ...MAIN_SETTINGS };
+  return onInstance(binary, name, settings, { hsts: 'present' }, async (instance, target) => {
+    const metrics = sideListener(instance, 'metrics_listen', 'the metrics listener');
+    const mark = (await caughtUp(instance, target, 0, 'which is sent first')) + 1;
+    // The count before, read when the request above has been answered: between this count
+    // and the next there is no connection but the one without TLS, and those to the metrics.
+    const before = await failedHandshakes(metrics);
+
+    // What a browser sends that was given http:// and the port of HTTPS.
+    const request =
+      `GET /${hidden.canary('the path of a request that was sent to the TLS port without TLS')} HTTP/1.1\r\nHost: ${target.authority}\r\n` +
+      `Cookie: session=${hidden.canary('a Cookie header that was sent to the TLS port without TLS')}\r\n\r\n`;
+    const what = 'a request in plain HTTP on the TLS port';
+    const came = await inTheClear(target, Buffer.from(request, 'latin1'), what);
+    // No answer in HTTP, to a client that would have sent its request, and with it whatever
+    // it holds for this host, in the clear. What may come is the server's word, in TLS, that
+    // this was no handshake: one fatal alert, which is seven bytes.
+    check(!came.includes('HTTP/'), `${what} was answered in HTTP (${came.length} bytes came): a client that speaks no TLS gets no answer`);
+    const alert = came.length === 7 && came[0] === 0x15 && came[5] === 2;
+    check(came.length === 0 || alert, `${what} was answered with ${came.length} bytes that are neither nothing nor one fatal alert of TLS`);
+
+    // Counted, as a handshake that failed. The service counts a connection when it has closed
+    // it, which this client may see a moment before: the count is read until it shows.
+    let counted = before;
+    for (let read = 0; read < 50 && counted === before; read += 1) counted = await failedHandshakes(metrics);
+    check(
+      counted === before + 1,
+      `after ${what} the metrics count ${counted - before} more connections that failed in their TLS handshake, not one more (${before} before, ${counted} now)`,
+    );
+
+    // And not logged: there was no request.
+    await quietSince(instance, target, mark, what);
+    // One connection failed in its handshake, and the count went up by one. It stays there:
+    // the request that was just answered over TLS is not such a connection, and neither are
+    // the reads of the count. One that counts those in place of the connection without TLS
+    // shows one more at the right moment, and more from then on.
+    const later = await failedHandshakes(metrics);
+    check(
+      later === counted,
+      `after ${what} the metrics counted one connection that failed in its TLS handshake, and the count has moved on since, with no such connection: ` +
+        `only a request was answered over TLS, and the count was read (${before} before, ${counted} then, ${later} now)`,
+    );
+    return `${alert ? 'answered with one fatal TLS alert' : 'closed without a byte'} and nothing in HTTP; counted once among the failed handshakes, and nothing else was; no line in the log`;
+  });
+}
+
+// Where the redirect listener of this test sends. To the listener it is a setting and nothing
+// more: nothing is served there, and no redirect is followed.
+const PUBLIC_ORIGIN = 'https://secrets.example.org:8443';
+
+async function redirectListener(binary, files) {
+  // The pages are the HTML files of web/, but the one that is shown for what is not there.
+  const pages = files.filter((file) => !file.includes('/') && file.endsWith('.html') && file !== '404.html').map(routeOf);
+  check(pages.length >= 4 && pages.includes('/') && pages.includes('/s'), 'web/ does not hold the pages that the redirect listener is asked for');
+  const name = 'the instance with ST_HTTP_REDIRECT_LISTEN';
+  const settings = { ST_HTTP_REDIRECT_LISTEN: '127.0.0.1:0', ST_PUBLIC_ORIGIN: PUBLIC_ORIGIN, ...MAIN_SETTINGS };
+  return onInstance(binary, name, settings, { hsts: 'present' }, async (instance, target) => {
+    const plain = sideListener(instance, 'redirect_listen', 'the redirect listener');
+    const mark = (await caughtUp(instance, target, 0, 'which is sent first')) + 1;
+    const asked = (request) => ask(plain, { bare: true, ...request });
+
+    /** Holds an answer to have the headers `names` and no other, to be empty, and to repeat nothing that was sent. */
+    const bareAnswer = (answer, names, kind) => {
+      const got = answer.headers.map(([header]) => header);
+      const extra = got.find((header) => !names.includes(header));
+      const missing = names.find((header) => !got.includes(header));
+      check(extra === undefined, () => `the answer to ${answer.label} carries ${printableName(extra)}: ${kind} of this listener has ${names.join(', ')} and nothing else`);
+      check(missing === undefined && got.length === names.length, `the answer to ${answer.label} does not have each of ${names.join(', ')} once`);
+      check(
+        answer.get('connection') === 'close' && answer.get('content-length') === '0' && answer.body.length === 0,
+        `the answer to ${answer.label} is not an empty one that closes its connection (${answer.body.length} bytes came)`,
+      );
+      const repeated = hidden.foundIn(answer.headers.map(([header, value]) => `${header}: ${value}`).join('\n'));
+      check(repeated.length === 0, `the answer to ${answer.label} repeats something that the client sent`);
+    };
+    /** Holds an answer to be the redirect to the page `path` at the public origin, and nothing more. */
+    const sentOn = (answer, path) => {
+      const location = `${PUBLIC_ORIGIN}${path}`;
+      check(answer.status === 308, `${answer.label} was answered ${answer.status}, not 308`);
+      const got = answer.get('location');
+      check(
+        got === location,
+        `the redirect for ${answer.label} does not send to ${location}: its Location is ${got === null ? 'missing' : `another address, of ${got.length} characters`}`,
+      );
+      check(answer.get('cache-control') === 'no-store', `the redirect for ${answer.label} does not say Cache-Control: no-store`);
+      bareAnswer(answer, ['cache-control', 'connection', 'content-length', 'date', 'location'], 'a redirect');
+    };
+    const notThere = (answer) => {
+      check(answer.status === 404, `${answer.label} was answered ${answer.status}, not 404: the listener sends on a GET or a HEAD of a page, and has nothing else`);
+      bareAnswer(answer, ['connection', 'content-length', 'date'], 'a 404');
+    };
+
+    // Every page, read with GET and with HEAD.
+    let redirects = 0;
+    for (const path of pages) {
+      for (const method of ['GET', 'HEAD']) {
+        sentOn(await asked({ label: `${method} ${path} on the redirect listener`, method, path }), path);
+        redirects += 1;
+      }
+    }
+
+    // Where it sends is made of the setting and of the page, and of nothing that a client
+    // wrote: not the Host that the client names, not a query, not a host in the request line
+    // or in a header that names one, and not the fragment of a link that a broken client sends.
+    const evil = () => `${hidden.canary('a host that a client names to the redirect listener')}.example`;
+    const fragment = `#1.${unknownId('an id in a fragment that is sent to the redirect listener')}.${hidden.canary('a key in a fragment that is sent to the redirect listener')}AAAAAAAAAAA.0000`;
+    const word = () => hidden.canary('a query that is sent to the redirect listener');
+    const hostile = [
+      ["with a Host of the client's choosing", '/s', { path: '/s', host: `${evil()}:8443` }],
+      ['without a Host', '/s', { path: '/s', host: null }],
+      ['with a query', '/s', { path: `/s?next=//${evil()}/&${word()}=1` }],
+      ['with an empty query', '/', { path: '/?' }],
+      ['with another host in the request line', '/s', { path: `http://${evil()}/s` }],
+      ['with another host and a query in the request line', '/about', { path: `https://${evil()}:8443/about?${word()}` }],
+      ['with the fragment of a link in the request line', '/s', { path: `/s${fragment}` }],
+      [
+        'with headers that name another host',
+        '/generate',
+        {
+          path: '/generate',
+          headers: [
+            ['X-Forwarded-Host', evil()],
+            ['Forwarded', `host=${evil()};proto=http`],
+            ['X-Forwarded-Proto', 'http'],
+            ['Origin', `http://${evil()}`],
+            ['Referer', `http://${evil()}/s?${word()}`],
+          ],
+        },
+      ],
+    ];
+    for (const [what, path, request] of hostile) {
+      check(pages.includes(path), `test bug: ${path} is no page`);
+      sentOn(await asked({ label: `GET ${path} ${what}, on the redirect listener`, ...request }), path);
+      redirects += 1;
+    }
+
+    // Everything else is not there: a page that is not read but written to (a POST that was
+    // sent on would be sent again, body and all, by a client that follows a 308), the API,
+    // the files and the health checks of the application, and what is nearly a page.
+    const others = pages.map((path) => ['POST', path]);
+    others.push(['PUT', '/s'], ['DELETE', '/'], ['PATCH', '/about'], ['OPTIONS', '/s']);
+    for (const path of [CONFIG, CREATE, REVEAL, DELETE]) others.push(['GET', path], ['POST', path]);
+    others.push(['HEAD', CONFIG], ['HEAD', '/healthz']);
+    const nearly = ['/healthz', '/readyz', '/metrics', '/assets/app.css', '/favicon.ico', '/robots.txt', '/404.html', '/index.html', '/s.html', '/s/', '//s', '/S', '/%73', '/about/', '/sx'];
+    for (const path of nearly) others.push(['GET', path]);
+    for (const [method, path] of others) notThere(await asked({ label: `${method} ${path} on the redirect listener`, method, path }));
+    // With a body, as a client sends them that was given http:// where it should have https://,
+    // and a path that nothing is served at anywhere.
+    const more = [
+      [`POST ${REVEAL} with an id in its body`, { path: REVEAL, headers: [JSON_TYPE], body: JSON.stringify({ id: unknownId('an id that is posted to the redirect listener') }) }],
+      [`POST ${CREATE} with a blob`, { path: `${CREATE}?ttl=60&reads=1`, headers: [OCTETS], body: blobOf(64) }],
+      ['POST /s with a body', { path: '/s', headers: [JSON_TYPE], body: JSON.stringify({ note: hidden.canary('a body that is posted to a page on the redirect listener') }) }],
+      ['GET of a path that nothing is served at', { method: 'GET', path: `/${hidden.canary('an unknown path on the redirect listener')}?${word()}` }],
+    ];
+    for (const [what, request] of more) notThere(await asked({ label: `${what}, on the redirect listener`, method: 'POST', ...request }));
+
+    // The listener shares nothing with the application: no request of these has a line.
+    await quietSince(instance, target, mark, 'the requests to the redirect listener');
+    const refusals = others.length + more.length;
+    return `${redirects} redirects, each to its page at ${PUBLIC_ORIGIN} and none with anything of its request in it; ${refusals} other requests, each a 404 with nothing in it; no line in the log`;
+  });
+}
+
+async function renewedOnHangup(binary) {
+  // The instance is given its two files through a link, "live", to the directory that holds
+  // them. A renewal makes a new link and renames it over the old one: at no moment do the two
+  // paths name a certificate and a key that do not belong together.
+  const directory = tempDir('secrets-transfer-e2e-');
+  for (const [pair, files] of [['first', ownTls], ['renewed', renewedTls]]) {
+    mkdirSync(join(directory, pair));
+    symlinkSync(files.cert, join(directory, pair, 'cert.pem'));
+    symlinkSync(files.key, join(directory, pair, 'key.pem'));
+  }
+  symlinkSync('first', join(directory, 'live'));
+  const name = 'the instance whose certificate is renewed';
+  const settings = { ST_TLS_CERT: join(directory, 'live', 'cert.pem'), ST_TLS_KEY: join(directory, 'live', 'key.pem'), ...MAIN_SETTINGS };
+  return onInstance(binary, name, settings, { hsts: 'present' }, async (instance, target) => {
+    // What it presents before the renewal. (That an instance presents the certificate it was
+    // given is a check of its own, on the main instance: here it is the change that counts.)
+    const first = await handshakeWith(target, {}, `a handshake with ${name}, before the renewal`);
+    check(first.done, () => `${name} did not complete a handshake (it ended ${refusalOf(first)})`);
+    check(first.certificate !== null, `${name} presented no certificate`);
+
+    // What the process holds: an item with one view, stored before the renewal.
+    const blob = blobOf();
+    const stored = storedBy(
+      await upload(target, blob, { query: '?ttl=300&reads=1', label: `POST ${CREATE} of the blob that is stored before the renewal` }),
+      'the blob stored before the certificate was renewed',
+      blob,
+    );
+    // Every line that the instance has written is in by now, the tls_loaded line of its start
+    // among them: the one that is waited for below is the one of the reload.
+    const mark = (await caughtUp(instance, target, 0, 'before the renewal')) + 1;
+    // And a connection that is open while the certificate changes: its handshake is done,
+    // with the first certificate, and its request follows after the reload. (The instance
+    // gives a connection ten seconds for its request: the reload takes a moment of them.)
+    // It is held to TLS 1.2, so that it is open on both sides when the signal is sent. A
+    // handshake of TLS 1.2 ends with a message of the server (a whole one does, and this is
+    // one: no session is offered that could be taken up again): when this side sees it done,
+    // the server has done its part. One of TLS 1.3 ends with a message of the client, which
+    // the server may not have read when the signal comes: a reload that closes what is open
+    // would then pass by a connection that was not yet open to it.
+    // An instance with which no connection of TLS 1.2 can be made fails the check of the
+    // versions for that. This check is then made with a connection of whatever version is
+    // served, and its line says so.
+    const stays = `a connection to ${name} that stays open over the reload`;
+    const open = await openConnection(target, stays, { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' }).catch((error) => {
+      if (!(error instanceof Failure)) throw error;
+      return openConnection(target, stays);
+    });
+    const kept =
+      open.getProtocol() === 'TLSv1.2'
+        ? 'one of TLS 1.2, open on both sides when the signal was sent'
+        : `one of ${TLS_VERSIONS[open.getProtocol()] ?? 'another version'}, as none of TLS 1.2 could be made: the server may not have been done with its handshake when the signal was sent`;
+    try {
+      symlinkSync('renewed', join(directory, 'next'));
+      renameSync(join(directory, 'next'), join(directory, 'live'));
+      check(instance.signal('SIGHUP'), `SIGHUP could not be sent to ${name}`);
+      try {
+        await instance.waitForLine('tls_loaded', { from: mark });
+      } catch (error) {
+        if (!(error instanceof TimedOut)) throw error;
+        fail(`no tls_loaded line came within ten seconds of SIGHUP: ${name} did not load the renewed certificate and key, or does not say that it did`);
+      }
+      // One more tls_loaded line than an instance writes that is never told of a renewal:
+      // section H counts them, whatever becomes of this check from here on.
+      instance.reloads = 1;
+
+      // The next connection gets the renewed certificate.
+      const second = await handshakeWith(target, {}, `a handshake with ${name}, after the renewal`);
+      check(second.done, () => `after SIGHUP ${name} did not complete a handshake (it ended ${refusalOf(second)})`);
+      check(
+        second.certificate !== null && !second.certificate.equals(first.certificate),
+        `after SIGHUP, and after its tls_loaded line, ${name} still presents the certificate that it presented before, to a connection that was made afterwards`,
+      );
+      check(
+        second.certificate.equals(renewedTls.served),
+        `after SIGHUP ${name} presents another certificate than before, but not the one of E2E_TLS_RENEWED_CERT, which the renewal put in its place`,
+      );
+
+      // By the process that was there: it has not ended, it has started once, the connection
+      // that was open is answered, and what it stored is still there.
+      check(instance.ended === null, `${name} ended on SIGHUP`);
+      const starts = instance.events('startup').length;
+      check(starts === 1, `${name} wrote ${starts} startup lines: on SIGHUP it started anew, where a reload goes on with the process that is there`);
+      check(
+        !open.destroyed && open.writable && !open.readableEnded,
+        `the connection to ${name} that was open before SIGHUP was closed over the reload: a reload leaves the connections that are open as they are`,
+      );
+      const late = await ask(target, { label: `GET ${CONFIG} on the connection that was open over the reload`, path: CONFIG, over: open });
+      check(late.status === 200, () => `a request on the connection that was open over the reload was answered ${said(late)}, not 200`);
+      handedOut(await postId(target, REVEAL, stored.id, { label: `POST ${REVEAL} of the blob that was stored before the renewal` }), blob, { remaining: 0 });
+    } finally {
+      open.destroy();
+    }
+    return `the next connection was served the renewed certificate, by the same process: one startup line, the connection that was open (${kept}) was answered, and what was stored before was still there`;
   });
 }
 
@@ -3050,6 +3670,17 @@ function linesAreEvents(output) {
     events.at(-2) === 'shutdown_started' && events.at(-1) === 'shutdown_complete',
     `${name} did not end with shutdown_started and shutdown_complete`,
   );
+  if (ownTls !== null) {
+    // An instance that serves TLS itself says that its certificate and key are loaded: right
+    // after its startup line, and once more for every renewal that it was told of.
+    const loads = events.filter((event) => event === 'tls_loaded').length;
+    const renewals = instance.reloads ?? 0;
+    check(events[1] === 'tls_loaded', `the line after the startup line of ${name}, which serves TLS itself, is not its tls_loaded event`);
+    check(
+      loads === 1 + renewals,
+      `${name} wrote ${loads} tls_loaded lines: one for its start and one for each of its ${renewals} renewals make ${1 + renewals}`,
+    );
+  }
   for (const event of EVENTS_OF_TROUBLE) check(!events.includes(event), `${name} logged ${event}`);
   // This test paces itself below the log's budget. A suppressed line would make the
   // comparison of answers and log lines, and the search for canaries, say less than they claim.
@@ -3146,6 +3777,9 @@ function knownLogLines(routes, settings) {
       shutdown_complete: [{}, { items_dropped: whole }],
       // A reason is one of the fixed sentences of the service: plain text of one line.
       config_error: [{ reason: shaped(/^[\x20-\x7e]{1,300}$/) }, { key: (value) => settings.has(value), line: whole }],
+      // Only an instance that was given a certificate has this event: in a run over plain
+      // HTTP it is an event that this test does not know, like any other that is not here.
+      ...(ownTls === null ? {} : { tls_loaded: [{}, {}] }),
     },
   };
 }
@@ -3384,6 +4018,8 @@ const DEFAULTS_OF_THE_PLAN = {
 
 async function main() {
   const origin = givenOrigin();
+  ownTls = givenTls();
+  renewedTls = givenRenewedTls();
   const own = origin === null;
   const binary = own ? findBinary() : null;
   const files = webFiles();
@@ -3393,6 +4029,17 @@ async function main() {
   const known = own ? knownLogLines(new Set([...API_ROUTES, ...staticRoutes, 'static', 'unmatched']), settingNames()) : null;
   const skipped = "sections A, G, H and I need a binary of the test's own and are skipped";
   run.note(own ? `binary: ${describeBinary(binary)}` : `instance: ${origin} (E2E_ORIGIN); ${skipped}`);
+  if (ownTls !== null) {
+    run.note(
+      'the instances serve TLS themselves, with the certificate and the key of E2E_TLS_CERT and E2E_TLS_KEY, and are reached as https://localhost:<port>; ' +
+        'section T is added, and every answer has to carry Strict-Transport-Security',
+    );
+    // The key is the one secret that the service itself is given. No line that it writes may
+    // hold a piece of it, in any form: its numbers are searched for like every hidden value.
+    for (const [pair, variable] of [[ownTls, 'E2E_TLS_KEY'], [renewedTls, 'E2E_TLS_RENEWED_KEY']]) {
+      pair.secrets.forEach((bytes, index) => hidden.hide(`the private key of ${variable} (number ${index + 1} of its secret ones)`, bytes));
+    }
+  }
   if (!own) {
     // What a line that ends with "reduced: E2E_ORIGIN" has left out.
     run.note(
@@ -3439,7 +4086,7 @@ async function main() {
     await step('A  the service starts on a port that the system picks, with the defaults of the plan in its config', async () => {
       instance = await startInstance(binary, MAIN_SETTINGS, { name: 'the main instance' });
       started.push('the main instance');
-      target = clientOf(instance.origin, { name: 'the main instance', own: true, hsts: 'absent', instance, main: true });
+      target = clientOf(instance.origin, { name: 'the main instance', own: true, hsts: hstsByItself(), instance, main: true });
       // The whole run depends on this instance. If it ends before it is told to, nothing
       // that is left can pass, and nothing is waited for any more.
       const running = instance;
@@ -3454,9 +4101,14 @@ async function main() {
         /^127\.0\.0\.1:[0-9]{1,5}$/.test(instance.listen) && !instance.listen.endsWith(':0'),
         'the startup line does not name a loopback address and the port that was picked',
       );
+      // With a certificate and a key the instance says that it serves TLS, and with it
+      // Strict-Transport-Security. Without them it says neither.
+      const served = ownTls !== null;
       check(
-        startup.tls === false && startup.hsts === false && startup.trusted_proxies === 'unset' && startup.store === 'memory',
-        'the startup line does not show plain HTTP, no proxy and the memory store',
+        startup.tls === served && startup.hsts === served && startup.trusted_proxies === 'unset' && startup.store === 'memory',
+        served
+          ? 'the startup line does not show TLS of its own ("tls": true), Strict-Transport-Security ("hsts": true), no proxy and the memory store'
+          : 'the startup line does not show plain HTTP, no proxy and the memory store',
       );
       check(
         startup.upload_bytes_per_hour === 0 && startup.reveals_per_min === 0,
@@ -3481,7 +4133,7 @@ async function main() {
         Object.keys(config).sort().join(' ') === [...Object.keys(defaults), 'version', 'assets'].sort().join(' '),
         'the config has other members than docs/PROTOCOL.md lists',
       );
-      return `listening on ${instance.listen}`;
+      return served ? `listening on ${instance.listen} with TLS of its own, reached as ${instance.origin}` : `listening on ${instance.listen}`;
     });
     if (config === null) {
       run.note('the service did not start, or does not tell its settings: nothing else can be checked');
@@ -3512,7 +4164,8 @@ async function main() {
       check(config.assets === manifest, 'the manifest hash in the config is not the one of web/ in this checkout');
     });
     await step('A  "check" prints the settings in effect and the memory ceiling of the startup line', async () => {
-      const settings = { ...MAIN_SETTINGS, ST_LISTEN: '127.0.0.1:0' };
+      // The settings of the main instance, with its certificate and key where it has them.
+      const settings = { ...MAIN_SETTINGS, ...tlsSettings(), ST_LISTEN: '127.0.0.1:0' };
       const ran = await runBinary(binary, ['check'], { settings, what: 'the binary with "check"' });
       outputs.push({ name: 'the binary with "check"', stdout: ran.stdout, stderr: ran.stderr, directory: ran.directory });
       check(
@@ -3649,7 +4302,7 @@ async function main() {
     () => malformedQueries(target, config),
   );
   await step('E  the spellings a client may rely on are accepted', () => acceptedSpellings(target));
-  if (target.secure) {
+  if (target.secure && !own) {
     run.skip(
       'E  400 for a body that ends before its declared length',
       'E2E_ORIGIN is https: what stands in front ends TLS, and a sending side that closes early does not pass through it',
@@ -3724,6 +4377,30 @@ async function main() {
       'G  the bounds an operator sets (size, lifetime, views) are told, enforced, and asked for by the reference client',
       () => operatorBounds(binary),
     );
+    // --- T: only where the instances serve TLS themselves ---------------------------------------
+    if (ownTls !== null) {
+      await step(
+        'T  TLS 1.3 and TLS 1.2 are served, each with an answer of the application; TLS 1.1 and TLS 1.0 are refused in the handshake',
+        () => tlsVersions(target),
+      );
+      await step('T  the certificate that is presented is the one that the instance was given (E2E_TLS_CERT)', () => certificateServed(target));
+      await step(
+        'T  HTTP/1.1 is the only protocol: a client that offers only h2 is refused in the handshake, one that offers both gets http/1.1',
+        () => onlyHttpOnePointOne(target),
+      );
+      await step(
+        'T  plain HTTP on the TLS port gets no answer in HTTP; it is counted as a failed handshake, and not logged as a request',
+        () => withoutTls(binary),
+      );
+      await step(
+        'T  ST_HTTP_REDIRECT_LISTEN: a GET or HEAD of a page gets 308 to that page at ST_PUBLIC_ORIGIN, with nothing of the request in it; everything else is 404',
+        () => redirectListener(binary, files),
+      );
+      await step(
+        'T  SIGHUP after a renewal: the next connection is served the renewed certificate, by the process that was there',
+        () => renewedOnHangup(binary),
+      );
+    }
     await step(
       'I  a wrong setting: exit code 2 and a config_error line that names the setting and not its value',
       () => wrongSetting(binary, known),
@@ -3793,7 +4470,13 @@ async function main() {
     );
     const instances = outputs.filter((output) => output.instance);
     await step('H  every line on standard output is one JSON object with an "event"; standard error is empty', () => {
-      check(instances.length === 6, `${instances.length} instances were started and ended, not the main one and five for the limits`);
+      if (ownTls === null) {
+        check(instances.length === 6, `${instances.length} instances were started and ended, not the main one and five for the limits`);
+      } else {
+        check(instances.length === 9, `${instances.length} instances were started and ended, not the main one, five for the limits and three for section T`);
+      }
+      // With TLS of their own the instances have one more event that has to occur.
+      const expected = ownTls === null ? EVENTS_OF_A_RUN : [...EVENTS_OF_A_RUN, 'tls_loaded'];
       const occurred = new Set();
       let lines = 0;
       for (const output of instances) {
@@ -3817,12 +4500,12 @@ async function main() {
           );
         }
       }
-      for (const event of EVENTS_OF_A_RUN) check(occurred.has(event), `no instance logged the event ${event}`);
+      for (const event of expected) check(occurred.has(event), `no instance logged the event ${event}`);
       for (const { what, item, deletions } of followed) {
         const logged = instance.events('secret_deleted').filter((line) => line.item === item).length;
         check(logged === deletions, `${what} has ${logged} secret_deleted lines in the log, not ${deletions}`);
       }
-      return `${lines} lines of ${instances.length} instances; all ${EVENTS_OF_A_RUN.length} expected events occurred`;
+      return `${lines} lines of ${instances.length} instances; all ${expected.length} expected events occurred`;
     }, always);
     await step('H  every line has the fields of its event and no other, and no field is free text', () => {
       let fields = 0;

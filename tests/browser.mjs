@@ -56,9 +56,14 @@
 //      instance's own origin, to a path that a page has a reason to ask for, and answered by
 //      the instance, no window, worker or other target that this test did not open, no script
 //      but the modules of the pages, no cookie, nothing stored
+//   n  only where the instances serve TLS themselves (E2E_TLS_CERT and E2E_TLS_KEY, see below):
+//      TLS is what makes the create page a secure context, also under a name that is no
+//      loopback name, and Chrome calls its connection secure, with the certificate that the
+//      instance was given
 //
 // Environment variables (none starts with ST_: that namespace is the server's settings):
 //   SECRETS_TRANSFER_BIN, E2E_ORIGIN   see tests/support.mjs
+//   E2E_TLS_CERT, E2E_TLS_KEY          see tests/support.mjs, and below
 //   CHROME_BIN                         the browser. Default: Chrome or Chromium where they are
 //                                      usually installed on macOS and Linux.
 //
@@ -82,6 +87,46 @@
 // the one public key that Node has verified (--ignore-certificate-errors-spki-list). Chrome
 // accepts nothing else that it would not accept anyway. Certificate checking is never off.
 //
+// With E2E_TLS_CERT and E2E_TLS_KEY (tests/support.mjs) the instances that the test starts serve
+// TLS themselves, with the binary's own TLS, and every check runs against
+// https://localhost:<port>. Chrome comes to accept the certificate in the way that was just
+// said, and reaches the instances at 127.0.0.1, where they listen. A throwaway CA and a
+// certificate for localhost are made with these commands, in a new, empty directory
+// (tests/e2e.mjs has them too, with a second certificate that this test does not use):
+//
+//   openssl req -newkey rsa:2048 -nodes -keyout ca.key -out ca.csr -subj "/CN=throwaway test CA"
+//   printf 'basicConstraints=critical,CA:TRUE\n' > ca.ext
+//   openssl x509 -req -in ca.csr -signkey ca.key -days 2 -extfile ca.ext -out ca.pem
+//   printf 'subjectAltName=DNS:localhost\n' > leaf.ext
+//   openssl req -newkey rsa:2048 -nodes -keyout first.key -out first.csr -subj "/CN=localhost"
+//   openssl x509 -req -in first.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out first.pem
+//
+// and then, in the checkout, with the path of that directory as $tls:
+//
+//   E2E_TLS_CERT=$tls/first.pem E2E_TLS_KEY=$tls/first.key NODE_EXTRA_CA_CERTS=$tls/ca.pem node tests/browser.mjs
+//
+// In that run four things are asked beyond the checks of the plain one. Every page has to
+// come with Strict-Transport-Security (check m). Check k, the upload that the server refuses
+// within the size cap, is held to have gone over TLS. And a page is shown to be a secure
+// context because of TLS, not because of where it comes from (check n): a page at
+// http://127.0.0.1 or at https://localhost is a secure context for the address alone, so
+// isSecureContext says nothing about TLS there. The create page is therefore opened once more
+// under a name that is no loopback name, which Chrome is told to find at the address of the
+// instance (--host-resolver-rules; no other program knows the name). There TLS is the only
+// reason that is left, and Chrome reports the connection of that page as secure.
+//
+// The fourth is the certificate. Chrome accepts the public key that it was told of in any
+// certificate, whatever name and dates stand in it (under the second name it accepts one for
+// localhost), so its word that a connection is secure does not say which certificate came.
+// In this run the certificate is known: tests/support.mjs has held the first one of
+// E2E_TLS_CERT to be for localhost, in its time and signed by the CA. So Chrome is asked which
+// certificate it was served for every page that it loads from an instance, and that has to
+// be this one, byte for byte (checks n and k for their own pages, check m for every page).
+// Chrome keeps the certificate of a page only, and an instance answers every request over a
+// connection of its own. Of the certificate of any such connection Chrome says whom it is
+// for, who issued it and from when to when it is valid, and that has to be what it says of
+// the certificate of the pages (check k for the refusal, check m for every answer).
+//
 // Rules this file keeps:
 // - Nothing secret is printed: no link, key, id, text of a secret or generated password. Values
 //   are compared, and a message says that they differed and how long they were. Text that the
@@ -95,13 +140,17 @@
 //   and the services that would phone home are switched off.
 // - Chrome, the instances, the profile, Chrome's log of the network, the downloads and the
 //   files to upload are gone when the test ends, also when it fails or is interrupted
-//   (tests/support.mjs).
+//   (tests/support.mjs). One trace stays, on macOS only: the system writes a line for every
+//   download of a browser into the user's list of quarantine events
+//   (~/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2), with the time and the
+//   name of the browser and nothing else: no address, no title, no file name. A run adds a
+//   few such lines. No switch of Chrome prevents that, and this test does not edit that file.
 // - When Chrome or the instance is gone, or does not answer any more, the run gives up: the
 //   checks that are left fail at once and wait for nothing.
 
 import { isUtf8 } from 'node:buffer';
 import { execFileSync, spawn } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { X509Certificate, createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { accessSync, closeSync, constants, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { homedir } from 'node:os';
@@ -123,6 +172,7 @@ import {
   fail,
   findBinary,
   givenOrigin,
+  givenTls,
   runBinary,
   startInstance,
   tempDir,
@@ -143,6 +193,8 @@ const MIB = 1024 * KIB;
 const CONTENT_SECURITY_POLICY =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+// And what an instance that serves TLS itself adds to every answer.
+const STRICT_TRANSPORT_SECURITY = 'max-age=63072000';
 
 const CONFIG = '/api/v1/config';
 const CREATE = '/api/v1/secrets';
@@ -205,6 +257,12 @@ const isAsked = (path) => PAGES.has(path) || path === '/favicon.ico' || path ===
 // test runs on them, as the instance at E2E_ORIGIN does.
 const DEFAULT_REVEALS_PER_MIN = 60;
 const DEFAULT_UPLOAD_BYTES_PER_HOUR = 40 * MIB;
+
+// A name that is no loopback name, and that only the Chrome of this test knows: it is told
+// to find the name at 127.0.0.1 (--host-resolver-rules), so nobody is asked for it. Under
+// this name a page is a secure context for one reason only, which is TLS. (".test" is kept
+// for names that are nobody's: RFC 6761.)
+const NOT_LOOPBACK = 'not-loopback.test';
 
 // ---------------------------------------------------------------------------------------------
 // The state of one run
@@ -745,6 +803,16 @@ class Devtools {
 
 const lowerCased = (headers) => Object.fromEntries(Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), String(value)]));
 
+/**
+ * The certificate of a connection as Chrome describes it with an answer that came over TLS:
+ * whom it is for, who issued it, and from when to when it is valid. One text, which is
+ * compared with that of another answer and never shown. Null for an answer without TLS.
+ */
+function certificateDescribed(details) {
+  if (details === null || typeof details !== 'object') return null;
+  return JSON.stringify([details.subjectName ?? null, details.sanList ?? null, details.issuer ?? null, details.validFrom ?? null, details.validTo ?? null]);
+}
+
 // The body of a request comes with the event that announces it up to this size: enough for
 // {"id": ...} and for the blob of a text. A larger one is asked for once, when it is looked at.
 const MOST_BODY_IN_AN_EVENT = 2048;
@@ -805,6 +873,9 @@ class Session {
    * if Chrome cannot give it); `status` and `headers` (names in lower case) are those of the
    * answer; `failure` is {text, blocked} for a request that got none; `answeredBy` names what
    * answered in place of the server, if something did (the browser's memory, a service worker).
+   * An answer also has `security` (what Chrome calls its connection: "secure" for TLS that it
+   * accepts), `tls` (the version, "TLS 1.3", or null), `remote` (the address it came from) and
+   * `presented` (the certificate of its connection, see certificateDescribed()).
    */
   requests() {
     const list = [];
@@ -842,6 +913,10 @@ class Session {
           request.status = params.response.status;
           request.headers = lowerCased(params.response.headers);
           request.security = params.response.securityState;
+          // Where the answer came from, and over which version of TLS, if over any.
+          request.remote = typeof params.response.remoteIPAddress === 'string' ? `${params.response.remoteIPAddress}:${params.response.remotePort}` : null;
+          request.tls = typeof params.response.securityDetails?.protocol === 'string' ? params.response.securityDetails.protocol : null;
+          request.presented = certificateDescribed(params.response.securityDetails);
           if (params.response.fromServiceWorker === true) request.answeredBy = 'by a service worker';
           else if (params.response.fromPrefetchCache === true) request.answeredBy = 'from what the browser had fetched ahead';
         }
@@ -902,6 +977,7 @@ class Tab extends Session {
     this.explained = []; // the requests that a click of this test has to send: {path, what, from}
     this.alone = []; // the times for which the tab was left alone: {what, from, to, since, until}
     this.beforeClose = []; // what is still to be looked at when the tab is closed
+    this.served = new Map(); // the certificate that Chrome was served for each page, see load(): where its request stands -> {der, described}
     this.atOrigin = false; // whether a page of the instance was loaded
     this.storage = undefined; // [localStorage.length, sessionStorage.length] when it was closed
     this.closed = false;
@@ -980,6 +1056,11 @@ class Tab extends Session {
    * Opens `url` the way an address is opened in the address bar, and waits until the page has
    * loaded. With `idle`, also until Chrome reports that the page has been done with the
    * network for half a second: whatever a page asks for by itself, it has asked by then.
+   *
+   * Where the instance serves TLS itself, the certificate that Chrome was served for the page
+   * is noted in `served`, while the tab shows the page: the bytes of it (`der`), and what
+   * Chrome says of it with the answer (`described`, see certificateDescribed()). The checks n,
+   * k and m hold what was noted (see notAsGiven()); nothing is held here.
    */
   async load(url, { what, idle = false, timeout = 30_000 }) {
     // Chrome forgets the bodies of the requests of the page that is replaced.
@@ -998,7 +1079,13 @@ class Tab extends Session {
     }
     this.atOrigin = true;
     const page = this.requests().findLast((request) => request.type === 'Document');
+    if (page && this.site.servesTls === true) this.served.set(page.at, { der: await certificateOfPage(this), described: page.presented ?? null });
     check(page?.status === 200, `${what} was answered ${page?.status ?? 'not at all'}, not 200`);
+  }
+
+  /** What load() noted of the certificate for the page that the tab loaded last; undefined if it noted nothing. */
+  get lastServed() {
+    return [...this.served.values()].at(-1);
   }
 
   /** Where a click on the element with this id lands: the middle of it, scrolled into view. Fails if it cannot be clicked. */
@@ -1205,6 +1292,55 @@ function pathOf(url) {
 }
 
 /**
+ * The certificate that Chrome was served for the page that `tab` shows: the first one of the
+ * chain that Chrome keeps for that page, as the bytes that came (DER). Null if Chrome keeps
+ * none for it, or does not give it.
+ */
+async function certificateOfPage(tab) {
+  try {
+    const { tableNames } = await tab.send('Network.getCertificate', { origin: tab.site.origin });
+    return Array.isArray(tableNames) && typeof tableNames[0] === 'string' ? Buffer.from(tableNames[0], 'base64') : null;
+  } catch (error) {
+    if (!(error instanceof Failure)) throw error;
+    return null; // Chrome refused, or did not answer: said by whoever holds the certificate.
+  }
+}
+
+/** Whether what Tab.load() noted for a page (`noted`) is the first certificate of E2E_TLS_CERT, byte for byte. */
+const isAsGiven = (noted) => noted !== undefined && noted.der !== null && noted.der.equals(givenTls().served);
+
+/**
+ * What is wrong with the certificate that Chrome was served for a page, as Tab.load() noted
+ * it (`noted`), or null if it is the first certificate of E2E_TLS_CERT, byte for byte: the
+ * one that the instance was given, and that tests/support.mjs has held to be for localhost,
+ * in its time and signed by the CA of NODE_EXTRA_CA_CERTS.
+ *
+ * Chrome's own word that a connection is secure does not say this. Chrome was told to accept
+ * the public key of that certificate, and it accepts that key in any certificate, whatever
+ * name and dates stand in it: name and dates are judged by Node, on Node's connections. So
+ * for the connections of Chrome the certificate itself is held, to the one that was judged.
+ * `where` names the page for the finding.
+ */
+function notAsGiven(noted, where) {
+  if (isAsGiven(noted)) return null;
+  const given = givenTls().served;
+  if (noted === undefined) return `Chrome was not asked which certificate it was served for ${where}`;
+  if (noted.der === null) return `Chrome does not give the certificate that it was served for ${where} (Network.getCertificate)`;
+  // What came instead, as far as two questions tell, each with a yes or a no: nothing of its text is shown.
+  let came = 'what came is nothing that Node reads as a certificate';
+  try {
+    const certificate = new X509Certificate(noted.der);
+    const now = Date.now();
+    const named = certificate.checkHost('localhost') !== undefined;
+    const inItsTime = Date.parse(certificate.validFrom) <= now && now < Date.parse(certificate.validTo);
+    came = `what came is ${named ? 'for the name localhost' : 'not for the name localhost'} and ${inItsTime ? 'valid at this time' : 'not valid at this time'}`;
+  } catch {
+    // Said above.
+  }
+  return `Chrome was served another certificate for ${where} than the first one of E2E_TLS_CERT, which the instance was given: ${came} (${noted.der.length} bytes, and the one of the file has ${given.length})`;
+}
+
+/**
  * Ends every process whose command line names something inside `directory`: the directory of
  * one run, which no other process on the system names. Chrome's helpers name their profile,
  * and its crash handler names the place for its reports. The handler is not in Chrome's
@@ -1238,8 +1374,10 @@ function endProcessesNaming(directory) {
  *   base64 of the SHA-256 of its SubjectPublicKeyInfo
  * @param {string[]} hosts the hosts that Chrome may look up: those of the instances. Every
  *   other name is made unresolvable
+ * @param {[string, string][]} [found] names that Chrome is told to find at an address, each
+ *   with that address: such a name is not looked up at all
  */
-async function startChrome(program, pin, hosts) {
+async function startChrome(program, pin, hosts, found = []) {
   // A short name: Chrome keeps a socket in its profile, and the path of a socket is limited.
   const root = tempDir('st-browser-');
   const directories = {
@@ -1285,7 +1423,8 @@ async function startChrome(program, pin, hosts) {
     // switched off, and whatever still tries finds no address: every name but the instance's
     // resolves to nothing.
     '--disable-features=OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationHints,AutofillServerCommunication',
-    `--host-resolver-rules=${['MAP * ~NOTFOUND', ...hosts.map((host) => `EXCLUDE ${host}`)].join(' , ')}`,
+    // The first rule that fits a name counts, and a name that is excluded is under no rule.
+    `--host-resolver-rules=${[...found.map(([name, address]) => `MAP ${name} ${address}`), 'MAP * ~NOTFOUND', ...hosts.map((host) => `EXCLUDE ${host}`)].join(' , ')}`,
   ];
   const notes = [];
   // Chrome accepts the certificate with this one public key and no other that it would not
@@ -1490,15 +1629,21 @@ const CERTIFICATE_ERRORS = new Set([
  * Connects to an https origin once, with Node's own checks of the certificate (the chain to a
  * CA that Node trusts, the name, the dates), and returns what names the public key of the
  * certificate that the server presented: the base64 of the SHA-256 of its SubjectPublicKeyInfo.
+ *
+ * @param {string} origin
+ * @param {{where?: string, server?: string, connectTo?: string | null}} [of] how the origin
+ *   and its server are named in a message; `connectTo`: the address to connect to where the
+ *   name of the origin is not to be looked up (an instance of this test listens on 127.0.0.1
+ *   and is known by the name in its certificate, which may be looked up as ::1 first)
  */
-function verifiedPublicKey(origin) {
+function verifiedPublicKey(origin, { where = 'E2E_ORIGIN', server = 'the server at E2E_ORIGIN', connectTo = null } = {}) {
   const url = new URL(origin);
   const host = url.hostname.replace(/^\[|\]$/g, '');
   // The certificate is checked whatever the environment says: with NODE_TLS_REJECT_UNAUTHORIZED=0
   // Node would connect to anybody, and Chrome would then be told to accept that anybody's key.
   // (givenOrigin() has refused that setting before anything was sent; this is the second lock.)
   const socket = tls.connect({
-    host,
+    host: connectTo ?? host,
     port: Number(url.port) || 443,
     servername: net.isIP(host) ? undefined : host,
     ALPNProtocols: ['http/1.1'],
@@ -1511,11 +1656,11 @@ function verifiedPublicKey(origin) {
       try {
         check(
           socket.authorized === true,
-          'Node made a TLS connection to E2E_ORIGIN without accepting its certificate. Something has switched the checking of certificates off ' +
+          `Node made a TLS connection to ${where} without accepting its certificate. Something has switched the checking of certificates off ` +
             '(NODE_TLS_REJECT_UNAUTHORIZED=0 does): this test does not run that way. A private CA is named with NODE_EXTRA_CA_CERTS',
         );
         const certificate = socket.getPeerX509Certificate();
-        check(certificate !== undefined, 'the server at E2E_ORIGIN presented no certificate');
+        check(certificate !== undefined, `${server} presented no certificate`);
         const publicKey = certificate.publicKey.export({ type: 'spki', format: 'der' });
         done(createHash('sha256').update(publicKey).digest('base64'));
       } catch (error) {
@@ -1525,13 +1670,13 @@ function verifiedPublicKey(origin) {
     socket.once('error', (error) => {
       const code = safeCode(error);
       if (CERTIFICATE_ERRORS.has(code)) {
-        failed(new Failure(`Node does not accept the certificate of E2E_ORIGIN (${code}). A certificate from a private CA is accepted when NODE_EXTRA_CA_CERTS names that CA, and in no other way`));
+        failed(new Failure(`Node does not accept the certificate of ${where} (${code}). A certificate from a private CA is accepted when NODE_EXTRA_CA_CERTS names that CA, and in no other way`));
       } else {
-        failed(new Failure(`no TLS connection could be made to E2E_ORIGIN (${code})`));
+        failed(new Failure(`no TLS connection could be made to ${where} (${code})`));
       }
     });
   });
-  return withTimeout(verified, 15_000, 'a TLS connection to E2E_ORIGIN').finally(() => socket.destroy());
+  return withTimeout(verified, 15_000, `a TLS connection to ${where}`).finally(() => socket.destroy());
 }
 
 /**
@@ -1565,7 +1710,8 @@ async function settingsOf(origin, name, asked) {
 /** An instance as the checks know it: where it is, what it says of itself, and what belongs to it. */
 async function siteAt(fields, name) {
   const asked = [];
-  const site = { ...fields, config: await settingsOf(fields.origin, name, asked), silent: 0 };
+  // `servesTls`: an instance of this test that was given a certificate, and serves TLS itself.
+  const site = { ...fields, servesTls: fields.instance?.tls === true, config: await settingsOf(fields.origin, name, asked), silent: 0 };
   for (const request of asked) direct.push({ site, ...request });
   return site;
 }
@@ -1760,7 +1906,8 @@ async function pressCreate(tab, site, spec, label, { patience = 30_000 } = {}) {
   if (!page.result) {
     // No link, so no key: the upload is held to its length and to holding nothing in clear.
     sealedAsTheFormatSays(blob, null, spec, `the upload of ${spec.place}`);
-    return { refused: page.status, status: sent[0].status, shownAt: storedAt };
+    // With what Chrome says of the connection that the refusal came over.
+    return { refused: page.status, status: sent[0].status, shownAt: storedAt, security: sent[0].security, tls: sent[0].tls ?? null, presented: sent[0].presented ?? null };
   }
 
   check(sent[0].status === 201, `the upload of ${spec.place} was answered ${sent[0].status}, not 201`);
@@ -2083,6 +2230,43 @@ async function untilClockOrGone(at, what) {
     if (left <= 0) return;
     await untilClock(performance.now() + Math.min(left, 250));
   }
+}
+
+/**
+ * n, only where the instance serves TLS itself: the create page is a secure context because
+ * of TLS, and not because of where it comes from.
+ *
+ * At https://localhost a page is a secure context twice over. A browser takes every page from
+ * a loopback name or address for one, with TLS or without (which is why a run over plain HTTP
+ * works at all), and it takes a page that came over TLS for one. isSecureContext does not say
+ * which of the two it was. So the page is opened under `elsewhere`: the same instance under a
+ * name that is no loopback name, where only the second reason is left. Chrome finds that name
+ * at the address of the instance because it was started with a rule that says so, and it
+ * accepts the certificate, which is for localhost, because of the one public key that it was
+ * told to accept. What Chrome says of the connection is held as well: secure, over a version
+ * of TLS that the instance serves, and to the address of the instance. And because Chrome
+ * accepts that key in any certificate, the certificate that it was served for the page is
+ * held to be the one that the instance was given (see notAsGiven()).
+ */
+async function secureByTls(devtools, site, elsewhere) {
+  return withTabs(devtools, async (open) => {
+    const tab = await open('the create page under a name that is no loopback name', elsewhere);
+    // It fails here if the page is no secure context, says that it cannot encrypt, or cannot
+    // read the settings of the instance.
+    await openCreatePage(tab, elsewhere, { idle: true });
+    const page = await tab.evaluate(
+      `({ secure: globalThis.isSecureContext === true, origin: location.origin, host: location.hostname, encrypt: typeof globalThis.crypto?.subtle?.encrypt })`,
+    );
+    check(page.origin === elsewhere.origin && page.host === NOT_LOOPBACK, `the page that was opened under the name ${NOT_LOOPBACK} is not at that name`);
+    check(page.secure && page.encrypt === 'function', `under the name ${NOT_LOOPBACK}, which is no loopback name, the create page is no secure context, or has no WebCrypto`);
+    const answer = tab.requests().findLast((request) => request.type === 'Document');
+    check(answer?.security === 'secure', `Chrome does not call the connection of the page at ${NOT_LOOPBACK} secure (it calls it ${word(answer?.security)})`);
+    check(answer.tls === 'TLS 1.3' || answer.tls === 'TLS 1.2', `Chrome does not say that the page at ${NOT_LOOPBACK} came over TLS 1.3 or TLS 1.2`);
+    check(answer.remote === site.instance.listen, `the page at ${NOT_LOOPBACK} did not come from the address of the instance`);
+    const wrong = notAsGiven(tab.lastServed, `the page at ${NOT_LOOPBACK}`);
+    check(wrong === null, () => wrong);
+    return `at ${elsewhere.origin}, where no loopback name or address stands, the create page is a secure context with WebCrypto; Chrome calls the connection secure, ${answer.tls} with the instance at ${answer.remote}, and was served the certificate of E2E_TLS_CERT for it`;
+  });
 }
 
 /** j, first part: the item that is left to expire. Through the form where the form offers 60 seconds. */
@@ -2742,6 +2926,27 @@ async function refusalReachesTheUser(devtools, binary, directories, sites) {
       check(made.refused !== SAYS.network, 'the page reports a broken connection for the upload over the limit: the answer of the server did not reach it');
       check(SAYS.rateLimited.test(made.refused), () => `the page does not show the message for rate_limited with the time to wait: it shows ${sentence(made.refused)}`);
       check(made.status === 429, `Chrome got the status ${made.status} for the upload over the limit, not 429`);
+      // Where the instance serves TLS itself, the megabytes went up, and the refusal came
+      // back, over a connection that Chrome calls secure.
+      const overTls = site.origin.startsWith('https:');
+      if (overTls) {
+        check(
+          made.security === 'secure' && (made.tls === 'TLS 1.3' || made.tls === 'TLS 1.2'),
+          `the refusal of the upload over the limit did not come over TLS 1.3 or 1.2 on a connection that Chrome calls secure (it calls it ${word(made.security)})`,
+        );
+        // Which certificate that connection had, "secure" does not say (see notAsGiven()).
+        // The page of this instance came with the one that the instance was given, byte for
+        // byte. Of a connection that brought no page Chrome keeps no certificate, and says
+        // only what stands in it: that has to be what it says of the certificate of the page.
+        const noted = tab.lastServed;
+        const wrong = notAsGiven(noted, `the create page of ${name}`);
+        check(wrong === null, () => wrong);
+        check(
+          made.presented !== null && made.presented === noted.described,
+          'the refusal of the upload over the limit came over a connection with another certificate than the page that sent the upload: ' +
+            'Chrome says other things of it (whom it is for, who issued it, or from when to when it is valid)',
+        );
+      }
       const page = await tab.evaluate(`(() => { ${SHOWN} return { form: shown('compose') && !document.getElementById('compose').disabled, busy: shown('progress') }; })()`);
       check(page.form && !page.busy, 'after the refusal the form cannot be used again');
 
@@ -2760,7 +2965,8 @@ async function refusalReachesTheUser(devtools, binary, directories, sites) {
         line.json.bytes_in === second.blobBytes,
         `the server took ${line.json.bytes_in} bytes of the refused upload off the connection; the browser sent ${second.blobBytes}`,
       );
-      return `the second upload, ${second.blobBytes} bytes, got 429 after ${took} ms with all of its bytes taken; the page shows the message for rate_limited`;
+      const how = overTls ? `, over ${made.tls} with the instance itself, which presented the certificate of E2E_TLS_CERT` : '';
+      return `the second upload, ${second.blobBytes} bytes, got 429 after ${took} ms with all of its bytes taken${how}; the page shows the message for rate_limited`;
     });
     // Its tab is closed, and everything it was asked is in: the instance's own account of
     // the two uploads, and of nothing else.
@@ -2891,9 +3097,12 @@ async function logHasWhatWasAsked(devtools, site) {
     count(seen, `${methodName(method)} ${API_PATHS.has(path) ? path : 'another path'} ${status ?? 'unanswered'}`);
     total += 1;
   };
+  // The instance is asked under its origin, and one that serves TLS itself also under a second
+  // name (see secureByTls()): what was asked of it there stands in the same log.
+  const origins = [site.origin, ...(site.also ?? [])];
   for (const session of [...tabs, ...devtools.strangers]) {
     for (const request of session.requests()) {
-      if (request.url.startsWith(`${site.origin}/`)) note(request.method, pathOf(request.url), request.status);
+      if (origins.some((origin) => request.url.startsWith(`${origin}/`))) note(request.method, pathOf(request.url), request.status);
     }
   }
   for (const request of direct) if (request.site === site) note(request.method, request.path, request.status);
@@ -3120,7 +3329,20 @@ function fragmentGone(devtools) {
 /** m: what the browser noticed, where the requests went, what ran, what is stored. */
 async function acrossTheRun(devtools, sites) {
   const findings = new Findings();
-  const counted = { requests: 0, answered: 0, pages: 0, scripts: 0, refusals: 0, stores: 0, own: 0 };
+  const counted = { requests: 0, answered: 0, pages: 0, certificates: 0, described: 0, scripts: 0, refusals: 0, stores: 0, own: 0 };
+
+  // Where the instances serve TLS themselves: what Chrome says of the certificate that they
+  // were given (see certificateDescribed()), taken from the pages for which it was served
+  // that certificate, byte for byte. Every answer comes over a connection of its own, and
+  // Chrome keeps the certificate of a page only: of the certificate of every other answer
+  // it has to say the same.
+  const asGiven = new Set();
+  for (const tab of tabs) {
+    if (tab.site.servesTls !== true) continue;
+    for (const noted of tab.served.values()) {
+      if (noted.described !== null && isAsGiven(noted)) asGiven.add(noted.described);
+    }
+  }
 
   for (const tab of tabs) {
     const { origin } = tab.site;
@@ -3192,7 +3414,25 @@ async function acrossTheRun(devtools, sites) {
         if (request.failure) findings.add(where, `a request to the instance failed or was given up (${netError(request.failure.text)})`);
         else if (request.status === null) findings.add(where, 'a request to the instance was not answered by the time the tab was closed');
         else if (request.answeredBy !== null) findings.add(where, `a request to the instance was answered ${request.answeredBy}, not by the instance`);
-        else counted.answered += 1;
+        else {
+          counted.answered += 1;
+          // With no page that came with the certificate of the file there is nothing to hold
+          // the other answers to: the pages are findings then, each of them (below).
+          if (tab.site.servesTls === true && asGiven.size > 0) {
+            const said = request.presented ?? null;
+            if (said === null) {
+              findings.add(where, 'Chrome says nothing of the certificate of a connection that brought an answer of the instance');
+            } else if (!asGiven.has(said)) {
+              findings.add(
+                where,
+                'an answer of the instance came over a connection with another certificate than the one that the instance was given: ' +
+                  'Chrome says other things of it than of the certificate of the pages (whom it is for, who issued it, or from when to when it is valid)',
+              );
+            } else {
+              counted.described += 1;
+            }
+          }
+        }
       }
       // What a page reads, it reads from a path that the pages have a reason to ask for, as it is.
       if (toInstance && request.method === 'GET') {
@@ -3209,6 +3449,22 @@ async function acrossTheRun(devtools, sites) {
           findings.add(where, `the page at ${page} came with ${policy === undefined ? 'no Content-Security-Policy' : `another Content-Security-Policy than the plan's (${policy.length} characters, not ${CONTENT_SECURITY_POLICY.length})`}`);
         }
         if (origin.startsWith('https:') && request.security !== 'secure') findings.add(where, `Chrome does not call the connection for the page at ${page} secure`);
+        if (tab.site.servesTls === true) {
+          // An instance that serves TLS itself sends Strict-Transport-Security with every answer
+          // (tests/e2e.mjs holds that on the wire): the browser was given it with every page.
+          const transport = request.headers['strict-transport-security'];
+          if (transport === undefined) {
+            findings.add(where, `the page at ${page} came without Strict-Transport-Security: ${STRICT_TRANSPORT_SECURITY}, from an instance that serves TLS itself`);
+          } else if (transport !== STRICT_TRANSPORT_SECURITY) {
+            findings.add(where, `the page at ${page} came with another Strict-Transport-Security than ${STRICT_TRANSPORT_SECURITY} (a value of ${transport.length} characters), from an instance that serves TLS itself`);
+          }
+          // And what Chrome calls secure there is a connection with the public key that it was
+          // told to accept, in whatever certificate: the certificate that it was served for
+          // the page has to be the one that the instance was given, byte for byte.
+          const wrong = notAsGiven(tab.served.get(request.at), `the page at ${page}`);
+          if (wrong === null) counted.certificates += 1;
+          else findings.add(where, wrong);
+        }
       }
     }
     for (const received of tab.events('Network.responseReceivedExtraInfo')) {
@@ -3307,9 +3563,15 @@ async function acrossTheRun(devtools, sites) {
   const logged = counted.refusals === 0 ? 'nothing in its log' : `nothing in its log but the ${plural(counted.refusals, 'refusal')} that the checks expected`;
   // With no finding, a request that the instance did not answer is the read of a blob of the page itself.
   const blobs = counted.requests - counted.answered;
+  // Only where the instances serve TLS themselves: with no finding, that is every page and every answer.
+  const overTls =
+    counted.certificates === 0
+      ? ''
+      : `, each with Strict-Transport-Security; Chrome was served the certificate of E2E_TLS_CERT for each of the ${counted.certificates} pages, ` +
+        `and says of the certificate of every one of the ${counted.described} answers what it says of that one`;
   return (
     `${tabs.length - 1} tabs: nothing in the console, no exception, ${logged}, no issue; ` +
-    `${counted.requests} requests, all to the instance and to paths that its pages ask for, ${blobs === 0 ? 'and all answered by it' : `${counted.answered} answered by it and ${blobs} for a blob of the page itself (a download)`}; ${counted.pages} pages under the policy of the plan; ` +
+    `${counted.requests} requests, all to the instance and to paths that its pages ask for, ${blobs === 0 ? 'and all answered by it' : `${counted.answered} answered by it and ${blobs} for a blob of the page itself (a download)`}; ${counted.pages} pages under the policy of the plan${overTls}; ` +
     `no window, worker or other target but the tabs of this test (${devtools.targets.size} targets in all, ${counted.own} of them Chrome's own); ` +
     `${counted.scripts} scripts, all modules under /assets/; ${plural(begun, 'download')}; no cookie, nothing in localStorage or sessionStorage (${counted.stores} tabs), no other stored data`
   );
@@ -3473,6 +3735,9 @@ function allowance() {
 
 async function main() {
   const origin = givenOrigin();
+  // The certificate and the key with which the instances of this run serve TLS themselves
+  // (E2E_TLS_CERT, E2E_TLS_KEY); null in a run over plain HTTP, and with E2E_ORIGIN.
+  const ownTls = givenTls();
   const own = origin === null;
   let binary = null;
   let program = null;
@@ -3483,6 +3748,9 @@ async function main() {
   if (!found) return run.finish();
   run.note(own ? `binary: ${describeBinary(binary)}` : `instance: ${origin} (E2E_ORIGIN); check k needs an instance with settings of its own and is skipped`);
   run.note(`browser: ${program}`);
+  if (ownTls !== null) {
+    run.note('the instances serve TLS themselves, with the certificate and the key of E2E_TLS_CERT and E2E_TLS_KEY, and are reached as https://localhost:<port>; check n is added');
+  }
 
   // --- the instance ---------------------------------------------------------------------------
   // The main instance has every default but one: its create page preselects a lifetime of 60
@@ -3501,6 +3769,19 @@ async function main() {
         instance.whenEnded.then((ended) => {
           if (!instance.stopping && !finished) run.giveUp(`the main instance ended in the middle of the run (exit code ${ended.code}, signal ${ended.signal})`);
         });
+        if (ownTls !== null) {
+          // First of all the certificate, as Node sees it, on a connection to the address
+          // that the instance listens on: nothing else is sent before that.
+          pin = await verifiedPublicKey(instance.origin, { where: 'the main instance', server: 'the main instance', connectTo: '127.0.0.1' });
+          check(
+            pin === createHash('sha256').update(ownTls.publicKey).digest('base64'),
+            'the main instance does not present the certificate of E2E_TLS_CERT, which it was given: the public key that Node verified is another one',
+          );
+          check(
+            instance.startup.tls === true && instance.startup.hsts === true,
+            'the startup line of the main instance does not say that it serves TLS itself ("tls": true), with Strict-Transport-Security ("hsts": true)',
+          );
+        }
         site = await siteAt({ origin: instance.origin, main: true, instance, printed, name: 'the main instance' }, 'the main instance');
         // Nobody set the two limits for one client: they are the defaults of the plan.
         check(
@@ -3528,8 +3809,15 @@ async function main() {
   // --- Chrome ---------------------------------------------------------------------------------
   let chrome = null;
   const browsing = await run.check('   Chrome starts headless with a new profile, and the create page is in a secure context', async () => {
-    // The only names that Chrome may look up: the instance's. (An instance of this test's own is at 127.0.0.1.)
-    chrome = await startChrome(program, pin, [...new Set([new URL(site.origin).hostname, ...(own ? ['127.0.0.1'] : [])])]);
+    if (ownTls === null) {
+      // The only names that Chrome may look up: the instance's. (An instance of this test's own is at 127.0.0.1.)
+      chrome = await startChrome(program, pin, [...new Set([new URL(site.origin).hostname, ...(own ? ['127.0.0.1'] : [])])]);
+    } else {
+      // An instance that serves TLS itself is known by the name in its certificate, and for
+      // check n by one more name. Chrome is told that both are at 127.0.0.1, where the
+      // instances listen, and looks up no name at all.
+      chrome = await startChrome(program, pin, ['127.0.0.1'], [['localhost', '127.0.0.1'], [NOT_LOOPBACK, '127.0.0.1']]);
+    }
     for (const note of chrome.notes) run.note(note);
     await withTabs(chrome.devtools, async (open) => {
       const tab = await open('the create page, opened first', site);
@@ -3545,6 +3833,15 @@ async function main() {
   }
   const { devtools, directories } = chrome;
   const sites = [site]; // check k adds its instance
+  // For check n, the main instance under a name that is no loopback name. What Chrome asks
+  // of it there stands in the log of the main instance, and is counted with it.
+  let elsewhere = null;
+  if (ownTls !== null) {
+    const name = 'the main instance under a name that is no loopback name';
+    elsewhere = { origin: `https://${NOT_LOOPBACK}:${new URL(site.origin).port}`, main: false, instance: null, printed: null, name, servesTls: true, config: site.config, silent: 0 };
+    site.also = [elsewhere.origin];
+    sites.push(elsewhere);
+  }
 
   let ended = null;
   try {
@@ -3562,6 +3859,14 @@ async function main() {
       typed = await typeAndLeave(devtools, site, directories);
       return 'the forms are filled in and nothing was asked for; both tabs stay open';
     });
+
+    // --- n: only where the instances serve TLS themselves ---------------------------------------
+    if (elsewhere !== null) {
+      await run.check(
+        'n  TLS makes the create page a secure context: it is one under a name that is no loopback name, and Chrome calls its connection secure',
+        () => secureByTls(devtools, site, elsewhere),
+      );
+    }
 
     // --- a to i, l ------------------------------------------------------------------------------
     let viewed = null;

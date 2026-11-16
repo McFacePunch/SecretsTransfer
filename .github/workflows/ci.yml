@@ -101,6 +101,40 @@ jobs:
           chrome=$(command -v google-chrome)
           "$chrome" --version
           CHROME_BIN=$chrome node tests/browser.mjs
+      # Both tests once more, with the instances serving TLS themselves (the
+      # binary's own TLS). The certificates are throwaway ones from a CA that
+      # is made here; the second one is what a renewal brings, for the reload
+      # on SIGHUP. tests/e2e.mjs explains the commands.
+      - name: Make a throwaway CA and two certificates for localhost
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir tls
+          openssl req -newkey rsa:2048 -nodes -keyout tls/ca.key -out tls/ca.csr -subj "/CN=throwaway test CA"
+          printf 'basicConstraints=critical,CA:TRUE\n' > tls/ca.ext
+          openssl x509 -req -in tls/ca.csr -signkey tls/ca.key -days 2 -extfile tls/ca.ext -out tls/ca.pem
+          printf 'subjectAltName=DNS:localhost\n' > tls/leaf.ext
+          for name in first renewed; do
+            openssl req -newkey rsa:2048 -nodes -keyout "tls/$name.key" -out "tls/$name.csr" -subj "/CN=localhost"
+            openssl x509 -req -in "tls/$name.csr" -CA tls/ca.pem -CAkey tls/ca.key -CAcreateserial -days 2 \
+              -extfile tls/leaf.ext -out "tls/$name.pem"
+          done
+          openssl verify -CAfile tls/ca.pem tls/first.pem tls/renewed.pem
+      - name: End-to-end test over the binary's own TLS
+        run: node tests/e2e.mjs
+        env:
+          E2E_TLS_CERT: ${{ runner.temp }}/tls/first.pem
+          E2E_TLS_KEY: ${{ runner.temp }}/tls/first.key
+          E2E_TLS_RENEWED_CERT: ${{ runner.temp }}/tls/renewed.pem
+          E2E_TLS_RENEWED_KEY: ${{ runner.temp }}/tls/renewed.key
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/tls/ca.pem
+      - name: Browser test over the binary's own TLS
+        run: |
+          chrome=$(command -v google-chrome)
+          CHROME_BIN=$chrome node tests/browser.mjs
+        env:
+          E2E_TLS_CERT: ${{ runner.temp }}/tls/first.pem
+          E2E_TLS_KEY: ${{ runner.temp }}/tls/first.key
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/tls/ca.pem
       - name: Valkey log
         if: failure()
         run: docker logs valkey
