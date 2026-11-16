@@ -10,7 +10,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     time::Duration,
 };
@@ -25,7 +28,7 @@ use axum::{
     routing::{MethodRouter, get, post},
 };
 use bytes::Bytes;
-use tokio::time::Instant;
+use tokio::{sync::Notify, time::Instant};
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::{
@@ -83,8 +86,36 @@ pub struct AppState {
     /// [`AppState::proxied_slot`]. A connection carries one request, so
     /// both count the same thing.
     connections: Arc<ClientCounters>,
+    /// The store operations of requests that are in progress.
+    store_tasks: Arc<StoreTasks>,
     /// Set once shutdown has begun.
     draining: AtomicBool,
+}
+
+/// The store operations of requests that are in progress. Each runs in a
+/// task of its own (`api::in_task`), which does not end with its request,
+/// so the end of the process has to wait for them itself: a task that is
+/// cut with the runtime never writes its line.
+#[derive(Default)]
+struct StoreTasks {
+    running: AtomicUsize,
+    /// Told whenever the last of them has ended.
+    none_left: Notify,
+    /// Set when the end of the process begins to wait for them. From then
+    /// on none is begun, so what is waited for can only become less.
+    refused: AtomicBool,
+}
+
+/// One store operation in progress: counted from when this is made until it
+/// is dropped, however its task ends.
+pub(crate) struct StoreTask(Arc<StoreTasks>);
+
+impl Drop for StoreTask {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, SeqCst) == 1 {
+            self.0.none_left.notify_waiters();
+        }
+    }
 }
 
 impl AppState {
@@ -100,6 +131,7 @@ impl AppState {
                 config.max_secret_bytes,
             ),
             connections: Arc::new(ClientCounters::connections()),
+            store_tasks: Arc::default(),
             draining: AtomicBool::new(false),
             config,
             store,
@@ -116,6 +148,46 @@ impl AppState {
     /// stops sending requests while those in progress are finished.
     pub fn start_draining(&self) {
         self.draining.store(true, Relaxed);
+    }
+
+    /// Counts one more store operation in progress, for as long as what
+    /// this returns is kept. `None` once the end of the process waits for
+    /// those that are in progress: then no further one may begin.
+    pub(crate) fn store_task(&self) -> Option<StoreTask> {
+        // Counted first and asked second. Whoever waits for the count sets
+        // the flag before it reads the count, so an operation that was not
+        // refused is one that the wait has seen.
+        self.store_tasks.running.fetch_add(1, SeqCst);
+        let counted = StoreTask(Arc::clone(&self.store_tasks));
+        let refused = self.store_tasks.refused.load(SeqCst);
+        (!refused).then_some(counted)
+    }
+
+    /// From now on no store operation of a request is begun: the process is
+    /// about to end. The listeners have closed by then, but a request that
+    /// outlasted the time they gave it runs on until the runtime ends. A
+    /// take that it began now would be cut a moment later with its command
+    /// on its way: a read used up, nobody handed the secret, and no line
+    /// that says so. Such a request is told that the store is not
+    /// available, and nothing is sent for it.
+    pub fn refuse_store_tasks(&self) {
+        self.store_tasks.refused.store(true, SeqCst);
+    }
+
+    /// Returns once no store operation of a request is in progress. The end
+    /// of the process waits here, for as long as it can afford to, when its
+    /// listeners have closed and their requests are done or were given up.
+    pub async fn store_tasks_done(&self) {
+        loop {
+            // Made before the count is read: from the moment it is made, it
+            // is told of every task that ends as the last one, also of one
+            // that ends between the reading and the wait.
+            let none_left = self.store_tasks.none_left.notified();
+            if self.store_tasks.running.load(SeqCst) == 0 {
+                return;
+            }
+            none_left.await;
+        }
     }
 
     /// The count of each client's connections, for the accept loop of the
@@ -1324,7 +1396,7 @@ mod tests {
         let line = log.request();
         assert_eq!(line["status"], 408);
         assert_eq!(line["error"], "timeout");
-        assert_eq!(line["duration_ms"], 15_000);
+        assert_eq!(line["duration_ms"], 20_000);
         assert_eq!(line["bytes_in"], 1);
         drop(guard);
 

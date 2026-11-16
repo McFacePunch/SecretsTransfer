@@ -15,17 +15,45 @@
 //! The certificates and keys of the tests that need them are made when the
 //! test runs, in a directory of its own outside this checkout, which the
 //! test removes again.
+//!
+//! # The server of the Redis tests
+//!
+//! The tests of the Redis backend run the binary against the server that
+//! `TEST_REDIS_URL` names, as `redis://user:password@host:port` for the user
+//! that the service logs in as: the one that `deploy/compose/init.sh` makes.
+//! The binary is handed that URL as its setting. It never sees the variable,
+//! whose name is outside the `ST_` namespace on purpose.
+//!
+//! Some of them need a server that is set up in another way: with another
+//! limit, with persistence, or for a user with fewer rights. They arrange
+//! that themselves, as the user of `TEST_REDIS_ADMIN_URL`, who may do
+//! anything and does nothing else, and put it back when they are done. What
+//! they change is the server's and so everybody's: such a test has the
+//! server to itself while it runs, and the others wait (see `SETTINGS`).
+//!
+//! Without a variable, the tests that need it say so in one line on stderr
+//! and pass. Where `CI` is set they fail, so that CI can never pass for
+//! having skipped them. Every secret of these tests is stored under an id
+//! that the service drew, and every user of a test has a name of its own,
+//! so the server can be shared.
 
 mod hidden;
 
 use std::{
     fs,
     io::{self, BufRead as _, BufReader, Read, Write as _},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::unix::{
+        fs::{DirBuilderExt as _, PermissionsExt as _},
+        process::ExitStatusExt as _,
+    },
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -33,14 +61,19 @@ use std::{
 use hidden::{Hidden, assert_holds_none};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    pki_types::{CertificateDer, ServerName},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
 use secrets_transfer::{
     VERSION, assets,
     config::{Config, MEMORY_ITEM_OVERHEAD},
+    store::redis::START_UP_WAIT,
     telemetry::LOG_KEYS,
 };
 use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::watch,
+};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -131,6 +164,13 @@ struct Ended {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    /// How long the process ran, from its start to its end. A test that
+    /// holds a run to a time holds it to this one, and not to its own
+    /// clock: what the process wrote can be complete later than that. On
+    /// macOS a pipe of this process can be inherited by the child that
+    /// another test starts at the same moment, and is then open for as long
+    /// as that child runs.
+    took: Duration,
 }
 
 impl Ended {
@@ -165,14 +205,17 @@ fn events(log: &[Value]) -> Vec<&str> {
 
 /// Runs the binary to its end.
 fn run(arguments: &[&str], environment: &[(&str, &str)]) -> Ended {
+    let started = Instant::now();
     let mut child = command(arguments, environment).spawn().unwrap();
     let stdout = collect(child.stdout.take().unwrap());
     let stderr = collect(child.stderr.take().unwrap());
     let status = wait(&mut child);
+    let took = started.elapsed();
     Ended {
         code: status.code(),
         stdout: stdout.join().unwrap(),
         stderr: stderr.join().unwrap(),
+        took,
     }
 }
 
@@ -210,6 +253,9 @@ struct Service {
     /// The lines that were read so far.
     log: Vec<Value>,
     stderr: Option<thread::JoinHandle<String>>,
+    /// When the process was found to have ended. See [`Ended::took`] for
+    /// why a test asks this and not its own clock.
+    exited: Option<Instant>,
 }
 
 impl Service {
@@ -254,6 +300,7 @@ impl Service {
             lines,
             log: Vec::new(),
             stderr: Some(stderr),
+            exited: None,
         }
     }
 
@@ -270,21 +317,56 @@ impl Service {
 
     /// Reads the log up to the next line of `event` and returns that line.
     fn wait_for(&mut self, event: &str) -> Value {
+        self.wait_until(event, |line| line["event"] == event)
+    }
+
+    /// Reads the log up to the next line that is `wanted`, and returns that
+    /// line. `what` says which one that is, to whoever waits in vain.
+    fn wait_until(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
         loop {
             let line = match self.lines.recv_timeout(PATIENCE) {
                 Ok(line) => log_line(&line),
-                Err(mpsc::RecvTimeoutError::Timeout) => panic!("no {event} line was logged"),
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("not logged: {what}"),
                 // Stdout is closed: the service has ended instead.
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let (code, _, stderr) = self.ended();
-                    panic!("the service ended before it logged {event}: {code:?} {stderr}");
+                    panic!("the service ended before it logged {what}: {code:?} {stderr}");
                 }
             };
             self.log.push(line.clone());
-            if line["event"] == event {
+            if wanted(&line) {
                 return line;
             }
         }
+    }
+
+    /// What the service said of its store when it started: the reasons of
+    /// its `store_warning` lines, in their order.
+    ///
+    /// They follow the first line at once, or the line of a service with
+    /// a certificate which says that this is in use, before anything is
+    /// served. So all of them are there when a request has been logged,
+    /// and one is made here for that: the settings are asked for.
+    fn store_warnings(&mut self) -> Vec<String> {
+        assert_eq!(self.get("/api/v1/config").status, 200);
+        self.wait_for("request");
+        let said: Vec<&Value> = self.log[1..]
+            .iter()
+            .skip_while(|line| line["event"] == "tls_loaded")
+            .take_while(|line| line["event"] == "store_warning")
+            .collect();
+        // And nowhere else in the log.
+        let warnings = self
+            .log
+            .iter()
+            .filter(|line| line["event"] == "store_warning");
+        assert_eq!(warnings.count(), said.len());
+        said.iter()
+            .map(|line| {
+                assert_eq!(line["level"], "WARN");
+                line["reason"].as_str().unwrap().to_owned()
+            })
+            .collect()
     }
 
     /// Sends `signal` with the `kill` command, as an operator or systemd would.
@@ -305,6 +387,7 @@ impl Service {
     /// it logged from its start, and what it wrote to stderr.
     fn ended(&mut self) -> (Option<i32>, Vec<Value>, String) {
         let status = wait(&mut self.child);
+        self.exited = Some(Instant::now());
         // The channel closes when stdout does.
         let rest: Vec<Value> = self.lines.iter().map(|line| log_line(&line)).collect();
         self.log.extend(rest);
@@ -776,90 +859,47 @@ fn check_names_every_mistake_and_never_prints_a_value() {
     assert_eq!(ended.stderr, "the config file does not exist\n");
 }
 
-/// The one setting that holds a credential is the Redis URL.
-///
-/// TEMPORARY: until the Redis backend is built (phase 5) the URL is refused
-/// whatever it says, so `check` gets no chance to print it. From then on
-/// the first two cases have to show the URL without its password instead.
+/// The one setting that holds a credential is the Redis URL. `check` shows
+/// where the server is, and neither the user name nor the password.
 #[test]
 fn check_never_prints_a_credential() {
-    let url = format!("redis://app:{CANARY}@valkey.internal:6379");
+    let url = format!("redis://app-{CANARY}:{CANARY}@valkey.internal:6379/0");
     let text = format!("ST_REDIS_URL={url}\n");
 
     let private = ConfigFile::write("credentials", 0o600, &text);
     let from_file = run(&["check", "--config", private.path()], &[]);
     let from_environment = run(&["check"], &[("ST_REDIS_URL", &url)]);
+    for (ended, source) in [(&from_file, "file"), (&from_environment, "env")] {
+        assert_eq!(ended.stderr, "");
+        assert_eq!(ended.code, Some(0));
+        let lines = ended.stdout_lines();
+        assert_eq!(lines.len(), 25);
+        let shown = format!("ST_REDIS_URL=redis://valkey.internal:6379 ({source})");
+        assert!(lines.contains(&shown.as_str()), "{}", ended.stdout);
+        assert_eq!(lines[23], "storage backend: redis");
+        // 640 MiB: nothing for a store that is elsewhere, of the 128 MiB in
+        // flight the upload half five times and the reveal half twice, and
+        // 384 KiB for each of the 512 connections.
+        assert_eq!(lines[24], "memory ceiling: 671088640 bytes");
+        assert_holds_none(&ended.stdout, &[canary()]);
+        assert!(!ended.stdout.contains("app-"), "{}", ended.stdout);
+    }
+
     // A file that every local user can read must not hold a password.
     let public = ConfigFile::write("credentials-public", 0o644, &text);
     let from_public_file = run(&["check", "--config", public.path()], &[]);
-
-    for ended in [&from_file, &from_environment, &from_public_file] {
-        assert_eq!(ended.code, Some(2));
-        assert_eq!(ended.stdout, "");
-        let lines = ended.stderr_lines();
-        assert_eq!(lines.len(), 1, "{}", ended.stderr);
-        assert!(lines[0].starts_with("ST_REDIS_URL: "), "{}", ended.stderr);
-        assert!(!ended.stderr.contains(CANARY));
-        assert!(!ended.stderr.contains("app:"));
-    }
-    assert!(from_public_file.stderr.contains("make the file mode 600"));
+    assert_eq!(from_public_file.code, Some(2));
+    assert_eq!(from_public_file.stdout, "");
+    assert_eq!(
+        from_public_file.stderr,
+        "ST_REDIS_URL: holds credentials in a config file that every local user can read; \
+         make the file mode 600\n"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // The service refuses to start
 // ---------------------------------------------------------------------------
-
-/// TEMPORARY: goes with `Config::refuse_unbuilt`.
-///
-/// A setting whose feature is not built yet stops `check` and the service
-/// alike. Neither goes on without what the operator asked for. What is not
-/// built yet is the Redis backend, and nothing else.
-#[test]
-fn settings_whose_feature_is_not_built_yet_are_refused() {
-    let features: [&[(&str, &str)]; 2] = [
-        &[("ST_REDIS_URL", "redis://valkey.internal:6379")],
-        &[
-            ("ST_REDIS_URL", "rediss://valkey.internal:6380"),
-            ("ST_REDIS_CA_FILE", "/etc/secrets-transfer/valkey-ca.pem"),
-        ],
-    ];
-    let mut refused = Vec::new();
-    for settings in features {
-        // Were the service to start after all, it would take a port that the
-        // system picks, and be ended by this test when its patience is over.
-        let mut environment = settings.to_vec();
-        environment.push(("ST_LISTEN", "127.0.0.1:0"));
-
-        let checked = run(&["check"], &environment);
-        assert_eq!(checked.code, Some(2), "{settings:?}");
-        assert_eq!(checked.stdout, "");
-        let complaints = checked.stderr_lines();
-
-        let served = run(&[], &environment);
-        assert_eq!(served.code, Some(2), "{settings:?}");
-        assert_eq!(served.stderr, "");
-        let log = served.log();
-
-        // One complaint and one log line for each setting of the feature,
-        // and both give the same reason.
-        assert_eq!(complaints.len(), settings.len(), "{}", checked.stderr);
-        assert_eq!(log.len(), settings.len(), "{}", served.stdout);
-        for (((key, _), complaint), line) in settings.iter().zip(complaints).zip(&log) {
-            let reason = complaint
-                .strip_prefix(&format!("{key}: "))
-                .unwrap_or_else(|| panic!("{complaint} does not name {key}"));
-            assert!(reason.contains("does not have yet"), "{reason}");
-            assert_eq!(line["event"], "config_error");
-            assert_eq!(line["level"], "ERROR");
-            assert_eq!(line["key"], *key);
-            assert_eq!(line["reason"], reason);
-            refused.push(*key);
-        }
-    }
-    refused.sort_unstable();
-    refused.dedup();
-    assert_eq!(refused, ["ST_REDIS_CA_FILE", "ST_REDIS_URL"]);
-}
 
 /// The two listeners that an operator can add are part of the settings
 /// that `check` accepts and shows. It only reads the settings: every
@@ -1314,6 +1354,7 @@ fn the_service_serves_and_then_drains_on_sigterm() {
             "shutdown_complete",
             "shutdown_started",
             "startup",
+            "store_warning",
         ]
     );
     let position = |found: &dyn Fn(&Value) -> bool| -> usize {
@@ -1359,9 +1400,14 @@ fn the_service_ends_cleanly_on_sigint_as_well() {
     assert_eq!(stderr, "");
     assert_eq!(
         events(&log),
-        ["startup", "shutdown_started", "shutdown_complete"]
+        [
+            "startup",
+            "store_warning",
+            "shutdown_started",
+            "shutdown_complete"
+        ]
     );
-    assert_eq!(log[2]["items_dropped"], 0);
+    assert_eq!(log[3]["items_dropped"], 0);
 }
 
 /// The store that the service builds has the quota of the settings: here
@@ -1457,13 +1503,14 @@ fn a_service_out_of_file_descriptors_says_so_once_and_recovers() {
         events(&log),
         [
             "startup",
+            "store_warning",
             "accept_error",
             "accept_error",
             "shutdown_started",
             "shutdown_complete"
         ]
     );
-    assert_eq!(log[1]["level"], "ERROR");
+    assert_eq!(log[2]["level"], "ERROR");
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,6 +1608,7 @@ fn the_service_serves_over_tls_with_the_certificate_of_its_settings() {
             "shutdown_complete",
             "shutdown_started",
             "startup",
+            "store_warning",
             "tls_loaded",
         ]
     );
@@ -1588,7 +1636,12 @@ fn sighup_without_tls_changes_nothing() {
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert_eq!(
         events(&log),
-        ["startup", "shutdown_started", "shutdown_complete"]
+        [
+            "startup",
+            "store_warning",
+            "shutdown_started",
+            "shutdown_complete"
+        ]
     );
 }
 
@@ -1673,6 +1726,7 @@ fn sighup_loads_a_renewed_certificate_and_keeps_the_old_one_if_the_files_are_bad
         [
             "startup",
             "tls_loaded",
+            "store_warning",
             "tls_loaded",
             "tls_reload_failed",
             "tls_reload_failed",
@@ -1771,6 +1825,7 @@ fn a_pipe_in_place_of_a_certificate_or_key_file_is_refused_and_not_waited_for() 
         [
             "startup",
             "tls_loaded",
+            "store_warning",
             "tls_reload_failed",
             "tls_loaded",
             "shutdown_started",
@@ -1818,6 +1873,7 @@ fn a_sighup_while_the_settings_are_being_read_does_not_end_the_service() {
         events(&log),
         [
             "startup",
+            "store_warning",
             "request",
             "shutdown_started",
             "shutdown_complete"
@@ -1960,12 +2016,13 @@ fn the_listeners_for_redirects_and_for_metrics_serve_what_they_are_for() {
         events(&log),
         [
             "startup",
+            "store_warning",
             "request",
             "shutdown_started",
             "shutdown_complete"
         ]
     );
-    assert_eq!(log[1]["route"], "unmatched");
+    assert_eq!(log[2]["route"], "unmatched");
     for address in [main, redirect, metrics] {
         wait_until_closed(address);
     }
@@ -2027,6 +2084,7 @@ fn with_a_certificate_the_listeners_for_redirects_and_for_metrics_speak_plain_ht
         [
             "startup",
             "tls_loaded",
+            "store_warning",
             "shutdown_started",
             "shutdown_complete"
         ]
@@ -2145,16 +2203,17 @@ fn a_request_that_outlasts_the_wait_at_shutdown_is_cut_and_is_on_record() {
         events(&log),
         [
             "startup",
+            "store_warning",
             "shutdown_started",
             "request",
             "shutdown_complete"
         ]
     );
-    assert_eq!(log[2]["route"], "/api/v1/secrets");
-    assert_eq!(log[2]["error"], "cancelled");
-    assert_eq!(log[2].get("status"), None);
-    assert_eq!(log[2]["bytes_in"], 0);
-    assert_eq!(log[3]["items_dropped"], 0);
+    assert_eq!(log[3]["route"], "/api/v1/secrets");
+    assert_eq!(log[3]["error"], "cancelled");
+    assert_eq!(log[3].get("status"), None);
+    assert_eq!(log[3]["bytes_in"], 0);
+    assert_eq!(log[4]["items_dropped"], 0);
 
     // The client finds its connection closed, with no answer on it. (An
     // error is a connection that was reset.)
@@ -2390,4 +2449,1780 @@ fn one_client_behind_a_proxy_has_64_requests_in_progress_and_no_more() {
         .iter()
         .filter(|line| line["route"] == "/api/v1/secrets");
     assert_eq!(uploads.count(), 6);
+}
+
+// ---------------------------------------------------------------------------
+// The store that a service starts with
+// ---------------------------------------------------------------------------
+
+/// A service that keeps its secrets in memory says so once, when it starts:
+/// whoever runs it should know that a restart loses all of them. It says it
+/// in its second line, before it serves anybody, and never again.
+#[test]
+fn the_memory_backend_says_once_at_its_start_that_a_restart_loses_everything() {
+    let mut service = Service::start(&[], &[]);
+    assert_eq!(service.log[0]["store"], "memory");
+    assert_eq!(service.store_warnings(), ["lost_on_restart"]);
+
+    let created = service.post("/api/v1/secrets", "application/octet-stream", &blob(64));
+    assert_eq!(created.status, 201);
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let warnings = log.iter().filter(|line| line["event"] == "store_warning");
+    assert_eq!(warnings.count(), 1);
+    assert_eq!(log[1]["event"], "store_warning");
+    assert_eq!(log[1]["reason"], "lost_on_restart");
+    assert_eq!(log[1]["level"], "WARN");
+    // The time, the level, the target, the event and the reason.
+    assert_eq!(log[1].as_object().unwrap().len(), 5);
+}
+
+/// `check` reads the settings and connects to nothing: not to the server
+/// of `ST_REDIS_URL` either, whether there is one or not. It shows where
+/// the settings say the server is, and passes.
+#[test]
+fn check_connects_to_no_server() {
+    // A server of the test's own, which would see whoever came.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let nobody_came = || {
+        let came = listener.accept().map(|_| ());
+        came.is_err_and(|none| none.kind() == io::ErrorKind::WouldBlock)
+    };
+    let url = format!("redis://app-{CANARY}:{CANARY}@{address}/0");
+    let ended = run(&["check"], &[("ST_REDIS_URL", &url)]);
+    assert_eq!(ended.stderr, "");
+    assert_eq!(ended.code, Some(0));
+    let lines = ended.stdout_lines();
+    assert_eq!(lines.len(), 25);
+    let shown = format!("ST_REDIS_URL=redis://{address} (env)");
+    assert!(lines.contains(&shown.as_str()), "{}", ended.stdout);
+    assert_eq!(lines[23], "storage backend: redis");
+    assert_holds_none(&ended.stdout, &[canary()]);
+    assert!(nobody_came());
+
+    // And where nothing listens, which port 0 is on every system, it
+    // neither waits for a server nor misses one.
+    let nowhere = format!("redis://app-{CANARY}:{CANARY}@127.0.0.1:0");
+    let ended = run(&["check"], &[("ST_REDIS_URL", &nowhere)]);
+    assert_eq!((ended.code, ended.stderr.as_str()), (Some(0), ""));
+    assert!(ended.took < START_UP_WAIT / 2, "{:?}", ended.took);
+    let lines = ended.stdout_lines();
+    assert!(lines.contains(&"ST_REDIS_URL=redis://127.0.0.1:0 (env)"));
+    assert_holds_none(&ended.stdout, &[canary()]);
+}
+
+/// A file of authorities that the settings name and that holds none is a
+/// mistake in the settings: `check` says so, and the service does not
+/// start. Both name the setting of the file, say nothing of what is in the
+/// file or where it is, and neither goes on to connect to a server that it
+/// could not verify.
+#[test]
+fn a_file_of_authorities_that_cannot_be_used_stops_check_and_the_service() {
+    let scratch = Scratch::new();
+    let missing = format!("{}/no-such-file.pem", scratch.path());
+    let no_pem = scratch.write("no-pem.pem", &format!("{CANARY} and nothing else\n"));
+    let only_a_key = scratch.write("only-a-key.pem", &Identity::new().key_pem());
+    let damaged = scratch.write(
+        "damaged.pem",
+        &format!("-----BEGIN CERTIFICATE-----\n{CANARY}*\n-----END CERTIFICATE-----\n"),
+    );
+    // A server of the test's own, which would see whoever came.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let nobody_came = || {
+        let came = listener.accept().map(|_| ());
+        came.is_err_and(|none| none.kind() == io::ErrorKind::WouldBlock)
+    };
+    let url = format!("rediss://app-{CANARY}:{CANARY}@{address}");
+    let unreadable = "the file cannot be read: it is missing, it is not a regular file \
+                      (a directory, a pipe or a device), or this user may not read it";
+    let cases = [
+        (missing.as_str(), unreadable),
+        (scratch.path(), unreadable),
+        (no_pem.as_str(), "the file holds no certificate"),
+        (only_a_key.as_str(), "the file holds no certificate"),
+        (damaged.as_str(), "the file is damaged: it is not valid PEM"),
+    ];
+    let kept_out = [canary(), scratch.tag()];
+    for (file, reason) in cases {
+        // Were the service to start after all, it would take a port that
+        // the system picks, and be ended by this test when its patience is
+        // over.
+        let environment = [
+            ("ST_LISTEN", "127.0.0.1:0"),
+            ("ST_REDIS_URL", url.as_str()),
+            ("ST_REDIS_CA_FILE", file),
+        ];
+        let checked = run(&["check"], &environment);
+        assert_eq!(checked.code, Some(2), "{reason}");
+        assert_eq!(checked.stdout, "");
+        assert_eq!(checked.stderr, format!("ST_REDIS_CA_FILE: {reason}\n"));
+
+        let served = run(&[], &environment);
+        assert_eq!(served.code, Some(2), "{reason}");
+        assert_eq!(served.stderr, "");
+        let log = served.log();
+        assert_eq!(events(&log), ["config_error"]);
+        assert_eq!(log[0]["level"], "ERROR");
+        assert_eq!(log[0]["key"], "ST_REDIS_CA_FILE");
+        assert_eq!(log[0]["reason"], reason);
+        assert_eq!(log[0].get("line"), None);
+        // Refused, and not waited for.
+        assert!(served.took < START_UP_WAIT / 2, "{:?}", served.took);
+
+        for output in [&checked.stderr, &served.stdout] {
+            assert_holds_none(output, &kept_out);
+        }
+        assert!(nobody_came());
+    }
+
+    // A file that holds an authority passes, and `check` shows where it is
+    // and nothing of what is in it. It still connects to nothing.
+    let authority = Identity::new();
+    let good = scratch.write("ca.pem", &authority.cert_pem());
+    let environment = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_REDIS_CA_FILE", good.as_str()),
+    ];
+    let checked = run(&["check"], &environment);
+    assert_eq!(checked.stderr, "");
+    assert_eq!(checked.code, Some(0));
+    let lines = checked.stdout_lines();
+    assert!(lines.contains(&format!("ST_REDIS_URL=rediss://{address} (env)").as_str()));
+    assert!(lines.contains(&format!("ST_REDIS_CA_FILE={good} (env)").as_str()));
+    assert_holds_none(&checked.stdout, &authority.hidden("the authority's"));
+    assert_holds_none(&checked.stdout, &[canary()]);
+    assert!(nobody_came());
+}
+
+/// A URL that the settings take and the client library does not: the
+/// address that is every address. That is a mistake in the settings as
+/// well, for `check` and for the service.
+#[test]
+fn a_redis_url_that_the_client_library_does_not_take_stops_check_and_the_service() {
+    let reason = "the client library does not take this URL: the host must not be 0.0.0.0 or ::, \
+                  and the user name and the password must be UTF-8 once their percent-encoding \
+                  is undone";
+    for url in [
+        format!("redis://app-{CANARY}:{CANARY}@0.0.0.0:6379"),
+        format!("redis://app-{CANARY}:{CANARY}@[::]:6379"),
+        format!("redis://app-{CANARY}:%ff{CANARY}@127.0.0.1:0"),
+    ] {
+        let environment = [("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", url.as_str())];
+        let checked = run(&["check"], &environment);
+        assert_eq!(checked.code, Some(2));
+        assert_eq!(checked.stdout, "");
+        assert_eq!(checked.stderr, format!("ST_REDIS_URL: {reason}\n"));
+
+        let served = run(&[], &environment);
+        assert_eq!(served.code, Some(2));
+        assert_eq!(served.stderr, "");
+        let log = served.log();
+        assert_eq!(events(&log), ["config_error"]);
+        assert_eq!(log[0]["key"], "ST_REDIS_URL");
+        assert_eq!(log[0]["reason"], reason);
+        for output in [&checked.stderr, &served.stdout] {
+            assert_holds_none(output, &[canary()]);
+        }
+    }
+}
+
+/// Where nothing listens, the service waits for its server for thirty
+/// seconds, in case the server is only late, and then ends with exit code
+/// 1 and one line that says so: a failure at run time, after which a
+/// supervisor tries again. Nothing was served, so nothing is in the log.
+///
+/// This test takes the thirty seconds that it is about.
+#[test]
+fn a_server_that_is_not_there_is_waited_for_for_thirty_seconds_and_then_given_up() {
+    // Port 0 is the one port that nothing can listen on, on any system.
+    let url = format!("redis://app-{CANARY}:{CANARY}@127.0.0.1:0");
+    let ended = run(&[], &[("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", &url)]);
+    assert!(ended.took >= START_UP_WAIT, "{:?}", ended.took);
+    // And not much longer: the wait has an end, and the process ends at it.
+    assert!(
+        ended.took < START_UP_WAIT + START_UP_WAIT / 2,
+        "{:?}",
+        ended.took
+    );
+    assert_eq!(START_UP_WAIT, Duration::from_secs(30));
+    assert_eq!(ended.code, Some(1));
+    assert_eq!(ended.stdout, "");
+    assert_eq!(
+        ended.stderr,
+        "cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: it is not \
+         there or cannot be reached, its certificate is not accepted, or it is still loading \
+         its data (last failure: connection)\n"
+    );
+    assert_holds_none(&ended.stderr, &[canary()]);
+}
+
+/// A server of a test's own that answers whatever it is sent with `answer`,
+/// and tells the test each time that it was asked. What is returned is the
+/// setting `ST_REDIS_URL` of a service that has this server for its store,
+/// and where the telling arrives.
+fn a_server_that_only_says(answer: &'static [u8]) -> (String, mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let (asked, was_asked) = mpsc::channel();
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let mut command = [0_u8; 1024];
+            // An error is the end of the process at the other end.
+            while connection.read(&mut command).is_ok_and(|len| len > 0) {
+                // An error is a test that is over.
+                if asked.send(()).is_err() {
+                    return;
+                }
+                if connection.write_all(answer).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (url, was_asked)
+}
+
+/// A server that refuses the service at its start is no server to wait
+/// for: the service ends at once, with exit code 2 and the one line that
+/// names the setting and the check, and with nothing of the URL in it. The
+/// same settings would be refused again, so a supervisor must not start
+/// them again.
+///
+/// The server here is the test's own, and says to everything that it wants
+/// a login first, which the URL has none of.
+#[test]
+fn a_server_that_refuses_the_service_at_its_start_ends_it_at_once_with_exit_code_2() {
+    let (url, was_asked) = a_server_that_only_says(b"-NOAUTH Authentication required.\r\n");
+    let ended = run(&[], &[("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", &url)]);
+    assert!(ended.took < START_UP_WAIT / 2, "{:?}", ended.took);
+    assert_eq!(ended.code, Some(2));
+    assert_eq!(ended.stderr, "");
+    let log = ended.log();
+    assert_eq!(events(&log), ["config_error"]);
+    assert_eq!(log[0]["level"], "ERROR");
+    assert_eq!(log[0]["key"], "ST_REDIS_URL");
+    assert_eq!(log[0]["reason"], REFUSED_AT_CONNECT);
+    // The address of the server is the one part of the URL that this test
+    // has to itself.
+    let address = url.strip_prefix("redis://").unwrap();
+    assert!(!ended.stdout.contains(address), "{}", ended.stdout);
+    // It was asked once, and not again and again.
+    assert_eq!(was_asked.try_iter().count(), 1);
+}
+
+/// A server that fails a check of the start without refusing anything has
+/// failed, and nobody's settings are at fault for that: the service ends
+/// with exit code 1 and one line that names the check and the kind of the
+/// failure, and a supervisor tries again.
+///
+/// The server here is the test's own, and says to everything what a
+/// server says to a ping. That passes the greeting of a connection without
+/// a login, which is a ping, and the first check, and is no answer to the
+/// second.
+#[test]
+fn a_server_that_fails_a_check_of_the_start_ends_the_service_with_exit_code_1() {
+    let (url, was_asked) = a_server_that_only_says(b"+PONG\r\n");
+    let ended = run(&[], &[("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", &url)]);
+    assert!(ended.took < START_UP_WAIT / 2, "{:?}", ended.took);
+    assert_eq!(ended.code, Some(1));
+    assert_eq!(ended.stdout, "");
+    assert_eq!(
+        ended.stderr,
+        "cannot start: the server of ST_REDIS_URL failed the check at start-up (INFO memory): \
+         protocol\n"
+    );
+    // The ping that greets, the ping of the first check and the question
+    // for the limit, and nothing after it.
+    assert_eq!(was_asked.try_iter().count(), 3);
+}
+
+/// A server that is there, and says for all of the thirty seconds that it
+/// is not ready, is given up like one that is not there: with exit code 1,
+/// after which a supervisor tries again. The line says what kind of an
+/// answer the service had. Nothing of what keeps a server from being
+/// reached is the reason then, and the line names none of it.
+///
+/// The server here is the test's own, and says to everything that it is
+/// still loading its data. It is asked again and again, with half a second
+/// in between: sixty times at the most.
+///
+/// This test takes the thirty seconds that it is about.
+#[test]
+fn a_server_that_is_not_ready_for_thirty_seconds_is_given_up_in_a_line_of_its_own() {
+    let loading = b"-LOADING the server is loading the dataset in memory\r\n";
+    let (url, was_asked) = a_server_that_only_says(loading);
+    let ended = run(&[], &[("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", &url)]);
+    assert!(ended.took >= START_UP_WAIT, "{:?}", ended.took);
+    assert!(
+        ended.took < START_UP_WAIT + START_UP_WAIT / 2,
+        "{:?}",
+        ended.took
+    );
+    assert_eq!(ended.code, Some(1));
+    assert_eq!(ended.stdout, "");
+    assert_eq!(
+        ended.stderr,
+        "cannot start: the server of ST_REDIS_URL was not ready for 30 seconds: it is still \
+         loading its data, it has no place left for another client (maxclients), or it answers \
+         with another error that is no refusal (last failure: server)\n"
+    );
+    let asked = was_asked.try_iter().count();
+    assert!((2..=60).contains(&asked), "{asked}");
+}
+
+/// While a service waits for its server it serves nobody, and a SIGTERM
+/// ends it on the spot, by the signal itself: there is nothing to finish,
+/// and whoever stops a service that is still starting should not have to
+/// wait for it.
+///
+/// The server here is the test's own. It answers every command by saying
+/// that it is still loading its data, which is what the service waits out,
+/// and it tells the test when it was asked: from then on the service is in
+/// its wait.
+#[test]
+fn a_sigterm_during_the_wait_for_a_server_ends_the_process_on_the_spot() {
+    let loading = b"-LOADING the server is loading the dataset in memory\r\n";
+    let (url, was_asked) = a_server_that_only_says(loading);
+    let environment = [("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", url.as_str())];
+    let mut child = command(&[], &environment).spawn().unwrap();
+    let stdout = collect(child.stdout.take().unwrap());
+    let stderr = collect(child.stderr.take().unwrap());
+    was_asked
+        .recv_timeout(PATIENCE)
+        .expect("the service asks its server");
+    let asked_to_stop = Instant::now();
+    let sent = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = wait(&mut child);
+    // Ended by the signal, not by a handler that took it and then waited
+    // for the server all the same.
+    assert_eq!(status.code(), None);
+    assert_eq!(status.signal(), Some(15));
+    assert!(asked_to_stop.elapsed() < START_UP_WAIT / 2);
+    assert_eq!(stdout.join().unwrap(), "");
+    assert_eq!(stderr.join().unwrap(), "");
+}
+
+// ---------------------------------------------------------------------------
+// The Redis backend: the server of the tests, and the ways to it
+// ---------------------------------------------------------------------------
+
+/// The variable that names the server of the Redis tests, as the user that
+/// the service logs in as.
+const SERVER: &str = "TEST_REDIS_URL";
+
+/// The variable that names the same server for a user who may do anything.
+const ADMINISTRATOR: &str = "TEST_REDIS_ADMIN_URL";
+
+/// The URL that `variable` holds, or `None` where it is not set: then the
+/// tests that asked for it have nothing to run against, and pass. That is
+/// said once on stderr for each variable, and where `CI` is set it is a
+/// failure, because a run that skipped these tests must not pass for a run
+/// of them.
+///
+/// The URL holds a password. No message of a test repeats it.
+fn url_of(variable: &'static str) -> Option<String> {
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    if let Some(url) = std::env::var(variable).ok().filter(|url| !url.is_empty()) {
+        return Some(url);
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{variable} is not set, and in CI the tests that need it must not be skipped"
+    );
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if !said.contains(&variable) {
+        said.push(variable);
+        // Not through the macros that print: the test harness keeps their
+        // output to itself for a test that passes, and this line is for
+        // whoever reads the run.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "cli: {variable} is not set, so the tests that need it were skipped"
+        );
+    }
+    None
+}
+
+/// The settings of the tests' server belong to every test that uses it. A
+/// test that changes them, to see what the service makes of another limit
+/// or of a server that persists, has the server to itself meanwhile: it
+/// writes here, and every other test of the server reads.
+static SETTINGS: RwLock<()> = RwLock::new(());
+
+/// The turn of a test that takes the server as it is set up.
+fn as_it_is() -> RwLockReadGuard<'static, ()> {
+    // A test that failed while it had its turn is no reason for the others
+    // to fail.
+    SETTINGS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `bytes` random bytes in hex: a name or a password that no other test,
+/// and no other run, has.
+fn random_hex(bytes: usize) -> String {
+    let mut random = vec![0_u8; bytes];
+    aws_lc_rs::rand::fill(&mut random).unwrap();
+    hidden::hex(&random)
+}
+
+/// What `%41` and its like stand for in a URL.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = text.get(at + 1..at + 3);
+        match (
+            bytes[at],
+            hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+        ) {
+            (b'%', Some(byte)) => {
+                decoded.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The parts of the URL of the tests' server, so that a test can name the
+/// same server in another way: through a proxy of its own, with another
+/// password, or as another user.
+#[derive(Clone)]
+struct Login {
+    user: String,
+    password: String,
+    host: String,
+    port: u16,
+}
+
+impl Login {
+    /// The parts of `redis://[user[:password]@]host[:port]`. Nothing here
+    /// shows the URL when it does not have that form.
+    fn of(url: &str) -> Self {
+        let rest = url.strip_prefix("redis://").expect(
+            "these tests put a proxy of their own before the server and read what passes \
+             through it, so TEST_REDIS_URL has to begin with redis://",
+        );
+        let authority = rest.split('/').next().unwrap();
+        let (login, endpoint) = authority.rsplit_once('@').unwrap_or(("", authority));
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        let (host, port) = match endpoint.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => (host, port.parse().unwrap()),
+            _ => (endpoint, 6379),
+        };
+        Self {
+            user: user.to_owned(),
+            password: password.to_owned(),
+            host: host.to_owned(),
+            port,
+        }
+    }
+
+    /// `user:password@`, or nothing for a server that asks for neither.
+    fn credentials(&self) -> String {
+        if self.user.is_empty() && self.password.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}@", self.user, self.password)
+        }
+    }
+
+    /// The setting `ST_REDIS_URL` of a service that is this user.
+    fn url(&self) -> String {
+        format!("redis://{}{}:{}", self.credentials(), self.host, self.port)
+    }
+
+    /// The same for a service that is to reach the server through what
+    /// listens on `front`.
+    fn through(&self, front: SocketAddr) -> String {
+        format!("redis://{}{front}", self.credentials())
+    }
+
+    /// What a service that connects to this server has to warn of for
+    /// where the server is: nothing if that is this host, and that its
+    /// connection is not encrypted if it is another. This is the rule of
+    /// the service, said a second time.
+    fn warnings(&self) -> Vec<&'static str> {
+        let host = self.host.trim_matches(['[', ']']);
+        let here = match host.parse::<IpAddr>() {
+            Ok(address) => address.to_canonical().is_loopback(),
+            Err(_) => host.eq_ignore_ascii_case("localhost"),
+        };
+        if here { Vec::new() } else { vec!["plaintext"] }
+    }
+}
+
+/// The server of the tests, or `None` where none is named.
+fn server() -> Option<Login> {
+    url_of(SERVER).map(|url| Login::of(&url))
+}
+
+/// Whether `text` holds `word` as a word of its own: with nothing before
+/// it and nothing behind it that could be a part of a name.
+fn holds_the_word(text: &str, word: &str) -> bool {
+    let of_a_name =
+        |character: char| character.is_ascii_alphanumeric() || "-_.".contains(character);
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let behind = text[at + word.len()..].chars().next();
+        !before.is_some_and(of_a_name) && !behind.is_some_and(of_a_name)
+    })
+}
+
+/// Fails if `output` gives away the user name or the password of one of
+/// `logins`, as it stands in a URL or as the server is told it.
+///
+/// What is long enough is looked for in every form that the shared search
+/// knows, piece by piece. A name of a few characters is looked for as a
+/// word of its own: a piece of it would be found in any text.
+#[track_caller]
+fn assert_names_no_login(output: &str, logins: &[&Login]) {
+    let mut long = Vec::new();
+    for login in logins {
+        let parts = [
+            ("the user name of a URL", &login.user),
+            ("the password of a URL", &login.password),
+        ];
+        for (what, part) in parts {
+            for form in [part.clone(), percent_decoded(part)] {
+                if hidden::squeezed(&form).len() >= hidden::PIECE {
+                    long.push(hidden::hidden(what, form.as_bytes()));
+                } else if !form.is_empty() {
+                    assert!(!holds_the_word(output, &form), "it holds {what}");
+                }
+            }
+        }
+    }
+    assert_holds_none(output, &long);
+}
+
+/// A connection of the tests' own to their server, as the user who may do
+/// anything. It arranges what a test needs, and does nothing else.
+struct Administrator(redis::Connection);
+
+impl Administrator {
+    fn log_in() -> Option<Self> {
+        let url = url_of(ADMINISTRATOR)?;
+        // None of the library's errors is shown. Their texts can repeat
+        // what they are about.
+        let client = redis::Client::open(url.as_str())
+            .unwrap_or_else(|_| panic!("{ADMINISTRATOR} should hold a URL"));
+        let connection = client
+            .get_connection_with_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("the tests' server should take the administrator's login"));
+        connection.set_read_timeout(Some(PATIENCE)).unwrap();
+        Some(Self(connection))
+    }
+
+    /// One command, of which only the first two words are ever shown, and
+    /// its reply, which has to be a `T`.
+    fn tell<T: redis::FromRedisValue>(&mut self, words: &[&str]) -> T {
+        let mut command = redis::cmd(words[0]);
+        command.arg(&words[1..]);
+        command.query(&mut self.0).unwrap_or_else(|_| {
+            panic!(
+                "the tests' server refused its administrator: {} {}",
+                words[0], words[1]
+            )
+        })
+    }
+}
+
+/// The tests' server with settings of a test's own, for that test alone.
+/// The settings are as they were when this is dropped, also when the test
+/// has failed.
+struct Rearranged {
+    administrator: Administrator,
+    /// What was changed, and what it was before.
+    before: Vec<(String, String)>,
+    _alone: RwLockWriteGuard<'static, ()>,
+}
+
+impl Rearranged {
+    /// Takes the server for this test alone, and sets each of `settings`
+    /// with `CONFIG SET`, in their order. `None` where the tests have no
+    /// administrator.
+    fn with(settings: &[(&str, &str)]) -> Option<Self> {
+        let administrator = Administrator::log_in()?;
+        let alone = SETTINGS.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rearranged = Self {
+            administrator,
+            before: Vec::new(),
+            _alone: alone,
+        };
+        for (name, value) in settings {
+            rearranged.set(name, value);
+        }
+        Some(rearranged)
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        let was: Vec<String> = self.administrator.tell(&["CONFIG", "GET", name]);
+        self.before.push((name.to_owned(), was[1].clone()));
+        self.administrator
+            .tell::<()>(&["CONFIG", "SET", name, value]);
+    }
+}
+
+impl Drop for Rearranged {
+    fn drop(&mut self) {
+        // In the opposite order: what was set last depends on what was set
+        // before it.
+        for (name, value) in self.before.iter().rev() {
+            let mut back = redis::cmd("CONFIG");
+            back.arg("SET").arg(name).arg(value);
+            // Not `tell`, which panics: this may run while a test fails.
+            let _ = back.query::<()>(&mut self.administrator.0);
+        }
+    }
+}
+
+/// What the application's user may do in the reference stack
+/// (`deploy/compose/init.sh`).
+const APPLICATION: &str =
+    "~st1:* resetchannels -@all +set +get +pttl +setrange +del +eval +ping +info +config|get";
+
+/// A user of one test's own on the tests' server, which is removed again
+/// when the test is over.
+struct User {
+    login: Login,
+    administrator: Administrator,
+}
+
+impl User {
+    /// A user with the rules of the application's user and then `change`,
+    /// which is more rules. `None` where the tests have no administrator.
+    fn like_the_applications(server: &Login, change: &str) -> Option<Self> {
+        let mut administrator = Administrator::log_in()?;
+        let login = Login {
+            user: format!("st-test-{}", random_hex(8)),
+            password: random_hex(32),
+            ..server.clone()
+        };
+        let password = format!(">{}", login.password);
+        let mut words = vec!["ACL", "SETUSER", login.user.as_str(), "on", &password];
+        words.extend(APPLICATION.split(' '));
+        words.extend(change.split(' ').filter(|rule| !rule.is_empty()));
+        administrator.tell::<()>(&words);
+        Some(Self {
+            login,
+            administrator,
+        })
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        let mut remove = redis::cmd("ACL");
+        remove.arg("DELUSER").arg(&self.login.user);
+        // Not `tell`, which panics: this may run while a test fails.
+        let _ = remove.query::<i64>(&mut self.administrator.0);
+    }
+}
+
+/// What a proxy has been told to do with what passes through it, and what
+/// it has seen pass.
+struct Passage {
+    /// Whether the server can be reached through the proxy. While it
+    /// cannot, whoever connects is hung up on, as by a server that is not
+    /// up yet behind a port that is.
+    up: AtomicBool,
+    /// While this holds true, nothing that the server says is passed on.
+    held: watch::Sender<bool>,
+    /// Whether the next take begins that, its own answer included.
+    hold_from_the_next_take: AtomicBool,
+    /// The takes that were passed on to the server.
+    takes: AtomicUsize,
+}
+
+/// Stands between a service and the tests' server, and does to the
+/// connection what a network and a slow server do: it is not there yet, or
+/// it holds up what the server says. Otherwise it passes on every byte.
+///
+/// It tells a take by the name of its command in what the service sends,
+/// which is good enough here: no test stores a blob that spells it.
+struct Proxy {
+    address: SocketAddr,
+    passage: Arc<Passage>,
+    /// What the proxy runs on. It ends with the proxy.
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Proxy {
+    /// A proxy that passes everything on.
+    fn before(server: &Login) -> Self {
+        Self::start(server, true)
+    }
+
+    /// A proxy through which the server is not to be reached yet.
+    fn not_yet_before(server: &Login) -> Self {
+        Self::start(server, false)
+    }
+
+    fn start(server: &Login, up: bool) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let passage = Arc::new(Passage {
+            up: AtomicBool::new(up),
+            held: watch::Sender::new(false),
+            hold_from_the_next_take: AtomicBool::new(false),
+            takes: AtomicUsize::new(0),
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (host, port) = (server.host.trim_matches(['[', ']']).to_owned(), server.port);
+        runtime.spawn({
+            let passage = Arc::clone(&passage);
+            async move {
+                while let Ok((service, _)) = listener.accept().await {
+                    if !passage.up.load(Ordering::SeqCst) {
+                        // Dropped, which hangs up.
+                        continue;
+                    }
+                    let server = tokio::net::TcpStream::connect((host.as_str(), port))
+                        .await
+                        .expect("the tests' server should be there");
+                    tokio::spawn(Self::pass_on(service, server, Arc::clone(&passage)));
+                }
+            }
+        });
+        Self {
+            address,
+            passage,
+            _runtime: runtime,
+        }
+    }
+
+    /// One connection of the service, for as long as both of its ends are
+    /// there. To return is to close both.
+    async fn pass_on(
+        mut service: tokio::net::TcpStream,
+        mut server: tokio::net::TcpStream,
+        passage: Arc<Passage>,
+    ) {
+        const TAKE: &[u8] = b"$4\r\nEVAL\r\n";
+        let mut held = passage.held.subscribe();
+        let (mut asked, mut answered) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+        // What the server has said and the service has not been told.
+        let mut waiting = Vec::new();
+        loop {
+            tokio::select! {
+                read = service.read(&mut asked) => {
+                    let Ok(len @ 1..) = read else { return };
+                    let said = &asked[..len];
+                    if said.windows(TAKE.len()).any(|window| window == TAKE) {
+                        // Held before the take is passed on, so that its
+                        // answer cannot slip through, and counted after:
+                        // whoever sees the count knows that the hold is on.
+                        if passage.hold_from_the_next_take.swap(false, Ordering::SeqCst) {
+                            passage.held.send_replace(true);
+                        }
+                        passage.takes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if server.write_all(said).await.is_err() {
+                        return;
+                    }
+                }
+                read = server.read(&mut answered) => {
+                    let Ok(len @ 1..) = read else { return };
+                    waiting.extend_from_slice(&answered[..len]);
+                }
+                // Whatever is held up waits here, in its order, while the
+                // service's next commands go on to the server.
+                free = async { held.wait_for(|held| !*held).await.is_ok() },
+                    if !waiting.is_empty() =>
+                {
+                    if !free || service.write_all(&waiting).await.is_err() {
+                        return;
+                    }
+                    waiting.clear();
+                }
+            }
+        }
+    }
+
+    /// From now on the server can be reached.
+    fn come_up(&self) {
+        self.passage.up.store(true, Ordering::SeqCst);
+    }
+
+    /// The next take is passed on to the server, which carries it out, and
+    /// neither its answer nor anything that the server says after it is
+    /// passed back, until [`Proxy::let_go`].
+    fn hold_from_the_next_take(&self) {
+        self.passage
+            .hold_from_the_next_take
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn let_go(&self) {
+        self.passage.held.send_replace(false);
+    }
+
+    fn takes(&self) -> usize {
+        self.passage.takes.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `takes` takes have been passed on to the server.
+    fn wait_for_takes(&self, takes: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.takes() < takes {
+            assert!(
+                Instant::now() < deadline,
+                "the take never reached the proxy"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Redis backend: the service on a server
+// ---------------------------------------------------------------------------
+
+const REVEAL: &str = "/api/v1/secrets/reveal";
+
+/// The body of a reveal or a delete of `id`.
+fn id_body(id: &str) -> String {
+    format!(r#"{{"id":"{id}"}}"#)
+}
+
+/// Stores `secret` on `service` for `query`, and returns its id.
+#[track_caller]
+fn create(service: &Service, query: &str, secret: &[u8]) -> String {
+    let created = service.post(
+        &format!("/api/v1/secrets{query}"),
+        "application/octet-stream",
+        secret,
+    );
+    assert_eq!(created.status, 201);
+    created.json()["id"].as_str().unwrap().to_owned()
+}
+
+fn reveal(service: &Service, id: &str) -> Reply {
+    service.post(REVEAL, "application/json", id_body(id).as_bytes())
+}
+
+/// From start to exit on the server of the settings, as the user that the
+/// reference stack gives the service: it passes the checks without a word
+/// of warning, stores and hands out secrets, and ends with exit code 0. A
+/// secret that is still waiting then is still there for the next process.
+#[test]
+fn the_service_keeps_its_secrets_on_the_server_of_its_settings() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let url = server.url();
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "65536"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let startup = service.log[0].clone();
+    assert_eq!(startup["store"], "redis");
+    assert_eq!(startup["store_tls"], false);
+    // 5 and 2 copies of the two halves of the 128 MiB in flight, and 384
+    // KiB for each of the 512 connections: the store is elsewhere.
+    assert_eq!(startup["memory_ceiling_bytes"], 671_088_640_u64);
+    assert_eq!(service.store_warnings(), server.warnings());
+    assert_eq!(service.get("/readyz").status, 200);
+
+    // One secret, from its upload to its only read.
+    let secret = blob(1053);
+    let id = create(&service, "?ttl=300", &secret);
+    let revealed = reveal(&service, &id);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == secret);
+    assert_eq!(revealed.header("x-reads-remaining"), Some("0"));
+    assert_eq!(revealed.header("x-expires-in"), Some("0"));
+    assert_eq!(reveal(&service, &id).status, 404);
+
+    // One with three reads: read once, then destroyed.
+    let larger = blob(65_536);
+    let read_once = create(&service, "?ttl=600&reads=3", &larger);
+    let revealed = reveal(&service, &read_once);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == larger);
+    assert_eq!(revealed.header("x-reads-remaining"), Some("2"));
+    let expires_in: u64 = revealed.header("x-expires-in").unwrap().parse().unwrap();
+    assert!((1..=600).contains(&expires_in), "{expires_in}");
+    let destroyed = service.post(
+        "/api/v1/secrets/delete",
+        "application/json",
+        id_body(&read_once).as_bytes(),
+    );
+    assert_eq!(destroyed.status, 204);
+    assert_eq!(reveal(&service, &read_once).status, 404);
+
+    // And one that is still waiting when the service is stopped.
+    let waiting = blob(2048);
+    let kept = create(&service, "?reads=unlimited", &waiting);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let mut logged = events(&log);
+    assert_eq!(logged.first(), Some(&"startup"));
+    assert_eq!(logged.last(), Some(&"shutdown_complete"));
+    logged.retain(|event| *event != "store_warning");
+    logged.sort_unstable();
+    assert_eq!(
+        logged,
+        [
+            "request",
+            "request",
+            "request",
+            "request",
+            "request",
+            "request",
+            "request",
+            "request",
+            "request",
+            "reveal_miss",
+            "reveal_miss",
+            "secret_created",
+            "secret_created",
+            "secret_created",
+            "secret_deleted",
+            "secret_revealed",
+            "secret_revealed",
+            "shutdown_complete",
+            "shutdown_started",
+            "startup",
+        ]
+    );
+    // A store that outlives the process loses nothing with it, and the
+    // last line has no number of what was lost.
+    assert_eq!(log[log.len() - 1].get("items_dropped"), None);
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server]);
+    for id in [&id, &read_once, &kept] {
+        assert!(!text.contains(id.as_str()));
+    }
+
+    // The next process finds the secret where this one left it.
+    let mut service = Service::start(&[], &settings);
+    let revealed = reveal(&service, &kept);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == waiting);
+    assert_eq!(revealed.header("x-reads-remaining"), Some("unlimited"));
+    let destroyed = service.post(
+        "/api/v1/secrets/delete",
+        "application/json",
+        id_body(&kept).as_bytes(),
+    );
+    assert_eq!(destroyed.status, 204);
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+}
+
+/// The reasons for which a service does not start with a server, said here
+/// a second time: each begins with the check that found it.
+const REFUSED_AT_CONNECT: &str = "check at start-up (connect): the server refuses this service. \
+    Check the user name and the password, and that the ACL has +ping. A server without a password \
+    takes none in the URL. A database number other than 0 in the URL needs a server that has it, \
+    and +select, which the reference ACL does not give";
+const NO_INFO: &str = "check at start-up (INFO memory): the server's ACL refuses the command. \
+    Add +info: maxmemory and maxmemory-policy cannot be checked without it";
+const NO_LIMIT: &str = "check at start-up (INFO memory): the server has no maxmemory. A store \
+    without a limit can be filled until its host is out of memory: set maxmemory on the server";
+const EVICTS: &str = "check at start-up (INFO memory): the server's maxmemory-policy is not \
+    noeviction. At its limit it would delete secrets that nobody has read yet: set \
+    maxmemory-policy noeviction on the server";
+const NO_PUT: &str = "check at start-up (probe put): the server's ACL refuses to store a \
+    secret. The user needs +set on the keys ~st1:*";
+const NO_TAKE: &str = "check at start-up (probe take): the server's ACL refuses to hand a \
+    secret out. The user needs +eval, and +get +pttl +setrange +del for the script, on the keys \
+    ~st1:*";
+
+/// Runs the service with `url` as its store, which it has to refuse: with
+/// exit code 2, at once, and in one line of the log that names the setting
+/// and gives a reason. That reason is returned. Nothing of `logins` is in
+/// what the service wrote.
+#[track_caller]
+fn refused_at_start(url: &str, logins: &[&Login]) -> String {
+    // Were the service to start after all, it would take a port that the
+    // system picks, and be ended by this test when its patience is over.
+    let ended = run(&[], &[("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", url)]);
+    // Refused, and not waited for as a server is that is not there.
+    assert!(ended.took < START_UP_WAIT / 2, "{:?}", ended.took);
+    assert_eq!(ended.code, Some(2));
+    assert_eq!(ended.stderr, "");
+    let log = ended.log();
+    assert_eq!(events(&log), ["config_error"]);
+    assert_eq!(log[0]["level"], "ERROR");
+    assert_eq!(log[0]["key"], "ST_REDIS_URL");
+    assert_eq!(log[0].get("line"), None);
+    assert_names_no_login(&ended.stdout, logins);
+    log[0]["reason"].as_str().unwrap().to_owned()
+}
+
+/// A server that refuses the service its connection: the password is not
+/// the user's, there is no such user, or the URL asks for a database that
+/// the ACL of the reference stack lets nobody select. The service does not
+/// start, and says so as a mistake in the settings, which it is.
+#[test]
+fn a_login_that_the_server_refuses_stops_the_service_with_exit_code_2() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let wrong_password = Login {
+        password: format!("wrong-{CANARY}"),
+        ..server.clone()
+    };
+    let nobody = Login {
+        user: format!("nobody-{CANARY}"),
+        ..server.clone()
+    };
+    let logins = [&server, &wrong_password, &nobody];
+    let cases = [
+        ("a password that is not the user's", wrong_password.url()),
+        ("a user that there is none of", nobody.url()),
+        ("another database than 0", format!("{}/1", server.url())),
+    ];
+    for (what, url) in cases {
+        let reason = refused_at_start(&url, &logins);
+        assert_eq!(reason, REFUSED_AT_CONNECT, "{what}");
+    }
+}
+
+/// A URL that asks for a database which the server does not have is
+/// refused in the same way, and at once. The server answers the choice of
+/// such a database with an error that has no code of its own, as it answers
+/// a client that it has no place for. A service that took the one for the
+/// other would wait thirty seconds for a place, end as one that failed, and
+/// be started again for ever. So the service asks the server one thing more
+/// on that connection, and the server answers: it is there, and it is the
+/// database that it refuses.
+///
+/// The user is made for this test and removed by it: the application's
+/// user, with the one command more that lets a user choose a database at
+/// all.
+#[test]
+fn a_database_that_the_server_does_not_have_stops_the_service_with_exit_code_2() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let Some(user) = User::like_the_applications(&server, "+select") else {
+        return;
+    };
+    // More than any server is set up to have: sixteen is what they come
+    // with.
+    let url = format!("{}/1000000", user.login.url());
+    let reason = refused_at_start(&url, &[&server, &user.login]);
+    assert_eq!(reason, REFUSED_AT_CONNECT);
+}
+
+/// A server that could lose secrets is one that the service does not start
+/// with: one that evicts would delete what nobody has read yet, and one
+/// without a limit can be filled until its host has no memory left.
+///
+/// The test changes what the server is set to, so it has the server to
+/// itself, and puts the settings back.
+#[test]
+fn a_server_without_a_limit_or_with_eviction_stops_the_service_with_exit_code_2() {
+    let Some(server) = server() else { return };
+    let cases = [
+        ("maxmemory", "0", NO_LIMIT),
+        ("maxmemory-policy", "allkeys-lru", EVICTS),
+        ("maxmemory-policy", "volatile-ttl", EVICTS),
+    ];
+    for (setting, value, reason) in cases {
+        let Some(_rearranged) = Rearranged::with(&[(setting, value)]) else {
+            return;
+        };
+        let refused = refused_at_start(&server.url(), &[&server]);
+        assert_eq!(refused, reason, "{setting} {value}");
+    }
+
+    // With its settings back, the server is one to start with again.
+    let _as_it_is = as_it_is();
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &server.url())]);
+    assert_eq!(service.store_warnings(), server.warnings());
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+}
+
+/// A user whose ACL lacks a command of the service, or the keys of the
+/// service, is found by the probe when the service starts and not by the
+/// first client. Each is refused with the step that needs what is missing:
+/// the commands of the take script by the take, whichever of them it is,
+/// because the script asks for all of them before it reads.
+///
+/// The users are made for this test and removed by it.
+#[test]
+fn a_user_whose_acl_lacks_what_the_service_needs_stops_it_with_exit_code_2() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let cases = [
+        ("-ping", REFUSED_AT_CONNECT),
+        ("-info", NO_INFO),
+        ("-set", NO_PUT),
+        ("resetkeys ~st2:*", NO_PUT),
+        ("resetkeys %R~st1:*", NO_PUT),
+        ("-eval", NO_TAKE),
+        ("-setrange", NO_TAKE),
+        ("-del", NO_TAKE),
+        ("-get", NO_TAKE),
+        ("-pttl", NO_TAKE),
+    ];
+    for (change, reason) in cases {
+        let Some(user) = User::like_the_applications(&server, change) else {
+            return;
+        };
+        let refused = refused_at_start(&user.login.url(), &[&server, &user.login]);
+        assert_eq!(refused, reason, "{change}");
+    }
+}
+
+/// A server that comes up after the service was started is waited for:
+/// a service that is started along with its server does not have to be
+/// started a second time. Here the server is not to be reached for five
+/// seconds, and the service serves as soon as it is.
+#[test]
+fn a_server_that_comes_up_after_the_service_was_started_is_waited_for() {
+    const LATE: Duration = Duration::from_secs(5);
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let proxy = Proxy::not_yet_before(&server);
+    let url = server.through(proxy.address);
+    let environment = [("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", url.as_str())];
+    let started = Instant::now();
+    let mut service = Service::spawned(command(&[], &environment));
+    thread::sleep(LATE);
+    // It waits: it has neither given up nor said a word.
+    assert!(service.is_running());
+    assert!(service.lines.try_recv().is_err());
+
+    proxy.come_up();
+    service.await_startup();
+    assert!(started.elapsed() >= LATE);
+    assert!(started.elapsed() < START_UP_WAIT);
+    // The proxy is on this host, so there is nothing to warn of.
+    assert_eq!(service.store_warnings(), [] as [&str; 0]);
+    let secret = blob(512);
+    let id = create(&service, "", &secret);
+    assert!(reveal(&service, &id).body == secret);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server]);
+}
+
+/// Speaks TLS to whoever connects, with the certificate of an identity,
+/// and passes on to the tests' server, in the clear, what it is told: the
+/// server of the tests as it would be behind TLS.
+struct TlsFront {
+    port: u16,
+    /// What the front runs on. It ends with the front.
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl TlsFront {
+    fn before(server: &Login, identity: &Identity) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = PrivateKeyDer::try_from(identity.key.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = server.host.trim_matches(['[', ']']).to_owned();
+        let server_port = server.port;
+        runtime.spawn(async move {
+            while let Ok((service, _)) = listener.accept().await {
+                let (acceptor, host) = (acceptor.clone(), host.clone());
+                tokio::spawn(async move {
+                    // A client that does not trust the certificate ends the
+                    // handshake, and that is the end of this.
+                    let Ok(mut service) = acceptor.accept(service).await else {
+                        return;
+                    };
+                    let mut server = tokio::net::TcpStream::connect((host.as_str(), server_port))
+                        .await
+                        .expect("the tests' server should be there");
+                    let _ = tokio::io::copy_bidirectional(&mut service, &mut server).await;
+                });
+            }
+        });
+        Self {
+            port,
+            _runtime: runtime,
+        }
+    }
+}
+
+/// With `rediss://` the service speaks TLS to its server, and takes the
+/// server for what it says it is on the word of the authority that
+/// `ST_REDIS_CA_FILE` names. Every check of the start and every operation
+/// then goes through that connection. There is nothing to warn of: what
+/// is encrypted may leave this host.
+#[test]
+fn the_service_reaches_its_server_over_tls_on_the_word_of_the_authority_of_its_settings() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let scratch = Scratch::new();
+    let identity = Identity::new();
+    let authority = scratch.write("ca.pem", &identity.cert_pem());
+    let front = TlsFront::before(&server, &identity);
+    // The certificate is for this name, and for no address.
+    let url = format!("rediss://{}localhost:{}", server.credentials(), front.port);
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_REDIS_CA_FILE", authority.as_str()),
+    ];
+    let mut service = Service::start(&[], &settings);
+    assert_eq!(service.log[0]["store"], "redis");
+    assert_eq!(service.log[0]["store_tls"], true);
+    assert_eq!(service.store_warnings(), [] as [&str; 0]);
+
+    let secret = blob(70_000);
+    let id = create(&service, "?reads=2", &secret);
+    for remaining in ["1", "0"] {
+        let revealed = reveal(&service, &id);
+        assert_eq!(revealed.status, 200);
+        assert!(revealed.body == secret);
+        assert_eq!(revealed.header("x-reads-remaining"), Some(remaining));
+    }
+    assert_eq!(reveal(&service, &id).status, 404);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // Nothing of the URL or of the authority's file is in the log, and not
+    // where that file is.
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server]);
+    let mut kept_out = vec![scratch.tag()];
+    kept_out.extend(identity.hidden("the authority's"));
+    assert_holds_none(&text, &kept_out);
+}
+
+/// A server that writes what it holds to disk can bring back a secret that
+/// was read already, when it is started again: from a snapshot, or from a
+/// log that is synced later than the server answers. The service starts
+/// with such a server, and says so. A log that is synced with every
+/// command brings nothing back, and there is nothing to say.
+///
+/// The test changes what the server is set to, so it has the server to
+/// itself, and puts the settings back.
+#[test]
+fn a_server_whose_persistence_could_bring_a_secret_back_is_warned_of() {
+    type Settings = &'static [(&'static str, &'static str)];
+    // Rules for a snapshot that will not be taken while this test runs.
+    const SNAPSHOTS: (&str, &str) = ("save", "86400 1000000000");
+
+    let Some(server) = server() else { return };
+    let warned: &[&str] = &["persistence_can_restore"];
+    let cases: [(Settings, &[&str]); 4] = [
+        (&[SNAPSHOTS], warned),
+        (
+            &[("appendfsync", "everysec"), ("appendonly", "yes")],
+            warned,
+        ),
+        (&[("appendfsync", "always"), ("appendonly", "yes")], &[]),
+        (
+            &[SNAPSHOTS, ("appendfsync", "always"), ("appendonly", "yes")],
+            warned,
+        ),
+    ];
+    for (settings, warnings) in cases {
+        let Some(_rearranged) = Rearranged::with(settings) else {
+            return;
+        };
+        let mut service = Service::start(&[], &[("ST_REDIS_URL", &server.url())]);
+        let mut expected = warnings.to_vec();
+        expected.extend(server.warnings());
+        assert_eq!(service.store_warnings(), expected, "{settings:?}");
+        // Warned of or not, it serves.
+        let secret = blob(512);
+        let id = create(&service, "", &secret);
+        assert!(reveal(&service, &id).body == secret);
+        service.signal("TERM");
+        let (code, _, stderr) = service.ended();
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    }
+}
+
+/// The one question of the checks that the ACL need not allow: how the
+/// server persists. A user who may not ask starts the service all the
+/// same, with a warning that the answer is not known, and the refusal does
+/// not count against the server later either.
+///
+/// The user is made for this test and removed by it.
+#[test]
+fn a_user_who_may_not_ask_for_the_persistence_starts_the_service_with_a_warning() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let Some(user) = User::like_the_applications(&server, "-config") else {
+        return;
+    };
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &user.login.url())]);
+    let mut expected = vec!["persistence_unknown"];
+    expected.extend(server.warnings());
+    assert_eq!(service.store_warnings(), expected);
+    assert_eq!(service.get("/readyz").status, 200);
+    let secret = blob(512);
+    let id = create(&service, "", &secret);
+    assert!(reveal(&service, &id).body == secret);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(!events(&log).contains(&"store_error"));
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server, &user.login]);
+}
+
+/// A server that has no room when the service starts is one to start with
+/// all the same: the service says that it is full, serves every read of
+/// what is stored, whatever the read does to the item, and refuses what is
+/// to be stored. Reads are what make room again.
+///
+/// The test sets the server's limit below what the server uses, so it has
+/// the server to itself, and puts the limit back.
+#[test]
+fn a_server_without_room_is_started_with_and_serves_every_read() {
+    let Some(server) = server() else { return };
+    let Some(mut rearranged) = Rearranged::with(&[]) else {
+        return;
+    };
+    let url = server.url();
+    let settings = [("ST_REDIS_URL", url.as_str())];
+
+    // A secret that is stored while there is room, by a service that is
+    // then stopped.
+    let mut service = Service::start(&[], &settings);
+    let secret = blob(1053);
+    let id = create(&service, "?reads=3", &secret);
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+
+    // One byte: whatever the server holds, it is at its limit.
+    rearranged.set("maxmemory", "1");
+    let mut service = Service::start(&[], &settings);
+    let mut expected = vec!["full"];
+    expected.extend(server.warnings());
+    assert_eq!(service.store_warnings(), expected);
+    assert_eq!(service.get("/readyz").status, 200);
+    // The read that lowers the counter, twice, and the read that deletes
+    // the item: each is a write on the server, which a full server takes.
+    for remaining in ["2", "1", "0"] {
+        let revealed = reveal(&service, &id);
+        assert_eq!(revealed.status, 200, "{remaining}");
+        assert!(revealed.body == secret);
+        assert_eq!(revealed.header("x-reads-remaining"), Some(remaining));
+    }
+    assert_eq!(reveal(&service, &id).status, 404);
+    let refused = service.post("/api/v1/secrets", "application/octet-stream", &blob(64));
+    assert_eq!(refused.status, 507);
+    assert_eq!(refused.body, br#"{"error":"storage_full"}"#);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let logged = events(&log);
+    assert_eq!(
+        logged
+            .iter()
+            .filter(|event| **event == "store_full")
+            .count(),
+        1
+    );
+    assert!(!logged.contains(&"store_error") && !logged.contains(&"store_down"));
+}
+
+// ---------------------------------------------------------------------------
+// The Redis backend: the end of a service
+// ---------------------------------------------------------------------------
+
+/// How long the end of a process waits for the store operations of its
+/// requests.
+const WAIT_FOR_STORE_OPERATIONS: Duration = Duration::from_secs(5);
+
+/// The lines of a log without those of the monitor, which pings the server
+/// every five seconds whatever a test does, and says so when a ping got no
+/// answer: whether one falls into the moment of a test is not the test's
+/// to decide.
+fn without_the_monitor(log: &[Value]) -> Vec<&Value> {
+    let of_the_monitor = |line: &Value| {
+        (line["event"] == "store_error" && line["op"] == "ping")
+            || line["event"] == "store_down"
+            || line["event"] == "store_up"
+    };
+    log.iter().filter(|line| !of_the_monitor(line)).collect()
+}
+
+/// A service on the tests' server, behind a proxy, at the moment after a
+/// SIGTERM at which a reveal of a one-read item is still in progress: the
+/// server has carried the take out, the proxy holds its answer back, and
+/// the client that asked has gone away.
+///
+/// The settings give a store operation thirty seconds for its answer, so
+/// that the five which the end of the process waits are not mistaken for
+/// the time of the operation itself. The moment that is returned is one
+/// just before the service was told to stop.
+fn stopping_with_a_reveal_in_progress(server: &Login) -> (Service, Proxy, Instant) {
+    let proxy = Proxy::before(server);
+    let url = server.through(proxy.address);
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "104857600"),
+        ("ST_MAX_INFLIGHT_BYTES", "209715200"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let id = create(&service, "?reads=1", &blob(1053));
+
+    let taken_before = proxy.takes();
+    proxy.hold_from_the_next_take();
+    let mut client = connect(service.address);
+    let request = post_request(REVEAL, "application/json", id_body(&id).as_bytes());
+    client.write_all(&request).unwrap();
+    proxy.wait_for_takes(taken_before + 1);
+    // The client goes away, and the service gives its request up.
+    drop(client);
+    service.wait_until("the line of the reveal that was given up", |line| {
+        line["route"] == REVEAL && line["error"] == "cancelled"
+    });
+
+    let told_to_stop = Instant::now();
+    service.signal("TERM");
+    service.wait_for("shutdown_started");
+    (service, proxy, told_to_stop)
+}
+
+/// The store operation of a request runs to its end when the request is
+/// gone, and writes the line that says what became of the secret. The end
+/// of the process waits for that: here the server's answer to a take
+/// arrives two seconds after the service was told to stop, and the read
+/// that nobody received is on record before the process is done.
+#[test]
+fn the_end_of_the_process_waits_for_a_store_operation_and_its_line() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let (mut service, proxy, _) = stopping_with_a_reveal_in_progress(&server);
+
+    thread::sleep(Duration::from_secs(2));
+    // Nothing is left but the operation, and the process is still there.
+    assert!(service.is_running());
+    proxy.let_go();
+
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let log = without_the_monitor(&log);
+    let mut logged: Vec<&str> = log
+        .iter()
+        .map(|line| line["event"].as_str().unwrap())
+        .collect();
+    // The read that nobody received is on record, after the service has
+    // begun to stop and before it says that it is done.
+    assert_eq!(
+        logged[4..],
+        ["shutdown_started", "secret_revealed", "shutdown_complete"]
+    );
+    let (created, revealed) = (
+        log.iter().find(|line| line["event"] == "secret_created"),
+        log[5],
+    );
+    assert_eq!(revealed["item"], created.unwrap()["item"]);
+    assert_eq!(revealed["size"], 1053);
+    assert_eq!(revealed["remaining"], 0);
+    assert_eq!(revealed["delivered"], false);
+    // Before that: the create and the reveal that was given up. A
+    // request's own line and the line of what it did to a secret come
+    // from two tasks, so their order is left open.
+    assert_eq!(logged[0], "startup");
+    logged[1..4].sort_unstable();
+    assert_eq!(logged[1..4], ["request", "request", "secret_created"]);
+}
+
+/// The end of the process waits five seconds for a store operation, and no
+/// longer, whatever the settings give the operation itself: a process has
+/// thirty seconds to stop in. Here the answer to a take never comes. The
+/// process ends as one that was asked to, with exit code 0 and with the
+/// line that says it is done as its last. The line of that one operation
+/// is missing then, and nothing else is.
+///
+/// This test takes the five seconds that it is about.
+#[test]
+fn the_end_of_the_process_waits_five_seconds_for_a_store_operation_and_no_longer() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let (mut service, _proxy, told_to_stop) = stopping_with_a_reveal_in_progress(&server);
+
+    let (code, log, stderr) = service.ended();
+    let took = service.exited.unwrap().duration_since(told_to_stop);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // The operation was waited for, for all of the time that it has: the
+    // wait began no earlier than the service was told to stop. And it was
+    // not waited for until it was given up by itself.
+    assert!(took >= WAIT_FOR_STORE_OPERATIONS, "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(log[log.len() - 1]["event"], "shutdown_complete");
+    let log = without_the_monitor(&log);
+    let mut logged: Vec<&str> = log
+        .iter()
+        .map(|line| line["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(logged[4..], ["shutdown_started", "shutdown_complete"]);
+    assert_eq!(logged[0], "startup");
+    logged[1..4].sort_unstable();
+    assert_eq!(logged[1..4], ["request", "request", "secret_created"]);
+}
+
+/// What a service says on stderr that ended because its store's
+/// maintenance did, said here a second time.
+const MAINTENANCE_ENDED: &str = "stopped: the store's maintenance task has ended: the server of \
+    ST_REDIS_URL refuses this service, is no such server or no longer keeps every secret (a new \
+    start says which), or the task itself has failed\n";
+
+/// Closes every connection that `user` has to the tests' server, and
+/// returns once the server has none of them left: it may close one a moment
+/// after it has said so. This is for a user who cannot have a new
+/// connection meanwhile: a new one would be waited for like the old one.
+fn hang_up_on(administrator: &mut Administrator, user: &str) {
+    let _: i64 = administrator.tell(&["CLIENT", "KILL", "USER", user, "SKIPME", "yes"]);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let clients: String = administrator.tell(&["CLIENT", "LIST"]);
+        if !clients.contains(&format!("user={user} ")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the connection is still there");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A server that has no place left for another client answers the login
+/// with an error, and that is no refusal of the user: it passes. A service
+/// that starts then waits for the server, as it waits for one that is not
+/// there yet, and does not end as one whose settings are at fault, which a
+/// supervisor would never start again. And a service that is running when
+/// its server has no place for it goes on running: its requests are told
+/// that the store is not available, and it has its store back by itself
+/// when there is a place again.
+///
+/// The test sets the server to take one client and no more, which its own
+/// connection is, so it has the server to itself, and puts the number back.
+#[test]
+fn a_server_without_a_place_for_another_client_is_waited_for_and_is_no_reason_to_end() {
+    let Some(server) = server() else { return };
+    let Some(mut rearranged) = Rearranged::with(&[]) else {
+        return;
+    };
+    let places: Vec<String> = rearranged
+        .administrator
+        .tell(&["CONFIG", "GET", "maxclients"]);
+    let places = places[1].clone();
+    let url = server.url();
+    let environment = [("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", url.as_str())];
+
+    rearranged.set("maxclients", "1");
+    let mut service = Service::spawned(command(&[], &environment));
+    thread::sleep(Duration::from_secs(3));
+    // It waits: it has neither given up nor said a word.
+    assert!(service.is_running());
+    assert!(service.lines.try_recv().is_err());
+    rearranged.set("maxclients", &places);
+    service.await_startup();
+    assert_eq!(service.store_warnings(), server.warnings());
+    let secret = blob(512);
+    let id = create(&service, "?reads=2", &secret);
+    assert!(reveal(&service, &id).body == secret);
+
+    // No place again, and the service's connection is closed: it cannot
+    // have another one for now.
+    rearranged.set("maxclients", "1");
+    hang_up_on(&mut rearranged.administrator, &server.user);
+    let refused = reveal(&service, &id);
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.body, br#"{"error":"unavailable"}"#);
+    thread::sleep(Duration::from_secs(1));
+    assert!(service.is_running());
+
+    // A place again: the next request has its connection, and its secret,
+    // which the request that failed has not touched.
+    rearranged.set("maxclients", &places);
+    let revealed = reveal(&service, &id);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == secret);
+    assert_eq!(revealed.header("x-reads-remaining"), Some("0"));
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // The server was never taken for one that refuses this user.
+    let refusals = log
+        .iter()
+        .filter(|line| line["event"] == "config_error" || line["kind"] == "auth");
+    assert_eq!(refusals.count(), 0);
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server]);
+}
+
+/// A server that is set to evict while the service runs, or that comes
+/// back from a restart without its limit, would delete secrets that nobody
+/// has read, and say nothing. The service asks the server behind every new
+/// connection what the checks at the start asked, and once a minute. Here
+/// the server is set to evict, and the service's connection is closed: the
+/// service says what it found and ends with exit code 1, and the process
+/// that a supervisor starts in its place names the reason, as a mistake in
+/// how the server is set up.
+///
+/// The test changes what the server is set to, so it has the server to
+/// itself, and puts the setting back.
+#[test]
+fn a_server_that_no_longer_keeps_every_secret_ends_the_service_with_exit_code_1() {
+    let Some(server) = server() else { return };
+    let Some(mut rearranged) = Rearranged::with(&[]) else {
+        return;
+    };
+    let url = server.url();
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &url)]);
+    let secret = blob(512);
+    let id = create(&service, "", &secret);
+    // The service asks behind its first ping as well, which is under way
+    // about now. A moment later that is done, and what follows shows the
+    // question behind a connection that is made anew. (Asked a moment too
+    // early, the service finds the server changed at once, and the test
+    // passes all the same.)
+    thread::sleep(Duration::from_secs(1));
+
+    rearranged.set("maxmemory-policy", "allkeys-lru");
+    // The connection that the service has kept since its last operation.
+    let closed: i64 =
+        rearranged
+            .administrator
+            .tell(&["CLIENT", "KILL", "USER", &server.user, "SKIPME", "yes"]);
+    assert_eq!(closed, 1);
+    // Nobody tells the service to stop. Its next ping finds the connection
+    // gone, the one after that has a new one, and behind that the server
+    // is asked.
+    let (code, log, stderr) = service.ended();
+    assert_eq!(code, Some(1));
+    assert_eq!(stderr, MAINTENANCE_ENDED);
+    // Said once. (A question that was on its way when the connection was
+    // closed has a line of its own, of another kind.)
+    let found: Vec<&Value> = log
+        .iter()
+        .filter(|line| line["op"] == "check" && line["kind"] == "unfit")
+        .collect();
+    assert_eq!(found.len(), 1, "{:?}", events(&log));
+    assert_eq!(found[0]["event"], "store_error");
+    assert_eq!(found[0]["level"], "ERROR");
+    assert_eq!(events(&log).last(), Some(&"shutdown_complete"));
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server]);
+
+    // A new start says why, with exit code 2.
+    assert_eq!(refused_at_start(&url, &[&server]), EVICTS);
+
+    // With its setting back, the server is one to start with again, and
+    // the secret is where it was.
+    drop(rearranged);
+    let _as_it_is = as_it_is();
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &url)]);
+    assert!(reveal(&service, &id).body == secret);
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+}
+
+/// A server that refuses the service while it runs: here the password of
+/// its user is changed, and its connection is closed, so that it has to
+/// log in again and cannot. The service cannot mend that by itself. So the
+/// next request is told that the store is not available, the log says why,
+/// and the process ends by itself with exit code 1. The process that a
+/// supervisor starts in its place then says what is wrong, as a mistake in
+/// the settings.
+///
+/// The user is made for this test and removed by it.
+#[test]
+fn a_server_that_refuses_the_service_while_it_runs_ends_it_with_exit_code_1() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let Some(mut user) = User::like_the_applications(&server, "") else {
+        return;
+    };
+    let url = user.login.url();
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &url)]);
+    let secret = blob(512);
+    let id = create(&service, "", &secret);
+    assert!(reveal(&service, &id).body == secret);
+
+    // Another password for the user, and the end of its connection. The
+    // server may close that a moment after it has said so.
+    let name = user.login.user.clone();
+    let another = format!(">{}", random_hex(32));
+    user.administrator
+        .tell::<()>(&["ACL", "SETUSER", &name, "resetpass", &another]);
+    hang_up_on(&mut user.administrator, &name);
+
+    // The next request finds no connection, or a login that is refused.
+    let unknown = "00112233445566778899aabbccddeeff";
+    let refused = reveal(&service, unknown);
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.body, br#"{"error":"unavailable"}"#);
+
+    // Nobody tells the service to stop.
+    let (code, log, stderr) = service.ended();
+    assert_eq!(code, Some(1));
+    assert_eq!(stderr, MAINTENANCE_ENDED);
+    let logged = events(&log);
+    assert_eq!(logged.last(), Some(&"shutdown_complete"));
+    assert_eq!(
+        logged
+            .iter()
+            .filter(|event| **event == "shutdown_started")
+            .count(),
+        1
+    );
+    let refusals: Vec<&Value> = log
+        .iter()
+        .filter(|line| line["event"] == "store_error" && line["kind"] == "auth")
+        .collect();
+    assert!(!refusals.is_empty(), "{logged:?}");
+    for refusal in refusals {
+        assert_eq!(refusal["level"], "ERROR");
+    }
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server, &user.login]);
+
+    // A new start says why, with exit code 2.
+    let reason = refused_at_start(&url, &[&server, &user.login]);
+    assert_eq!(reason, REFUSED_AT_CONNECT);
 }

@@ -6,6 +6,8 @@
 // one main instance with the per-client limits switched off, and short-lived instances with
 // small limits for the checks that need them. Each gets a clean environment and a port that the
 // system picks, and everything it writes to standard output and standard error is collected.
+// All of them keep their secrets in memory: the Redis backend is tested by the Rust tests
+// (tests/store_contract.rs, tests/cli.rs), against a real server.
 // With E2E_ORIGIN the test talks to the instance that already runs at that origin. It then runs
 // sections B to F only and says what it skips: the rest needs the server's output or settings.
 //
@@ -235,6 +237,7 @@ const CONTENT_TYPES = {
 // spelled out so that the check cannot pass because nothing was written.
 const EVENTS_OF_A_RUN = [
   'startup',
+  'store_warning',
   'request',
   'secret_created',
   'secret_revealed',
@@ -246,7 +249,7 @@ const EVENTS_OF_A_RUN = [
   'shutdown_complete',
 ];
 // Events that mean the service itself was in trouble. None may occur.
-const EVENTS_OF_TROUBLE = ['panic', 'store_error', 'store_down', 'accept_error', 'tls_reload_failed'];
+const EVENTS_OF_TROUBLE = ['panic', 'store_error', 'store_unanswered', 'store_down', 'accept_error', 'tls_reload_failed'];
 // Every event of the plan ("Logging and observability"). The name of an event is printed in
 // a message only if it is one of these: the service wrote it, and could have written anything.
 const EVENTS_OF_THE_PLAN = new Set([
@@ -3681,6 +3684,14 @@ function linesAreEvents(output) {
       `${name} wrote ${loads} tls_loaded lines: one for its start and one for each of its ${renewals} renewals make ${1 + renewals}`,
     );
   }
+  // An instance of this test keeps its secrets in its own memory, and says once, when it has
+  // started, that a restart loses them: after its startup line, and after the tls_loaded line
+  // where it has one. The store has nothing else to warn of here.
+  const warnings = instance.lines.filter((line) => line.json.event === 'store_warning');
+  check(
+    warnings.length === 1 && events[ownTls === null ? 1 : 2] === 'store_warning' && warnings[0].json.reason === 'lost_on_restart',
+    `${name} did not say exactly once, right after it had started, that its store loses its secrets with a restart (store_warning, lost_on_restart)`,
+  );
   for (const event of EVENTS_OF_TROUBLE) check(!events.includes(event), `${name} logged ${event}`);
   // This test paces itself below the log's budget. A suppressed line would make the
   // comparison of answers and log lines, and the search for canaries, say less than they claim.
@@ -3771,6 +3782,9 @@ function knownLogLines(routes, settings) {
       reveal_miss: [{}, { item: tag }],
       secret_deleted: [{ item: tag }, {}],
       rate_limited: [{ limit: oneOf('upload', 'reveal') }, { client: address }],
+      // What the store of an instance has to say when the instance starts. The instances of
+      // this test keep their secrets in memory, and that store has this one thing to say.
+      store_warning: [{ reason: oneOf('lost_on_restart') }, {}],
       store_full: [{}, {}],
       client_ip_unresolved: [{}, {}],
       shutdown_started: [{}, {}],

@@ -124,7 +124,7 @@ impl Fingerprint {
 }
 
 /// Why the bytes of a file are not to be had.
-enum Unread {
+pub(crate) enum Unread {
     /// It is no regular file, or it cannot be opened or read.
     Unreadable,
     /// It holds more than [`MAX_FILE_BYTES`].
@@ -142,7 +142,7 @@ enum Unread {
 ///
 /// Of an I/O error nothing is kept but that there was one: its text names
 /// the path, and what else it says is the system's wording.
-fn read(path: &Path) -> Result<Vec<u8>, Unread> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, Unread> {
     // `metadata` follows links, so a link to a file is that file.
     if !fs::metadata(path).is_ok_and(|named| named.is_file()) {
         return Err(Unread::Unreadable);

@@ -3818,7 +3818,7 @@ async fn an_upload_that_never_finishes_times_out_and_is_refunded() {
         ("ST_UPLOAD_BYTES_PER_HOUR", "10485760"),
         ("ST_MAX_INFLIGHT_BYTES", "20971520"),
     ]);
-    // With the default settings a request has 15 s, an upload 30 s more,
+    // With the default settings a request has 20 s, an upload 30 s more,
     // and its body the time it takes at 64 KiB/s: 16 s for 1 MiB.
     let (feed, body, asked) = pipe();
     feed.send(Bytes::from(blob(1000))).unwrap();
@@ -3827,7 +3827,7 @@ async fn an_upload_that_never_finishes_times_out_and_is_refunded() {
         .send(piped_create(CLIENT, "", 1_048_576, body))
         .await;
     reply.assert_error(408, "timeout");
-    assert_eq!(started.elapsed(), Duration::from_secs(15 + 30 + 16));
+    assert_eq!(started.elapsed(), Duration::from_secs(20 + 30 + 16));
     assert_eq!(asked.bytes(), 1000);
     drop(feed);
 
@@ -3838,7 +3838,7 @@ async fn an_upload_that_never_finishes_times_out_and_is_refunded() {
         .send(piped_create(CLIENT, "", 10_485_760, body))
         .await;
     reply.assert_error(408, "timeout");
-    assert_eq!(started.elapsed(), Duration::from_secs(15 + 30 + 160));
+    assert_eq!(started.elapsed(), Duration::from_secs(20 + 30 + 160));
     drop(feed);
 
     // Neither of them was stored, so neither was charged, and neither still
@@ -3865,7 +3865,7 @@ async fn a_request_that_is_no_upload_has_the_request_deadline() {
             .unwrap();
         let started = Instant::now();
         service.send(request).await.assert_error(408, "timeout");
-        assert_eq!(started.elapsed(), Duration::from_secs(15));
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
         drop(feed);
     }
     // An upload that is refused is read away within the deadline that its
@@ -3876,7 +3876,7 @@ async fn a_request_that_is_no_upload_has_the_request_deadline() {
         .send(piped_create(CLIENT, "?ttl=1", 1_048_576, body))
         .await;
     reply.assert_error(408, "timeout");
-    assert_eq!(started.elapsed(), Duration::from_secs(15 + 30 + 16));
+    assert_eq!(started.elapsed(), Duration::from_secs(20 + 30 + 16));
     drop(feed);
     // Nothing above touched the item.
     assert_eq!(service.reveal(&id).await.status, StatusCode::OK);
@@ -3890,8 +3890,8 @@ async fn a_slow_upload_within_its_deadline_is_stored() {
     let (feed, body, asked) = pipe();
     let sent = blob(1_048_576);
     let response = service.start(piped_create(CLIENT, "", sent.len(), body));
-    // A piece a second for half a minute: twice as long as a request that
-    // is no upload may take, and half of what this one may.
+    // A piece a second for half a minute: longer than a request that is no
+    // upload may take, and less than half of what this one may.
     for piece in sent.chunks(sent.len() / 30 + 1) {
         feed.send(Bytes::copy_from_slice(piece)).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;

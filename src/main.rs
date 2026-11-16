@@ -26,8 +26,11 @@ use secrets_transfer::{
     config::{Config, ConfigError, Key, process_environment},
     listeners,
     server::{self, ClientCap, Limits, TlsConfig},
-    store::{MemoryStore, Store},
-    telemetry,
+    store::{
+        RedisStore, Refusal, Store, Unfit,
+        redis::{Failure, START_UP_WAIT},
+    },
+    telemetry::{self, StoreErrorKind, StoreWarning},
     tls::{self, Reloader},
 };
 use tokio::{
@@ -173,24 +176,37 @@ type Tls = (Reloader, TlsConfig);
 /// The settings from the config file, if one is named, and the environment,
 /// and with them the certificate and key that they name, if they name any.
 /// The service and `check` both get them here, so that `check` passes
-/// exactly what the service would start with.
+/// exactly what the service would start with, as far as that can be told
+/// without a word to the server of `ST_REDIS_URL`: nothing is connected to
+/// here.
 ///
 /// A certificate or key that does not load is an error of the settings like
 /// every other. Whether TLS is served is decided here and nowhere else:
 /// there is TLS exactly if the settings name a certificate, and then it is
 /// the one that was loaded here.
+///
+/// So are a Redis URL that the client library does not take and a file of
+/// authorities for it that holds none. The store itself is made later, by
+/// the service alone, which then reads that file once more.
 fn load(file: Option<&Path>) -> Result<(Config, Option<Tls>), Vec<ConfigError>> {
     let config = Config::from_file(file, process_environment())?;
-    // TEMPORARY: phase 5 deletes this line with the function it calls.
-    config.refuse_unbuilt()?;
-    let tls = match &config.tls {
-        Some(files) => {
-            let loaded = tls::load(files).map_err(|failure| vec![ConfigError::tls(failure)])?;
-            Some(Reloader::new(files.clone(), loaded))
+    let mut errors = Vec::new();
+    let tls = match config.tls.as_ref().map(|files| (files, tls::load(files))) {
+        Some((files, Ok(loaded))) => Some(Reloader::new(files.clone(), loaded)),
+        Some((_, Err(failure))) => {
+            errors.push(ConfigError::tls(failure));
+            None
         }
         None => None,
     };
-    Ok((config, tls))
+    if let Some(Err(unusable)) = config.redis.as_ref().map(RedisStore::verify) {
+        errors.push(ConfigError::store(Refusal::Settings(unusable)));
+    }
+    if errors.is_empty() {
+        Ok((config, tls))
+    } else {
+        Err(errors)
+    }
 }
 
 /// What `check` says of a panic, and all that it says of one.
@@ -251,13 +267,36 @@ fn check_with(load: impl FnOnce() -> Result<(Config, Option<Tls>), Vec<ConfigErr
 
 const NO_SIGNAL_HANDLERS: &str = "cannot start: the signal handlers could not be installed";
 
-/// How long the end of the process waits for work that the runtime cannot
-/// drop: a thread that is still reading the certificate files. A file
-/// system that hangs must not keep a service from ending. With this time
-/// on top of the twenty seconds for its requests, a service is still
-/// inside the thirty seconds that systemd and the Compose file give it to
-/// stop.
-const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the end of the process waits for the store operations of
+/// requests that are still in progress. Each of them runs in a task of its
+/// own, which goes on when its request is gone, and which writes the line
+/// that says what it did to a secret. A task that is cut with the runtime
+/// writes none.
+///
+/// The time is fixed. It does not follow the timeout of a store operation,
+/// which grows with `ST_MAX_SECRET_BYTES` to thirty seconds: however a
+/// service is set up, its end has to fit into the thirty seconds that
+/// systemd and the Compose file give it to stop.
+///
+/// Only operations that were begun before the wait are waited for. From its
+/// first moment on no other is begun (`AppState::refuse_store_tasks`): a
+/// request that outlasted the time its listener gave it is still running
+/// then, and a take that it began now would be cut with its command on its
+/// way.
+///
+/// What is lost when the wait runs out is the log line of an operation that
+/// was begun in time and that the store took longer than this to answer, or
+/// to give a turn. One that was sent may have been carried out all the
+/// same, and one that was still waiting for its turn was never sent.
+const STORE_TASKS_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the end of the process then waits for work that the runtime
+/// cannot drop: a thread that is still reading the certificate files, or
+/// looking up the name of the store's server. A file system or a resolver
+/// that hangs must not keep a service from ending. With this time and
+/// [`STORE_TASKS_GRACE`] on top of the twenty seconds for its requests, a
+/// service is still inside the thirty seconds that it has to stop in.
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// A task that runs for as long as the service serves. None of them ends
 /// while it works, so the end of one is a fault, whether it returned or
@@ -270,8 +309,15 @@ enum Task {
     RedirectListener,
     /// The accept loop of `ST_METRICS_LISTEN`.
     MetricsListener,
-    /// The housekeeping of the store: without it nothing drops expired
-    /// items any more.
+    /// What the store does besides answering. For the memory backend that
+    /// is its housekeeping: without it nothing drops expired items any
+    /// more. The Redis backend watches over its server here, and ends the
+    /// task itself when this process cannot go on with its store: the
+    /// server has refused the login or a command that the service cannot
+    /// do without, what answers at its address is no such server, or the
+    /// server is no longer set up to keep every secret. The process that
+    /// is started in the place of this one says which, when it checks the
+    /// server.
     Maintenance,
     /// What keeps the certificate in step with its files.
     Reloader,
@@ -296,7 +342,11 @@ impl Task {
             Task::Listener => "stopped: the listener of ST_LISTEN has ended",
             Task::RedirectListener => "stopped: the listener of ST_HTTP_REDIRECT_LISTEN has ended",
             Task::MetricsListener => "stopped: the listener of ST_METRICS_LISTEN has ended",
-            Task::Maintenance => "stopped: the store's maintenance task has ended",
+            Task::Maintenance => {
+                "stopped: the store's maintenance task has ended: the server of ST_REDIS_URL \
+                 refuses this service, is no such server or no longer keeps every secret (a \
+                 new start says which), or the task itself has failed"
+            }
             Task::Reloader => "stopped: the task that reloads the certificate has ended",
             Task::Hangup => "stopped: the task that takes SIGHUP has ended",
         }
@@ -437,26 +487,183 @@ fn run(file: Option<&Path>) -> ExitCode {
             return ExitCode::from(REFUSED);
         }
     };
-    let store = Store::Memory(MemoryStore::new(config.memory_max_bytes));
-    let state = AppState::new(config.clone(), store);
     let served = runtime.block_on(async {
+        // The store first, with every check that a server has to pass. The
+        // service listens on nothing while that lasts, and takes no signal
+        // but SIGHUP yet: a SIGTERM during the wait for a server that is
+        // not there ends the process on the spot, as it should.
+        //
+        // That is the kernel's doing, and the kernel does it for every
+        // process but one: the first of a container. A signal that such a
+        // process has no handler for is dropped, and a container that is
+        // told to stop while its service waits for a server would be
+        // killed half a minute later. So there, and only there, the
+        // handlers are installed before the wait.
+        let mut asked_early: Option<Work> = if is_init() {
+            Some(Box::pin(stop_signal()?))
+        } else {
+            None
+        };
+        let opening = Store::open(&config);
+        let Some(opened) = unless_asked_to_stop(asked_early.as_mut(), opening).await else {
+            return Ok(None);
+        };
+        let (store, warnings) = opened?;
+        let state = AppState::new(config.clone(), store);
         // Before any listener exists: see `stop_signal`.
-        let asked = stop_signal()?;
+        let asked: Work = match asked_early {
+            Some(asked) => asked,
+            None => Box::pin(stop_signal()?),
+        };
         let listening = Listeners::bind(&config).await?;
         let background = background(&state, tls, hangup);
-        let stop = serve_until_stopped(&config, &state, listening, asked, background).await;
-        Ok::<Stop, String>(stop)
+        let serving = serve_until_stopped(&config, &state, listening, asked, background, &warnings);
+        let stop = serving.await;
+        Ok::<_, NotStarted>(Some((state, stop)))
     });
     match served {
-        Ok(stop) => conclude(runtime, &state, stop),
-        Err(reason) => failed(&reason),
+        Ok(Some((state, stop))) => conclude(runtime, &state, stop),
+        // Asked to stop before it had started: it has served nobody and
+        // written nothing, and it ends as one that was asked to.
+        Ok(None) => {
+            runtime.shutdown_background();
+            ExitCode::SUCCESS
+        }
+        Err(not_started) => {
+            // Nobody was served, so there is nothing to wait for: not for a
+            // thread either that is still looking up the name of a server.
+            runtime.shutdown_background();
+            not_started.end()
+        }
+    }
+}
+
+/// Whether this process is the first of its container (or of its host). The
+/// kernel treats that one process unlike every other: a signal that it has
+/// installed no handler for is not delivered to it at all.
+fn is_init() -> bool {
+    std::process::id() == 1
+}
+
+/// Waits for `starting`, which is a service that starts. `None` if `asked`
+/// ends first: the service was asked to stop before it had started, and
+/// what it was starting is dropped where it stands. Without `asked` there
+/// is nothing but the start to wait for.
+async fn unless_asked_to_stop<T>(
+    asked: Option<&mut Work>,
+    starting: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(asked) = asked else {
+        return Some(starting.await);
+    };
+    tokio::select! {
+        // Looked at first: a service that is asked to stop in the moment
+        // in which it has started does not go on to serve.
+        biased;
+        () = asked => None,
+        started = starting => Some(started),
+    }
+}
+
+/// Why a service did not get as far as serving.
+#[derive(Debug, PartialEq, Eq)]
+enum NotStarted {
+    /// The store that the settings name is refused, which is an error of
+    /// the settings like those that [`load`] finds.
+    Refused(ConfigError),
+    /// Something failed at run time: the line that says what.
+    Failed(String),
+}
+
+impl NotStarted {
+    /// The exit code of such a service. A supervisor starts a service again
+    /// that ended with 1, and leaves one alone that ended with 2: the same
+    /// settings would only be refused again.
+    const fn code(&self) -> u8 {
+        match self {
+            NotStarted::Refused(_) => REFUSED,
+            NotStarted::Failed(_) => 1,
+        }
+    }
+
+    /// How such a service ends: it says why, in the log if its settings
+    /// are refused and on stderr otherwise, and exits with its code.
+    fn end(self) -> ExitCode {
+        let code = self.code();
+        match self {
+            NotStarted::Refused(error) => error.log(),
+            NotStarted::Failed(line) => complain(&line),
+        }
+        ExitCode::from(code)
+    }
+}
+
+/// A listener that cannot be bound, and the signal handlers that cannot be
+/// installed: each comes as the line that says so.
+impl From<String> for NotStarted {
+    fn from(line: String) -> Self {
+        NotStarted::Failed(line)
+    }
+}
+
+impl From<Unfit> for NotStarted {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::Refused(refusal) => NotStarted::Refused(ConfigError::store(refusal)),
+            Unfit::Failed(failure) => NotStarted::Failed(store_failed(failure)),
+        }
+    }
+}
+
+/// The line that says how the server of `ST_REDIS_URL` failed the service
+/// when it started. It names the setting, the step and the kind of the
+/// failure, each in fixed words, and nothing of the server.
+fn store_failed(failure: Failure) -> String {
+    match failure {
+        // A server that is there, and that answers with an error which is
+        // no refusal: none of what keeps a server from being reached is the
+        // reason then.
+        Failure::Absent(StoreErrorKind::Server) => format!(
+            "cannot start: the server of ST_REDIS_URL was not ready for {} seconds: it is still \
+             loading its data, it has no place left for another client (maxclients), or it \
+             answers with another error that is no refusal (last failure: server)",
+            START_UP_WAIT.as_secs()
+        ),
+        Failure::Absent(kind) => format!(
+            "cannot start: the server of ST_REDIS_URL did not answer for {} seconds: it is not \
+             there or cannot be reached, its certificate is not accepted, or it is still \
+             loading its data (last failure: {})",
+            START_UP_WAIT.as_secs(),
+            kind.label()
+        ),
+        Failure::At(step, kind) => format!(
+            "cannot start: the server of ST_REDIS_URL failed the check at start-up ({}): {}",
+            step.name(),
+            kind.label()
+        ),
+        Failure::Wrong(step) => format!(
+            "cannot start: the server of ST_REDIS_URL did not answer the check at start-up \
+             ({}) as a store does",
+            step.name()
+        ),
     }
 }
 
 /// The end of a service that has stopped serving for the reason `stop`:
-/// the end of its runtime, the last line of its log, what it says on
-/// stderr if it lost a task, and its exit code.
+/// the end of its store operations and of its runtime, the last line of its
+/// log, what it says on stderr if it lost a task, and its exit code.
 fn conclude(runtime: tokio::runtime::Runtime, state: &AppState, stop: Stop) -> ExitCode {
+    // The listeners are closed, and their requests are done or have had
+    // their time. What may still be in progress is a store operation that
+    // one of them began: it is waited for here, so that its line is in the
+    // log, for as long as `STORE_TASKS_GRACE` allows. No other is begun
+    // from here on, by a request that is still running: it could only be
+    // cut.
+    state.refuse_store_tasks();
+    runtime.block_on(async {
+        // An error is the wait that has run out.
+        let _ = tokio::time::timeout(STORE_TASKS_GRACE, state.store_tasks_done()).await;
+    });
     // A request that outlasted the drain is cut here, with the runtime, and
     // says so in its own log line. After that nothing is left that could
     // store another item, so the count in the last line is final.
@@ -482,7 +689,9 @@ fn conclude(runtime: tokio::runtime::Runtime, state: &AppState, stop: Stop) -> E
 /// until the future is polled, instead of being answered with the default
 /// action, which is to die on the spot. They are not installed earlier
 /// than that: while the settings and the certificate are still being read,
-/// dying on the spot is the right answer.
+/// and while the store is checked, dying on the spot is the right answer.
+/// The one process that the kernel does not let die so is the first of a
+/// container, and `run` says what is done for it.
 fn stop_signal() -> Result<impl Future<Output = ()>, String> {
     let (Ok(mut terminate), Ok(mut interrupt)) = (
         signal(SignalKind::terminate()),
@@ -612,19 +821,26 @@ fn cannot_listen(setting: Key, kind: io::ErrorKind) -> String {
 ///
 /// `asked` ends when the service is asked to stop. Every accept loop and
 /// everything in `background` runs as a task of its own and is watched:
-/// when one of them ends, the service stops as well.
+/// when one of them ends, the service stops as well. `warnings` is what
+/// the store had to say when it was opened.
 async fn serve_until_stopped(
     config: &Config,
     state: &Arc<AppState>,
     listening: Listeners,
     asked: impl Future<Output = ()>,
     background: Background,
+    warnings: &[StoreWarning],
 ) -> Stop {
     telemetry::startup(&listening.startup(config));
     let (tls, reloading) = background.tls.unzip();
     if tls.is_some() {
         telemetry::tls_loaded();
     }
+    // What the operator should know of the store that the service starts
+    // with. It comes after the line that says what is running, which is
+    // the first line of every log, and after the line that says that the
+    // certificate is in use.
+    warnings.iter().copied().for_each(telemetry::store_warning);
 
     // Turns true when shutdown begins. Every accept loop watches it, so
     // every listener closes at the same moment, and the twenty seconds
@@ -715,9 +931,17 @@ mod tests {
     use rustls::pki_types::PrivateKeyDer;
     use secrets_transfer::{
         limits::CONNECTIONS_PER_CLIENT,
+        store::{
+            MemoryStore,
+            redis::{Step, Unusable},
+        },
         types::{ReadCount, Reads, SecretId},
     };
-    use tokio::{io::AsyncReadExt as _, net::TcpStream, sync::oneshot};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+        sync::oneshot,
+    };
     use tower::ServiceExt as _;
 
     use super::*;
@@ -922,7 +1146,15 @@ mod tests {
                     Some("stopped: the listener of ST_METRICS_LISTEN has ended"),
                     1
                 ),
-                (Some("stopped: the store's maintenance task has ended"), 1),
+                (
+                    Some(
+                        "stopped: the store's maintenance task has ended: the server of \
+                         ST_REDIS_URL refuses this service, is no such server or no longer \
+                         keeps every secret (a new start says which), or the task itself has \
+                         failed"
+                    ),
+                    1
+                ),
                 (
                     Some("stopped: the task that reloads the certificate has ended"),
                     1
@@ -930,6 +1162,109 @@ mod tests {
                 (Some("stopped: the task that takes SIGHUP has ended"), 1),
             ]
         );
+    }
+
+    // ----- a store that the service does not start with -----
+
+    /// Everything that can keep a service from starting with the server of
+    /// its settings and that somebody has to change first.
+    const EVERY_REFUSAL: [Refusal; 14] = [
+        Refusal::Settings(Unusable::CaUnreadable),
+        Refusal::Settings(Unusable::CaTooLarge),
+        Refusal::Settings(Unusable::CaMalformed),
+        Refusal::Settings(Unusable::NoCertificate),
+        Refusal::Settings(Unusable::CaInvalid),
+        Refusal::Settings(Unusable::Url),
+        Refusal::Denied(Step::Connect),
+        Refusal::Denied(Step::Limit),
+        Refusal::Denied(Step::Put),
+        Refusal::Denied(Step::Take),
+        Refusal::Denied(Step::Delete),
+        Refusal::NoLimit,
+        Refusal::Evicts,
+        Refusal::LimitUnknown,
+    ];
+
+    /// A server that is refused as it is set up ends the service with exit
+    /// code 2, like every other error of the settings: a supervisor that
+    /// started the service again would only see it end the same way. A
+    /// server that failed ends it with 1, and the supervisor tries again.
+    #[test]
+    fn a_store_that_is_refused_ends_the_service_with_2_and_one_that_failed_with_1() {
+        for refusal in EVERY_REFUSAL {
+            let not_started = NotStarted::from(Unfit::Refused(refusal));
+            assert_eq!(
+                not_started,
+                NotStarted::Refused(ConfigError::store(refusal))
+            );
+            assert_eq!(not_started.code(), 2, "{refusal:?}");
+        }
+        let failures = [
+            Failure::Absent(StoreErrorKind::Connection),
+            Failure::At(Step::Connect, StoreErrorKind::Internal),
+            Failure::At(Step::Limit, StoreErrorKind::Timeout),
+            Failure::At(Step::Take, StoreErrorKind::Server),
+            Failure::Wrong(Step::Take),
+        ];
+        for failure in failures {
+            let not_started = NotStarted::from(Unfit::Failed(failure));
+            assert_eq!(not_started, NotStarted::Failed(store_failed(failure)));
+            assert_eq!(not_started.code(), 1, "{failure:?}");
+        }
+        // And so does a listener that cannot be bound.
+        let line = cannot_listen(Key::Listen, io::ErrorKind::AddrInUse);
+        assert_eq!(NotStarted::from(line.clone()), NotStarted::Failed(line));
+    }
+
+    /// What a service says on stderr of a server that failed it at its
+    /// start: the setting, the step and the kind of the failure. A server
+    /// that was there all the while, and answered with an error that is no
+    /// refusal, has a sentence of its own: nothing of what keeps a server
+    /// from being reached is the reason then.
+    #[test]
+    fn a_store_that_failed_the_start_is_named_by_its_setting_its_step_and_its_failure() {
+        assert_eq!(START_UP_WAIT, Duration::from_secs(30));
+        assert_eq!(
+            store_failed(Failure::Absent(StoreErrorKind::Connection)),
+            "cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: it is not \
+             there or cannot be reached, its certificate is not accepted, or it is still \
+             loading its data (last failure: connection)"
+        );
+        assert_eq!(
+            store_failed(Failure::Absent(StoreErrorKind::Timeout)),
+            "cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: it is not \
+             there or cannot be reached, its certificate is not accepted, or it is still \
+             loading its data (last failure: timeout)"
+        );
+        assert_eq!(
+            store_failed(Failure::Absent(StoreErrorKind::Server)),
+            "cannot start: the server of ST_REDIS_URL was not ready for 30 seconds: it is still \
+             loading its data, it has no place left for another client (maxclients), or it \
+             answers with another error that is no refusal (last failure: server)"
+        );
+        let steps = [
+            (Step::Connect, "connect"),
+            (Step::Limit, "INFO memory"),
+            (Step::Put, "probe put"),
+            (Step::Take, "probe take"),
+            (Step::Delete, "probe delete"),
+        ];
+        for (step, name) in steps {
+            assert_eq!(
+                store_failed(Failure::At(step, StoreErrorKind::Timeout)),
+                format!(
+                    "cannot start: the server of ST_REDIS_URL failed the check at start-up \
+                     ({name}): timeout"
+                )
+            );
+            assert_eq!(
+                store_failed(Failure::Wrong(step)),
+                format!(
+                    "cannot start: the server of ST_REDIS_URL did not answer the check at \
+                     start-up ({name}) as a store does"
+                )
+            );
+        }
     }
 
     // ----- the service, from its listeners to its exit code -----
@@ -1019,7 +1354,7 @@ mod tests {
                     _ => background.tls = Some((certificate(), ending(how))),
                 }
                 let serving =
-                    serve_until_stopped(&config, &state, listening, pending(), background);
+                    serve_until_stopped(&config, &state, listening, pending(), background, &[]);
                 let stop = tokio::time::timeout(PATIENCE, serving)
                     .await
                     .expect("the service stops when one of its tasks has ended");
@@ -1058,7 +1393,7 @@ mod tests {
             hangups: Box::pin(pending()),
             tls: None,
         };
-        let serving = serve_until_stopped(&config, &state, listening, asked, background);
+        let serving = serve_until_stopped(&config, &state, listening, asked, background, &[]);
         let watching = async {
             // The store holds the buffer of an expired item until something
             // drops the item. Nothing does here but the sweeper.
@@ -1248,7 +1583,7 @@ mod tests {
             hangups: Box::pin(pending()),
             tls: None,
         };
-        let serving = serve_until_stopped(&config, &state, listening, asked, background);
+        let serving = serve_until_stopped(&config, &state, listening, asked, background, &[]);
 
         // What the application answers to a health check that the proxy
         // passes on for `client`.
@@ -1357,15 +1692,17 @@ mod tests {
     /// and with a thread that is stuck, as one is that reads a certificate
     /// file from a file system which does not answer.
     ///
-    /// The thread does not keep the service from ending. It is given five
-    /// seconds and is then left behind. Those five fit into what is left of
-    /// the thirty seconds that systemd and the Compose file give a service
-    /// to stop in, once its requests have had their twenty. And the service
-    /// ends as one that did not stop by choice: with the line on stderr
-    /// that says which task it lost, and with exit code 1.
+    /// The thread does not keep the service from ending. It is given three
+    /// seconds and is then left behind. Those three fit into what is left
+    /// of the thirty seconds that systemd and the Compose file give a
+    /// service to stop in, once its requests have had their twenty and the
+    /// store operations that outlast them their five, whatever the settings
+    /// are. And the service ends as one that did not stop by choice: with
+    /// the line on stderr that says which task it lost, and with exit
+    /// code 1.
     ///
     /// The end is made in a process of its own (see [`alone`]), and what
-    /// that process wrote to stderr is read here. This test takes the five
+    /// that process wrote to stderr is read here. This test takes the three
     /// seconds that it is about.
     #[test]
     fn a_service_that_lost_a_task_ends_with_its_line_and_exit_code_1_despite_a_stuck_thread() {
@@ -1373,9 +1710,23 @@ mod tests {
             "a_service_that_lost_a_task_ends_with_its_line_and_exit_code_1_despite_a_stuck_thread";
         let Some((_, stderr)) = alone(name) else {
             let (config, state) = instance(&[]);
-            let for_the_requests = Limits::from_config(&config).drain;
-            assert_eq!(for_the_requests, Duration::from_secs(20));
-            assert!(for_the_requests + RUNTIME_SHUTDOWN_GRACE < Duration::from_secs(30));
+            // The three waits of a shutdown, one after the other, with the
+            // settings that make a store operation take longest as well.
+            let largest = [
+                ("ST_MAX_SECRET_BYTES", "104857600"),
+                ("ST_MAX_INFLIGHT_BYTES", "209715200"),
+            ];
+            let (slowest, _) = instance(&largest);
+            assert_eq!(slowest.store_timeout(), Duration::from_secs(30));
+            for config in [&config, &slowest] {
+                let for_the_requests = Limits::from_config(config).drain;
+                assert_eq!(for_the_requests, Duration::from_secs(20));
+                assert_eq!(STORE_TASKS_GRACE, Duration::from_secs(5));
+                assert_eq!(RUNTIME_SHUTDOWN_GRACE, Duration::from_secs(3));
+                let longest = for_the_requests + STORE_TASKS_GRACE + RUNTIME_SHUTDOWN_GRACE;
+                assert_eq!(longest, Duration::from_secs(28));
+                assert!(longest < Duration::from_secs(30));
+            }
 
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -1417,6 +1768,248 @@ mod tests {
         };
         // All that the process said: which task its service had lost.
         assert_eq!(stderr, "stopped: the task that takes SIGHUP has ended\n");
+    }
+
+    // ----- the end of a service, and the store operations of its requests -----
+
+    /// A service at the moment at which its listeners have closed, with a
+    /// store operation of a request still in progress: a reveal whose
+    /// client has gone away, on a store whose server has taken the command
+    /// and has not answered it. The server is this function's own. It
+    /// answers when it is told to, with what a take finds where no item is,
+    /// and never if it is not told.
+    ///
+    /// The settings give a store operation thirty seconds, the most that
+    /// any settings give it.
+    fn with_a_store_operation_in_progress()
+    -> (tokio::runtime::Runtime, Arc<AppState>, oneshot::Sender<()>) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (state, answer) = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}", listener.local_addr().unwrap());
+            let (taken, was_taken) = oneshot::channel::<()>();
+            let (answer, answer_now) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                // A connection without a login is greeted with a `PING`,
+                // and nothing else is sent on it before that is answered.
+                let mut greeting = [0_u8; 14];
+                connection.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(&greeting, b"*1\r\n$4\r\nPING\r\n");
+                connection.write_all(b"+PONG\r\n").await.unwrap();
+                // The command is whole when its last word is: the key,
+                // which is 68 characters and the end of a line.
+                let mut received = Vec::new();
+                let whole = |received: &[u8]| {
+                    let key = received.windows(5).position(|word| word == b"$68\r\n");
+                    key.is_some_and(|at| received.len() >= at + 5 + 68 + 2)
+                };
+                while !whole(&received) {
+                    let mut chunk = [0_u8; 4096];
+                    let len = connection.read(&mut chunk).await.unwrap();
+                    assert_ne!(len, 0, "the store hung up");
+                    received.extend_from_slice(&chunk[..len]);
+                }
+                assert!(received.starts_with(b"*4\r\n$4\r\nEVAL\r\n"));
+                taken.send(()).unwrap();
+                if answer_now.await.is_ok() {
+                    connection.write_all(b"$-1\r\n").await.unwrap();
+                }
+                // The connection stays open for as long as the runtime is
+                // there.
+                pending::<()>().await;
+            });
+
+            let settings = [
+                ("ST_LISTEN", "127.0.0.1:0"),
+                ("ST_REDIS_URL", url.as_str()),
+                ("ST_MAX_SECRET_BYTES", "104857600"),
+                ("ST_MAX_INFLIGHT_BYTES", "209715200"),
+            ];
+            let config = Config::load(None, settings).unwrap();
+            assert_eq!(config.store_timeout(), Duration::from_secs(30));
+            let redis = config.redis.as_ref().unwrap();
+            let store = RedisStore::new(redis, config.store_timeout()).unwrap();
+            let state = AppState::new(config, Store::Redis(store));
+
+            let peer: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/secrets/reveal")
+                .extension(ConnectInfo(peer))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"000102030405060708090a0b0c0d0e0f"}"#))
+                .unwrap();
+            let revealing = tokio::spawn(app::router(Arc::clone(&state)).oneshot(request));
+            tokio::time::timeout(PATIENCE, was_taken)
+                .await
+                .expect("the take reaches the server")
+                .unwrap();
+            // The client goes away, and its request with it. The store
+            // operation is a task of its own, and goes on.
+            revealing.abort();
+            assert!(revealing.await.unwrap_err().is_cancelled());
+            (state, answer)
+        });
+        (runtime, state, answer)
+    }
+
+    /// Makes the end of such a service on a thread of its own, and hands
+    /// back where its exit code and the time it took will arrive.
+    fn concluding(
+        runtime: tokio::runtime::Runtime,
+        state: Arc<AppState>,
+    ) -> mpsc::Receiver<(String, Duration)> {
+        let (ended, has_ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let code = conclude(runtime, &state, Stop::Requested);
+            // An exit code shows what it is only to `Debug`.
+            let _ = ended.send((format!("{code:?}"), started.elapsed()));
+        });
+        has_ended
+    }
+
+    /// The end of a service waits for a store operation of a request that
+    /// is still in progress. The task of such an operation writes the line
+    /// that says what became of a secret, and a task that is cut with the
+    /// runtime writes none: a read would then be used up without a trace.
+    #[test]
+    fn the_end_of_a_service_waits_for_a_store_operation_that_is_in_progress() {
+        let (runtime, state, answer) = with_a_store_operation_in_progress();
+        let has_ended = concluding(runtime, state);
+        // Nothing can be waited for here but the end that must not come,
+        // so the test looks after a moment.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            has_ended.try_recv().is_err(),
+            "the service ended with a store operation in progress"
+        );
+        answer.send(()).unwrap();
+        let (code, took) = has_ended
+            .recv_timeout(PATIENCE)
+            .expect("the service ends when the operation has");
+        // It ended because the operation had ended, and not because the
+        // time for it was over.
+        assert!(took < STORE_TASKS_GRACE, "{took:?}");
+        assert_eq!(code, format!("{:?}", ExitCode::SUCCESS));
+    }
+
+    /// And it waits five seconds for that, whatever the settings are: here
+    /// they give the operation itself thirty seconds for its answer, which
+    /// is more than the whole process has to stop in.
+    ///
+    /// This test takes the five seconds that it is about.
+    #[test]
+    fn the_end_of_a_service_waits_five_seconds_for_a_store_operation_and_no_longer() {
+        let (runtime, state, _never_answered) = with_a_store_operation_in_progress();
+        let has_ended = concluding(runtime, state);
+        let (code, took) = has_ended
+            .recv_timeout(PATIENCE)
+            .expect("the service ends although the operation has not");
+        assert!(took >= STORE_TASKS_GRACE, "{took:?}");
+        // Well before the operation would have been given up by itself.
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        // The service was asked to stop, and has: that an operation was
+        // left behind does not make its end a failure.
+        assert_eq!(code, format!("{:?}", ExitCode::SUCCESS));
+    }
+
+    /// And from its first moment on, the end of a service lets no further
+    /// store operation begin: a request that outlasted the time its
+    /// listener gave it is still running then, and what it asks of the
+    /// store now could only be cut. It is told that the store is not
+    /// available.
+    #[test]
+    fn the_end_of_a_service_lets_no_further_store_operation_begin() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_, state) = instance(&[]);
+        let reveal = || {
+            let peer: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/secrets/reveal")
+                .extension(ConnectInfo(peer))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"000102030405060708090a0b0c0d0e0f"}"#))
+                .unwrap();
+            app::router(Arc::clone(&state)).oneshot(request)
+        };
+        // While the service runs, the store is asked: there is no such item.
+        let asked = runtime.block_on(reveal()).unwrap();
+        assert_eq!(asked.status(), StatusCode::NOT_FOUND);
+
+        // A request that is still running when the service ends, on a
+        // runtime of its own, as the service's is gone with its end.
+        let has_ended = concluding(runtime, Arc::clone(&state));
+        let (code, _) = has_ended
+            .recv_timeout(PATIENCE)
+            .expect("the service ends: nothing is in progress");
+        assert_eq!(code, format!("{:?}", ExitCode::SUCCESS));
+        let late = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = late.block_on(reveal()).unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // ----- a service that is asked to stop before it has started -----
+
+    /// What is asked for with a SIGTERM, as a future that the test ends.
+    fn asked_when(told: oneshot::Receiver<()>) -> Work {
+        Box::pin(async move {
+            let _ = told.await;
+        })
+    }
+
+    /// A service that is the first process of its container takes its
+    /// signals itself while it starts, because the kernel delivers such a
+    /// process none that it has no handler for. One that is asked to stop
+    /// while it waits for its store does not go on to start: the wait is
+    /// dropped where it stands. One that is not asked starts as ever, and
+    /// so does every other process, which takes no signal while it starts.
+    #[tokio::test]
+    async fn a_service_that_is_asked_to_stop_while_it_starts_does_not_start() {
+        // Asked while the start is still waiting, as it is for a server
+        // that is not there.
+        let (tell, told) = oneshot::channel();
+        let mut asked = asked_when(told);
+        tell.send(()).unwrap();
+        let started = unless_asked_to_stop(Some(&mut asked), pending::<u8>());
+        let started = tokio::time::timeout(PATIENCE, started).await;
+        assert_eq!(started.expect("the start is given up at once"), None);
+
+        // Asked in the very moment in which the start is done: it stops.
+        let mut asked: Work = Box::pin(ready(()));
+        assert_eq!(unless_asked_to_stop(Some(&mut asked), ready(7)).await, None);
+
+        // Not asked: the service starts, and whoever asks later is heard
+        // by what then waits for it.
+        let (tell, told) = oneshot::channel();
+        let mut asked = asked_when(told);
+        assert_eq!(
+            unless_asked_to_stop(Some(&mut asked), ready(7)).await,
+            Some(7)
+        );
+        tell.send(()).unwrap();
+        tokio::time::timeout(PATIENCE, asked)
+            .await
+            .expect("what was asked after the start is still to be heard");
+
+        // No handler at all, as in every process that is not the first of
+        // its container: there is nothing but the start to wait for.
+        assert_eq!(unless_asked_to_stop(None, ready(7)).await, Some(7));
+        // The tests are no such process.
+        assert!(!is_init());
     }
 
     // ----- what belongs to the whole process -----

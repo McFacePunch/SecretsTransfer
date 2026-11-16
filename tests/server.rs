@@ -799,10 +799,10 @@ fn an_upload_whose_body_does_not_arrive_is_told_so_and_its_connection_is_closed(
         let instance = Instance::new(&[]);
         let idle = open_connections();
         let listening = listen(instance.router(), None, None, instance.limits()).await;
-        // 15 seconds for a request, 30 more for an upload, and one for 64 KiB
+        // 20 seconds for a request, 30 more for an upload, and one for 64 KiB
         // at the slowest speed that is served.
         let deadline = instance.config.upload_deadline(65_536);
-        assert_eq!(deadline, Duration::from_secs(46));
+        assert_eq!(deadline, Duration::from_secs(51));
 
         // The upload is admitted and asked for its body, of which a thousand
         // bytes come and no more.
@@ -1580,7 +1580,7 @@ fn a_read_whose_request_is_cut_off_is_still_used_and_is_logged_as_not_delivered(
         let instance = Instance::new(&[("ST_REVEALS_PER_MIN", "0")]);
         let idle = open_connections();
         // A connection has seven seconds here, and its request has the
-        // fifteen of the settings. The leap below is of eight: it ends the
+        // twenty of the settings. The leap below is of eight: it ends the
         // connection, and it does not end the request for as long as what an
         // attempt does before its leap takes less than the seven seconds
         // that the connection gives it, which is a thousand times what it

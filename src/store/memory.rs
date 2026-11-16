@@ -427,7 +427,8 @@ impl MemoryStore {
             // The one log line a store writes: nobody else can see this. It
             // is written after the lock is released, because a log line can
             // block on its output and the store must not wait with it.
-            telemetry::store_error(StoreOp::Take, StoreErrorKind::Corrupt);
+            let item = Some(key.item_tag());
+            telemetry::store_error(StoreOp::Take, StoreErrorKind::Corrupt, item);
             None
         })
     }
@@ -597,6 +598,8 @@ mod tests {
         assert_eq!(lines[0]["event"], "store_error");
         assert_eq!(lines[0]["op"], "take");
         assert_eq!(lines[0]["kind"], "corrupt");
+        // And it names the item, by the tag that the rest of its life has.
+        assert_eq!(lines[0]["item"], key(1).item_tag().to_string());
 
         // Destroyed, not kept for a later read: the buffer is released and
         // its charge returned. It did not expire, so it is not counted as that.

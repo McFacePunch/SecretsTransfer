@@ -5,7 +5,8 @@
 //! the search looks for every piece of it, of twelve characters, in every
 //! form that a formatter could have put it in: as it is, in another letter
 //! case, in hex, as the decimal numbers of its bytes, in base64 of either
-//! alphabet at any alignment, and broken up by punctuation.
+//! alphabet at any alignment, percent-encoded as a URL has it, and broken up
+//! by punctuation.
 //!
 //! The test files that share this are each a program of their own, and
 //! each takes from here what it needs. So what one of them does not use is
@@ -71,6 +72,22 @@ fn base64_at_any_alignment(bytes: &[u8], alphabet: &[u8; 64]) -> Vec<String> {
         .collect()
 }
 
+/// `bytes` as a URL spells them where they are a part of it: a letter, a
+/// digit and each of `-._~` as it is, and every other byte as a percent sign
+/// and two hex digits.
+pub fn percent_encoded(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                text.push(char::from(*byte));
+            }
+            _ => text.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    text
+}
+
 /// `text` in lower case, with everything taken out that is neither a letter
 /// nor a digit.
 ///
@@ -119,6 +136,16 @@ fn forms(hidden: &Hidden) -> Vec<(&'static str, String, Haystack)> {
         decimal(&hidden.bytes),
         Haystack::Squeezed,
     ));
+    // Text that stands in a URL is percent-encoded there, and may be copied
+    // from it as that: the password of a server is the case in point. For
+    // letters and digits alone that is the text as it is, and where nothing
+    // of it stays as it is, it is the hex: neither is looked for twice.
+    if let Ok(text) = std::str::from_utf8(&hidden.bytes) {
+        let encoded = squeezed(&percent_encoded(text.as_bytes()));
+        if forms.iter().all(|(_, known, _)| *known != encoded) {
+            forms.push(("percent-encoded", encoded, Haystack::Squeezed));
+        }
+    }
     for (name, alphabet) in [("in base64", STANDARD), ("in URL-safe base64", URL_SAFE)] {
         for text in base64_at_any_alignment(&hidden.bytes, alphabet) {
             forms.push((name, text, Haystack::AsWritten));

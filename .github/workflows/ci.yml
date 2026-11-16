@@ -68,9 +68,17 @@ jobs:
           node-version: 22
       # The same image, valkey.conf and ACL as the reference stack, with a
       # password made for this run, so the store tests run as the real user.
+      # Some of them also need a server that is set up wrongly (no memory
+      # limit, an ACL that lacks a command, a full store). They arrange that
+      # as a second user, an administrator that exists in this run only and
+      # that the service itself never logs in as.
       - name: Start Valkey
         run: |
           sh deploy/compose/init.sh
+          admin_password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::add-mask::$admin_password"
+          admin_hash=$(printf '%s' "$admin_password" | sha256sum | cut -d ' ' -f 1)
+          printf 'user st-test-admin on #%s ~* &* +@all\n' "$admin_hash" >> deploy/compose/secrets/users.acl
           image=$(awk '$1 == "image:" && $2 ~ /^valkey\// { print $2 }' deploy/compose/compose.yaml)
           docker run --detach --name valkey --publish 127.0.0.1:6379:6379 \
             --user valkey --read-only --tmpfs /data \
@@ -88,6 +96,7 @@ jobs:
           password=$(sed -n 's/^VALKEYCLI_AUTH=//p' deploy/compose/secrets/valkey.env)
           echo "::add-mask::$password"
           echo "TEST_REDIS_URL=redis://st-app:$password@127.0.0.1:6379" >> "$GITHUB_ENV"
+          echo "TEST_REDIS_ADMIN_URL=redis://st-test-admin:$admin_password@127.0.0.1:6379" >> "$GITHUB_ENV"
       - name: Rust tests (memory store and Valkey)
         run: cargo test --locked
       - name: JavaScript tests

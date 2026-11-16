@@ -28,23 +28,37 @@
 //! - no canary and no id of a stored secret is in any line: not as it is,
 //!   not in another letter case, not as hex, not as the decimal numbers of
 //!   its bytes, not as base64 in either alphabet at any alignment, not
-//!   broken up by punctuation, and not cut down to a piece of it.
+//!   percent-encoded, not broken up by punctuation, and not cut down to a
+//!   piece of it.
+//!
+//! A second run has a Redis or Valkey server for its store, the one that
+//! `TEST_REDIS_URL` names, and holds its log to the same three rules. What
+//! must stay out of it there is the URL of the server: the user name and the
+//! password above all, of the server as it is and of a login that the server
+//! refuses. That run has a process of its own, so that everything which the
+//! process writes to its standard error can be held to the third rule as
+//! well. Without the variable the run says in one line that it was skipped,
+//! and where `CI` is set that is a failure.
 
 mod hidden;
 
 use std::{
     collections::BTreeSet,
-    io,
+    io::{self, Write as _},
     net::SocketAddr,
     os::unix::fs::DirBuilderExt as _,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use aws_lc_rs::digest;
 use hidden::{
-    Hidden, PIECE, STANDARD, URL_SAFE, base64, decimal, found_in, hex, pem_body, squeezed, unhex,
+    Hidden, PIECE, STANDARD, URL_SAFE, base64, decimal, found_in, hex, pem_body, percent_encoded,
+    squeezed, unhex,
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use secrets_transfer::{
@@ -52,8 +66,8 @@ use secrets_transfer::{
     assets,
     config::{Config, ConfigError, MEMORY_ITEM_OVERHEAD, TlsFiles},
     server::{Limits, TlsConfig, serve},
-    store::{MemoryStore, Store},
-    telemetry::{self, LOG_KEYS},
+    store::{RedisStore, Store, Unfit},
+    telemetry::{self, LOG_KEYS, StoreWarning},
     tls::{self, Reloader},
 };
 use serde_json::{Map, Value};
@@ -185,8 +199,8 @@ fn the_search_finds_a_hidden_value_in_every_form() {
         found(&line(&hex(canary.as_bytes()).to_uppercase())),
         ["a header (in hex)"]
     );
-    let percent_encoded: String = canary.bytes().map(|byte| format!("%{byte:02X}")).collect();
-    assert_eq!(found(&line(&percent_encoded)), ["a header (in hex)"]);
+    let every_byte_encoded: String = canary.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    assert_eq!(found(&line(&every_byte_encoded)), ["a header (in hex)"]);
     // The way bytes are formatted for debugging: as numbers.
     assert_eq!(
         found(&line(&format!("{:?}", canary.as_bytes()))),
@@ -240,6 +254,48 @@ fn the_search_finds_a_hidden_value_in_every_form() {
     assert_eq!(found(&line(&format!("{bytes:02X?}"))), both);
     assert_eq!(decimal(&[0, 7, 42, 255]), "0742255");
     assert_eq!(squeezed("[De, AD]-%be:ef\n"), "deadbeef");
+
+    // What stands in a URL is percent-encoded there: a password with a
+    // character in it that a URL has another use for, above all. It is
+    // found as it is, and as a URL spells it, in either case of the hex.
+    assert_eq!(percent_encoded(b"Az09-._~"), "Az09-._~");
+    assert_eq!(
+        percent_encoded(b"a b@c:d/e?f#g%h"),
+        "a%20b%40c%3Ad%2Fe%3Ff%23g%25h"
+    );
+    assert_eq!(percent_encoded("\u{e9}\n".as_bytes()), "%C3%A9%0A");
+    let password = "p@ss:w/rd?of#a%server&more=+ok";
+    let hidden = [Hidden {
+        place: "a password".to_owned(),
+        bytes: password.as_bytes().to_vec(),
+    }];
+    let found = |text: &str| found_in(text, &hidden);
+    let encoded = percent_encoded(password.as_bytes());
+    assert_eq!(encoded, "p%40ss%3Aw%2Frd%3Fof%23a%25server%26more%3D%2Bok");
+    assert_eq!(found(&line(&encoded)), ["a password (percent-encoded)"]);
+    assert_eq!(
+        found(&line(&encoded.to_lowercase())),
+        ["a password (percent-encoded)"]
+    );
+    let in_a_url = format!("redis://the-user:{encoded}@valkey.internal:6379/0");
+    assert_eq!(found(&line(&in_a_url)), ["a password (percent-encoded)"]);
+    // A piece of it, from where it was cut off.
+    assert_eq!(
+        found(&line(&encoded[..20])),
+        ["a password (percent-encoded)"]
+    );
+    assert_eq!(found(&line(&encoded[..9])), [] as [&str; 0]);
+    // As it is, it is found as that. No piece of twelve letters and digits
+    // is the same in both spellings here, so each is found by its own.
+    assert_eq!(found(&line(password)), ["a password (as it is)"]);
+    assert_eq!(found(innocent), [] as [&str; 0]);
+    // Text of letters and digits is its own percent-encoding, and is not
+    // reported a second time for it. Nor is what is no text at all.
+    assert_eq!(
+        found_in(&line(&canary), &secrets.0),
+        ["a header (as it is)"]
+    );
+    assert!(std::str::from_utf8(&unhex(&id)).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -356,10 +412,21 @@ impl Instance {
     }
 
     /// An instance that serves with the certificate of `tls`, if that is one.
+    /// Its store is the memory store, opened as the service opens its
+    /// store, and with the warning of it that the service writes then.
     async fn start_with(settings: &[(&str, &str)], tls: Option<TlsConfig>) -> Self {
         let config = Config::load(None, settings.iter().copied()).unwrap();
+        let Ok((store, warnings)) = Store::open(&config).await else {
+            panic!("a memory store is there as soon as it is made");
+        };
+        assert_eq!(warnings, [StoreWarning::LostOnRestart]);
+        warnings.into_iter().for_each(telemetry::store_warning);
+        Self::serving(config, store, tls).await
+    }
+
+    /// An instance with these settings and this store.
+    async fn serving(config: Config, store: Store, tls: Option<TlsConfig>) -> Self {
         let limits = Limits::from_config(&config);
-        let store = Store::Memory(MemoryStore::new(config.memory_max_bytes));
         let state = AppState::new(config, store);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -583,7 +650,7 @@ fn blob(secrets: &mut Secrets, place: &str, len: usize) -> Vec<u8> {
 /// Every event that the run below has to cause, and no event besides them
 /// may be logged: a `panic`, a `store_error` or an `accept_error` would
 /// mean that something went wrong on the way.
-const EXPECTED_EVENTS: [&str; 12] = [
+const EXPECTED_EVENTS: [&str; 13] = [
     "startup",
     "config_error",
     "request",
@@ -593,6 +660,7 @@ const EXPECTED_EVENTS: [&str; 12] = [
     "secret_deleted",
     "rate_limited",
     "store_full",
+    "store_warning",
     "client_ip_unresolved",
     "tls_loaded",
     "tls_reload_failed",
@@ -1572,4 +1640,489 @@ async fn with_a_certificate(log: &Log, carrier: &Carrier, secrets: &mut Secrets)
 
     reloading.abort();
     instance.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The service with a server for its store
+// ---------------------------------------------------------------------------
+
+/// The variable that names the server of this run, as the user that the
+/// service logs in as. The name is outside the `ST_` namespace on purpose:
+/// a test run must not be able to pick up a setting of the service.
+const SERVER: &str = "TEST_REDIS_URL";
+
+/// Set in the process that the run with a server has to itself.
+const WITH_A_SERVER: &str = "SECRETS_TRANSFER_TEST_WITH_A_SERVER";
+
+/// Where the canary of a password stands that the server refuses.
+const REFUSED_PASSWORD: &str = "a password that the server refuses";
+
+/// The parts of `redis://[user[:password]@]host[:port]`, which is the form
+/// that the URL of the tests' server has to have: the run puts a front of
+/// its own before the server, and reads what passes through it.
+#[derive(Clone)]
+struct Login {
+    user: String,
+    password: String,
+    host: String,
+    port: u16,
+}
+
+impl Login {
+    /// Nothing here shows the URL when it does not have that form.
+    fn of(url: &str) -> Self {
+        let rest = url
+            .strip_prefix("redis://")
+            .expect("TEST_REDIS_URL has to begin with redis://");
+        let authority = rest.split('/').next().unwrap();
+        let (login, endpoint) = authority.rsplit_once('@').unwrap_or(("", authority));
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        let (host, port) = match endpoint.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => (host, port.parse().unwrap()),
+            _ => (endpoint, 6379),
+        };
+        Self {
+            user: user.to_owned(),
+            password: password.to_owned(),
+            host: host.to_owned(),
+            port,
+        }
+    }
+
+    /// The setting `ST_REDIS_URL` of a service that is this user, for the
+    /// server at `endpoint`.
+    fn at(&self, endpoint: &str) -> String {
+        if self.user.is_empty() && self.password.is_empty() {
+            format!("redis://{endpoint}")
+        } else {
+            format!("redis://{}:{}@{endpoint}", self.user, self.password)
+        }
+    }
+
+    fn url(&self) -> String {
+        self.at(&format!("{}:{}", self.host, self.port))
+    }
+}
+
+/// What `%41` and its like stand for in a URL.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = text.get(at + 1..at + 3);
+        match (
+            bytes[at],
+            hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+        ) {
+            (b'%', Some(byte)) => {
+                decoded.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Whether `text` holds `word` as a word of its own: with nothing before
+/// it and nothing behind it that could be a part of a name.
+fn holds_the_word(text: &str, word: &str) -> bool {
+    let of_a_name =
+        |character: char| character.is_ascii_alphanumeric() || "-_.".contains(character);
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let behind = text[at + word.len()..].chars().next();
+        !before.is_some_and(of_a_name) && !behind.is_some_and(of_a_name)
+    })
+}
+
+/// What of the tests' server must be in nothing that a process writes: the
+/// user name and the password of its URL, as they stand there and as the
+/// server is told them, and the password that the run has the server
+/// refuse.
+///
+/// What is long enough is looked for in every form that the shared search
+/// knows, piece by piece: those are the first of the two lists. A name of
+/// a few characters is in the second, and is looked for as a word of its
+/// own: a piece of it would be found in any text.
+fn of_the_server(server: &Login) -> (Vec<Hidden>, Vec<String>) {
+    let (mut long, mut short) = (Vec::new(), Vec::new());
+    let refused = Secrets::default().canary(REFUSED_PASSWORD);
+    let parts = [
+        ("the user name of the server's URL", server.user.clone()),
+        ("the password of the server's URL", server.password.clone()),
+        (REFUSED_PASSWORD, refused),
+    ];
+    for (place, part) in parts {
+        let mut forms = vec![part.clone(), percent_decoded(&part)];
+        forms.dedup();
+        for form in forms {
+            if squeezed(&form).len() >= PIECE {
+                long.push(Hidden {
+                    place: place.to_owned(),
+                    bytes: form.into_bytes(),
+                });
+            } else if !form.is_empty() {
+                short.push(form);
+            }
+        }
+    }
+    (long, short)
+}
+
+/// Fails if `text` gives anything of the server away. `stream` says what
+/// the text is, and nothing of the text is shown but what was found in it.
+#[track_caller]
+fn assert_names_no_server(stream: &str, text: &str, server: &Login) {
+    let (long, short) = of_the_server(server);
+    let leaked = found_in(text, &long);
+    assert!(leaked.is_empty(), "{stream} holds {leaked:?}");
+    for word in short {
+        assert!(
+            !holds_the_word(text, &word),
+            "{stream} holds a name of the server's URL as a word of its own"
+        );
+    }
+}
+
+/// A command as the store's connection carries its name: the question for
+/// the server's settings, and the take.
+const QUESTION: &[u8] = b"$6\r\nCONFIG\r\n";
+const TAKE: &[u8] = b"$4\r\nEVAL\r\n";
+
+/// Stands between a store and the tests' server and passes on every byte,
+/// but for the two things that it can be told to do to the connection, as
+/// a network does them: not to be there yet, and to lose it.
+struct Front {
+    address: SocketAddr,
+    /// Whether the server can be reached. While it cannot, whoever
+    /// connects is hung up on.
+    up: Arc<AtomicBool>,
+    accepting: JoinHandle<()>,
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+impl Front {
+    /// A front before `server`. With `loses`, it closes the connection on
+    /// which that command arrives, in the place of passing the command on.
+    async fn before(server: &Login, up: bool, loses: Option<&'static [u8]>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let up = Arc::new(AtomicBool::new(up));
+        let (host, port) = (server.host.trim_matches(['[', ']']).to_owned(), server.port);
+        let accepting = tokio::spawn({
+            let up = Arc::clone(&up);
+            async move {
+                while let Ok((store, _)) = listener.accept().await {
+                    if !up.load(Ordering::SeqCst) {
+                        // Dropped, which hangs up.
+                        continue;
+                    }
+                    let server = TcpStream::connect((host.as_str(), port))
+                        .await
+                        .expect("the tests' server should be there");
+                    tokio::spawn(Self::pass_on(store, server, loses));
+                }
+            }
+        });
+        Self {
+            address,
+            up,
+            accepting,
+        }
+    }
+
+    /// One connection of the store, for as long as both of its ends are
+    /// there. To return is to close both.
+    async fn pass_on(mut store: TcpStream, mut server: TcpStream, loses: Option<&'static [u8]>) {
+        let (mut asked, mut answered) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+        loop {
+            tokio::select! {
+                read = store.read(&mut asked) => {
+                    let Ok(len @ 1..) = read else { return };
+                    let said = &asked[..len];
+                    let lost = loses.is_some_and(|command| {
+                        said.windows(command.len()).any(|window| window == command)
+                    });
+                    if lost || server.write_all(said).await.is_err() {
+                        return;
+                    }
+                }
+                read = server.read(&mut answered) => {
+                    let Ok(len @ 1..) = read else { return };
+                    if store.write_all(&answered[..len]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn come_up(&self) {
+        self.up.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The settings of a service whose store is the server at `url`. A setting
+/// that is refused is reported by its name and a fixed reason, so this
+/// cannot show the URL.
+fn with_the_store_at(url: &str) -> Config {
+    Config::load(None, [("ST_REDIS_URL", url)]).expect("the settings of a test")
+}
+
+/// Every event that the run with a server has to cause, and no event
+/// besides them may be logged.
+const EXPECTED_WITH_A_SERVER: [&str; 12] = [
+    "startup",
+    "config_error",
+    "request",
+    "secret_created",
+    "secret_revealed",
+    "reveal_miss",
+    "secret_deleted",
+    "store_warning",
+    "store_error",
+    "store_unanswered",
+    "store_down",
+    "store_up",
+];
+
+/// The run with a server for the store. In the test run this starts a
+/// process that has nothing else to do, and reads what that process wrote
+/// to its two streams. In that process it is the run itself.
+#[test]
+fn nothing_of_the_url_of_its_server_reaches_the_log_or_standard_error() {
+    let Some(url) = std::env::var(SERVER).ok().filter(|url| !url.is_empty()) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{SERVER} is not set, and in CI the run that needs it must not be skipped"
+        );
+        // Not through the macros that print: the test harness keeps their
+        // output to itself for a test that passes, and this line is for
+        // whoever reads the run.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "log_hygiene: {SERVER} is not set, so the run that needs it was skipped"
+        );
+        return;
+    };
+    let server = Login::of(&url);
+    if std::env::var_os(WITH_A_SERVER).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(with_a_server(&server));
+        return;
+    }
+
+    let name = "nothing_of_the_url_of_its_server_reaches_the_log_or_standard_error";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(WITH_A_SERVER, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // First, so that a leak is reported as one and not printed as what a
+    // failed run had to say.
+    assert_names_no_server("standard error", &stderr, &server);
+    assert_names_no_server("standard output", &stdout, &server);
+    // "1 passed" shows that the process ran the test: a name that matches
+    // nothing runs nothing and still succeeds.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+}
+
+/// The service with a server for its store: a login that the server
+/// refuses, a server that is not there, a take whose connection is lost, a
+/// server that is lost and found again, and a server that works, from the
+/// checks at its start to the last read of a secret. The log is held to the three rules, with the
+/// user name and the password of the server among what must stay out.
+async fn with_a_server(server: &Login) {
+    let log = Log::of_the_process();
+    let mut secrets = Secrets::default();
+    let carrier = Carrier::new(&mut secrets);
+    let unknown = secrets.id_shaped_canary("an id that names nothing on the server");
+    let create = |secrets: &mut Secrets, place: &str| {
+        let content = blob(secrets, place, 1053);
+        (carrier.create("?reads=2", &content), content)
+    };
+
+    // ----- a login that the server refuses -----
+    let refused = Login {
+        password: secrets.canary(REFUSED_PASSWORD),
+        ..server.clone()
+    };
+    let config = with_the_store_at(&refused.url());
+    telemetry::startup(&config.startup(assets::manifest_sha256()));
+    // When the service starts, that is a mistake in the settings.
+    let Err(Unfit::Refused(refusal)) = Store::open(&config).await else {
+        panic!("the server took a password that is not the user's");
+    };
+    ConfigError::store(refusal).log();
+    let line = log.events("config_error").pop().unwrap();
+    assert_eq!(line["key"], "ST_REDIS_URL");
+    // While it runs, every request is told that the store is not there,
+    // and the store's maintenance ends, which is what ends the service.
+    let store = RedisStore::new(config.redis.as_ref().unwrap(), config.store_timeout()).unwrap();
+    let instance = Instance::serving(config, Store::Redis(store), None).await;
+    let (request, _) = create(&mut secrets, "a blob for a server that refuses the login");
+    for request in [request, carrier.reveal(&unknown), carrier.delete(&unknown)] {
+        let reply = instance.send(&request).await;
+        reply.assert_error(503, "unavailable");
+    }
+    tokio::time::timeout(PATIENCE, instance.state.store().run_maintenance())
+        .await
+        .expect("the maintenance of a store that is refused for good ends");
+    let refusals = log.events("store_error");
+    assert_eq!(refusals.len(), 3);
+    for (line, op) in refusals.iter().zip(["put", "take", "delete"]) {
+        assert_eq!(line["op"], op);
+        assert_eq!(line["kind"], "auth");
+        // Each names the item that it was about, by a tag that is no part
+        // of an id: the search below holds every line to that.
+        assert_eq!(line["item"].as_str().map(str::len), Some(12));
+    }
+    instance.stop().await;
+
+    // ----- a port that nothing listens on -----
+    // Port 0 is the one port that nothing can listen on, on any system.
+    let config = with_the_store_at(&server.at("127.0.0.1:0"));
+    let store = RedisStore::new(config.redis.as_ref().unwrap(), config.store_timeout()).unwrap();
+    let instance = Instance::serving(config, Store::Redis(store), None).await;
+    let reply = instance.send(&carrier.reveal(&unknown)).await;
+    reply.assert_error(503, "unavailable");
+    let line = log.events("store_error").pop().unwrap();
+    assert_eq!(line["op"], "take");
+    assert_eq!(line["kind"], "connection");
+    instance.stop().await;
+
+    // ----- a take whose connection is lost with the take on it -----
+    // Nothing says what became of it, and the line that says so names its
+    // item: it may be all that is ever known of a read.
+    let front = Front::before(server, true, Some(TAKE)).await;
+    let config = with_the_store_at(&server.at(&front.address.to_string()));
+    let store = RedisStore::new(config.redis.as_ref().unwrap(), config.store_timeout()).unwrap();
+    let instance = Instance::serving(config, Store::Redis(store), None).await;
+    let reply = instance.send(&carrier.reveal(&unknown)).await;
+    reply.assert_error(503, "unavailable");
+    let lines = log.events("store_unanswered");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["op"], "take");
+    assert_eq!(lines[0]["kind"], "connection");
+    assert_eq!(lines[0]["item"].as_str().map(str::len), Some(12));
+    instance.stop().await;
+
+    // ----- a server that is lost, and found again -----
+    let front = Front::before(server, false, None).await;
+    let config = with_the_store_at(&server.at(&front.address.to_string()));
+    let store = RedisStore::new(config.redis.as_ref().unwrap(), config.store_timeout()).unwrap();
+    let instance = Instance::serving(config, Store::Redis(store), None).await;
+    let monitoring = tokio::spawn({
+        let state = Arc::clone(&instance.state);
+        async move { state.store().run_maintenance().await }
+    });
+    // The second ping that fails, five seconds after the first.
+    let down = |log: &Log| !log.events("store_down").is_empty();
+    log.until("the store is down", down).await;
+    let reply = instance.send(&carrier.get("/readyz")).await;
+    reply.assert_error(503, "unavailable");
+    // The server is there again, and the first operation that succeeds
+    // says so.
+    front.come_up();
+    let found_again = async {
+        loop {
+            let reply = instance.send(&carrier.reveal(&unknown)).await;
+            if reply.status == 404 {
+                break;
+            }
+            reply.assert_error(503, "unavailable");
+        }
+    };
+    tokio::time::timeout(PATIENCE, found_again)
+        .await
+        .expect("the store is found again");
+    assert_eq!(log.events("store_up").len(), 1);
+    assert_eq!(instance.send(&carrier.get("/readyz")).await.status, 200);
+    assert!(!monitoring.is_finished());
+    monitoring.abort();
+    instance.stop().await;
+
+    // ----- a server that works -----
+    // It is opened as the service opens it, with every check. The front
+    // loses the one question that the service can do without, so that
+    // there is something to warn of on a server that gives no reason.
+    let front = Front::before(server, true, Some(QUESTION)).await;
+    let config = with_the_store_at(&server.at(&front.address.to_string()));
+    telemetry::startup(&config.startup(assets::manifest_sha256()));
+    let Ok((store, warnings)) = Store::open(&config).await else {
+        panic!("the tests' server should pass the checks of the service");
+    };
+    assert_eq!(warnings, [StoreWarning::PersistenceUnknown]);
+    warnings.into_iter().for_each(telemetry::store_warning);
+    let instance = Instance::serving(config, store, None).await;
+    assert_eq!(instance.send(&carrier.get("/readyz")).await.status, 200);
+
+    // A secret from its upload to its last read.
+    let (request, content) = create(&mut secrets, "a blob that the server holds and hands out");
+    let id = instance.send(&request).await.id();
+    secrets.id("the id of a secret that the server holds", &id);
+    for remaining in ["1", "0"] {
+        let revealed = instance.send(&carrier.reveal(&id)).await;
+        assert_eq!(revealed.status, 200);
+        assert!(revealed.body == content);
+        assert_eq!(revealed.header("x-reads-remaining"), Some(remaining));
+    }
+    let reply = instance.send(&carrier.reveal(&id)).await;
+    reply.assert_error(404, "not_found");
+    // And one that is destroyed.
+    let (request, _) = create(&mut secrets, "a blob that is destroyed on the server");
+    let id = instance.send(&request).await.id();
+    secrets.id("the id of a secret that is destroyed on the server", &id);
+    let reply = instance.send(&carrier.delete(&id)).await;
+    assert_eq!((reply.status, reply.body.len()), (204, 0));
+    instance.stop().await;
+
+    // What a store task logs comes after the answer that the test waited
+    // for, so the last of those lines may still be on its way.
+    let expected: BTreeSet<String> = EXPECTED_WITH_A_SERVER.map(str::to_owned).into();
+    let all_logged = |log: &Log| log.names().is_superset(&expected);
+    log.until("every expected event", all_logged).await;
+    let text = log.text();
+    let lines = lines_of(&text);
+
+    // Rule 1: every expected event was logged, and nothing else was.
+    let logged: BTreeSet<String> = lines.iter().map(|line| event_of(line).to_owned()).collect();
+    assert_eq!(logged, expected);
+    // Rule 2: every line is one flat JSON object with allow-listed fields.
+    for line in &lines {
+        for (key, value) in line {
+            assert!(LOG_KEYS.contains(&key.as_str()), "{key} is not allowed");
+            let plain = value.is_string() || value.is_number() || value.is_boolean();
+            assert!(plain, "{key} is not a plain value");
+        }
+        assert_eq!(line["target"], "secrets_transfer");
+    }
+    // Rule 3: no canary and no id is in any line, in any form, and nothing
+    // of the server's URL.
+    let leaked = found_in(&text, &secrets.0);
+    assert!(leaked.is_empty(), "the log holds {leaked:?}");
+    assert_names_no_server("the log", &text, server);
+    // What the search is given is what it finds: here in a line as the
+    // client library would have written it, had it been allowed to.
+    let given_away = format!("redis://{}:{}@valkey:6379", refused.user, refused.password);
+    assert!(!found_in(&given_away, &of_the_server(server).0).is_empty());
 }

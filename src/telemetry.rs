@@ -103,7 +103,7 @@ pub const LOG_KEYS: &[&str] = &[
     "hsts",
     "memory_ceiling_bytes",
     // config_error (`line` is shared with panic, `reason` with
-    // tls_reload_failed)
+    // tls_reload_failed and store_warning)
     "key",
     "line",
     "reason",
@@ -117,7 +117,8 @@ pub const LOG_KEYS: &[&str] = &[
     "bytes_in",
     "bytes_out",
     "client",
-    // secret_created, secret_revealed, reveal_miss, secret_deleted
+    // secret_created, secret_revealed, reveal_miss, secret_deleted (`item`
+    // is shared with store_error and store_unanswered)
     "item",
     "size",
     "ttl_secs",
@@ -126,7 +127,7 @@ pub const LOG_KEYS: &[&str] = &[
     "delivered",
     // rate_limited
     "limit",
-    // store_error
+    // store_error, store_unanswered
     "op",
     "kind",
     // log_suppressed
@@ -273,11 +274,17 @@ labelled! {
 }
 
 labelled! {
+    /// What was asked of the store: the three operations of the requests,
+    /// and the two questions of what watches over a server.
     pub enum StoreOp {
         Put => "put",
         Take => "take",
         Delete => "delete",
+        /// Whether the server is there.
         Ping => "ping",
+        /// Whether the server is still one that the service would start
+        /// with: asked again while the service runs.
+        Check => "check",
     }
 }
 
@@ -301,6 +308,40 @@ labelled! {
         Conflict => "conflict",
         /// The store task itself failed.
         Internal => "internal",
+        /// The server is no longer set up as a store of secrets has to be:
+        /// it has no memory limit, or it evicts what it holds.
+        Unfit => "unfit",
+    }
+}
+
+labelled! {
+    /// What the operator of a service should know of the store that it has
+    /// started with, and that does not keep it from starting: the `reason`
+    /// of `store_warning`. The memory backend always has the first. The
+    /// others are what the checks of a Redis or Valkey server can find when
+    /// the service starts (`store/redis.rs`).
+    pub enum StoreWarning {
+        /// The secrets are kept in this process: every one that is still
+        /// waiting is lost when the process ends.
+        LostOnRestart => "lost_on_restart",
+        /// The server has no room: until reads and expiries have made some,
+        /// every create is refused.
+        Full => "full",
+        /// The server writes what it holds to disk in a way that can bring
+        /// a secret back which was read already, when the server is
+        /// started again: it takes snapshots, or it keeps a log that is
+        /// not synced with every command.
+        PersistenceCanRestore => "persistence_can_restore",
+        /// Whether the server does that could not be found out: its ACL
+        /// does not allow `CONFIG GET`, or the question got no answer.
+        PersistenceUnknown => "persistence_unknown",
+        /// The connection to the server is not encrypted, and the server is
+        /// not on this host: `redis://` to what is no loopback address.
+        Plaintext => "plaintext",
+        /// The server has replicas, or is one, or does not say: a replica
+        /// that takes its place may not have been told yet of a read, and
+        /// hands the secret out once more.
+        Replication => "replication",
     }
 }
 
@@ -849,12 +890,44 @@ pub fn store_full() {
     budgeted(Volume::Store, || emit!(WARN, "store_full"));
 }
 
-/// A store operation failed.
-pub fn store_error(op: StoreOp, kind: StoreErrorKind) {
+/// A store operation failed, and was not carried out. `item` is the secret
+/// that an operation of a request was about; a question of what watches
+/// over the server is about none.
+pub fn store_error(op: StoreOp, kind: StoreErrorKind, item: Option<ItemTag>) {
     METRICS.store_errors.add(op as usize, kind as usize, 1);
     budgeted(Volume::Store, || {
-        emit!(ERROR, "store_error", op = op.label(), kind = kind.label());
+        emit!(
+            ERROR,
+            "store_error",
+            op = op.label(),
+            kind = kind.label(),
+            item = item.map(field::display),
+        );
     });
+}
+
+/// A store operation of a request was sent to the store, and what became of
+/// it is not known: no answer came that says. It may have been carried out.
+/// For a take that is a read which may be used up, and this line is then
+/// the only trace of it, so it is never suppressed. That cannot flood the
+/// log: the store sends one operation at a time, and each of these lines
+/// stands for one that was lost on its way.
+pub fn store_unanswered(op: StoreOp, kind: StoreErrorKind, item: ItemTag) {
+    METRICS.store_errors.add(op as usize, kind as usize, 1);
+    emit!(
+        ERROR,
+        "store_unanswered",
+        op = op.label(),
+        kind = kind.label(),
+        item = field::display(item),
+    );
+}
+
+/// What an operator should know of the store that the service has started
+/// with. Written once for each such thing, after the `startup` line, and
+/// never again while the service runs.
+pub fn store_warning(reason: StoreWarning) {
+    emit!(WARN, "store_warning", reason = reason.label());
 }
 
 /// A certificate and key were loaded and are now being served. Written
@@ -1718,7 +1791,7 @@ mod tests {
     /// The plan's event list, in the order the next test emits them, each
     /// with every field it can carry besides `timestamp`, `level`, `target`
     /// and `event`.
-    const EVENTS: [(&str, &[&str]); 20] = [
+    const EVENTS: [(&str, &[&str]); 22] = [
         (
             "startup",
             &[
@@ -1778,7 +1851,9 @@ mod tests {
         ("store_down", &[]),
         ("store_up", &[]),
         ("store_full", &[]),
-        ("store_error", &["op", "kind"]),
+        ("store_error", &["op", "kind", "item"]),
+        ("store_unanswered", &["op", "kind", "item"]),
+        ("store_warning", &["reason"]),
         ("tls_loaded", &[]),
         ("tls_reload_failed", &["reason"]),
         ("accept_error", &[]),
@@ -1808,7 +1883,9 @@ mod tests {
             store_down();
             store_up();
             store_full();
-            store_error(StoreOp::Take, StoreErrorKind::Timeout);
+            store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
+            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
+            store_warning(StoreWarning::Full);
             tls_loaded();
             tls_reload_failed(TlsFailure::KeyMismatch);
             accept_error();
@@ -1819,8 +1896,8 @@ mod tests {
             panic_under_our_hook();
         });
         assert_eq!(names(&lines), event_names());
-        assert_eq!(lines[16]["lines"], 7);
-        assert_eq!(lines[18]["items_dropped"], 4);
+        assert_eq!(lines[18]["lines"], 7);
+        assert_eq!(lines[20]["items_dropped"], 4);
 
         let mut seen = BTreeSet::new();
         for (line, (event, fields)) in lines.iter().zip(EVENTS) {
@@ -1966,6 +2043,7 @@ mod tests {
         "Route",
         "StoreErrorKind",
         "StoreOp",
+        "StoreWarning",
         "TlsFailure",
         // Opaque tokens, a read count, and what a configuration error is
         // made of: the setting and one of a fixed set of sentences.
@@ -2129,7 +2207,9 @@ mod tests {
             store_down();
             store_up();
             store_full();
-            store_error(StoreOp::Put, StoreErrorKind::Connection);
+            store_error(StoreOp::Put, StoreErrorKind::Connection, None);
+            store_unanswered(StoreOp::Delete, StoreErrorKind::Connection, item());
+            store_warning(StoreWarning::Plaintext);
             tls_reload_failed(TlsFailure::CertUnreadable);
             client_ip_unresolved();
             log_suppressed(1);
@@ -2154,6 +2234,8 @@ mod tests {
                 ("store_up", "INFO"),
                 ("store_full", "WARN"),
                 ("store_error", "ERROR"),
+                ("store_unanswered", "ERROR"),
+                ("store_warning", "WARN"),
                 ("tls_reload_failed", "ERROR"),
                 ("client_ip_unresolved", "WARN"),
                 ("log_suppressed", "WARN"),
@@ -2453,7 +2535,7 @@ mod tests {
         let lines = captured(u32::MAX, || {
             for op in StoreOp::ALL {
                 for kind in StoreErrorKind::ALL {
-                    store_error(*op, *kind);
+                    store_error(*op, *kind, None);
                 }
             }
         });
@@ -2461,11 +2543,76 @@ mod tests {
             .iter()
             .map(|line| (line["op"].as_str().unwrap(), line["kind"].as_str().unwrap()))
             .collect();
-        assert_eq!(labels.len(), 32);
+        assert_eq!(labels.len(), 45);
         assert_eq!(labels[0], ("put", "timeout"));
-        assert_eq!(labels[31], ("ping", "internal"));
+        assert_eq!(labels[35], ("ping", "unfit"));
+        assert_eq!(labels[44], ("check", "unfit"));
         let distinct: BTreeSet<_> = labels.iter().collect();
-        assert_eq!(distinct.len(), 32);
+        assert_eq!(distinct.len(), 45);
+        // The words are what an operator searches the log for and what the
+        // documentation lists, so they are written out here a second time.
+        let ops: Vec<&str> = StoreOp::ALL.iter().map(|op| op.label()).collect();
+        assert_eq!(ops, ["put", "take", "delete", "ping", "check"]);
+        let kinds: Vec<&str> = StoreErrorKind::ALL
+            .iter()
+            .map(|kind| kind.label())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "timeout",
+                "connection",
+                "server",
+                "protocol",
+                "auth",
+                "corrupt",
+                "conflict",
+                "internal",
+                "unfit",
+            ]
+        );
+    }
+
+    /// A store operation that failed names the secret that it was about,
+    /// where it was about one: without the tag, nobody could say of which
+    /// secret a read was refused. And one whose outcome is not known has a
+    /// line of its own, because it may have used a read up.
+    #[test]
+    fn a_failed_store_operation_names_its_item() {
+        let lines = captured(u32::MAX, || {
+            store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
+            store_error(StoreOp::Ping, StoreErrorKind::Timeout, None);
+            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
+        });
+        let fields: Vec<Json> = lines.into_iter().map(without_timestamp).collect();
+        assert_eq!(
+            fields,
+            [
+                json!({
+                    "level": "ERROR",
+                    "event": "store_error",
+                    "op": "take",
+                    "kind": "server",
+                    "item": "afd7f3e19279",
+                    "target": "secrets_transfer",
+                }),
+                json!({
+                    "level": "ERROR",
+                    "event": "store_error",
+                    "op": "ping",
+                    "kind": "timeout",
+                    "target": "secrets_transfer",
+                }),
+                json!({
+                    "level": "ERROR",
+                    "event": "store_unanswered",
+                    "op": "take",
+                    "kind": "timeout",
+                    "item": "afd7f3e19279",
+                    "target": "secrets_transfer",
+                }),
+            ]
+        );
     }
 
     /// The reasons are what an operator searches the log for and what the
@@ -2505,6 +2652,41 @@ mod tests {
                 "level": "ERROR",
                 "event": "tls_reload_failed",
                 "reason": "key_mismatch",
+                "target": "secrets_transfer",
+            })
+        );
+    }
+
+    /// What the service says of the store that it starts with, written out
+    /// here a second time for the same reason.
+    #[test]
+    fn a_store_warning_says_what_in_one_of_six_fixed_words() {
+        let mut lines = captured(u32::MAX, || {
+            StoreWarning::ALL.iter().copied().for_each(store_warning);
+        });
+        let reasons: Vec<&str> = lines
+            .iter()
+            .map(|line| line["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "lost_on_restart",
+                "full",
+                "persistence_can_restore",
+                "persistence_unknown",
+                "plaintext",
+                "replication",
+            ]
+        );
+        // A warning: neither a line that an operator may overlook, nor one
+        // that says the service is in trouble.
+        assert_eq!(
+            without_timestamp(lines.remove(0)),
+            json!({
+                "level": "WARN",
+                "event": "store_warning",
+                "reason": "lost_on_restart",
                 "target": "secrets_transfer",
             })
         );
@@ -2678,13 +2860,24 @@ mod tests {
             request(&sample_request());
         }
         // The failing store is still heard, up to its own budget.
-        store_error(StoreOp::Take, StoreErrorKind::Timeout);
+        store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
         store_full();
-        store_error(StoreOp::Put, StoreErrorKind::Connection);
+        store_error(StoreOp::Put, StoreErrorKind::Connection, Some(item()));
         store_full();
+        // An operation whose outcome is not known is heard whatever the
+        // budgets have left: its line may be the one trace of a read.
+        store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
+        store_unanswered(StoreOp::Take, StoreErrorKind::Connection, item());
         assert_eq!(
             names(&buffer.lines()),
-            ["request", "request", "store_error", "store_full"]
+            [
+                "request",
+                "request",
+                "store_error",
+                "store_full",
+                "store_unanswered",
+                "store_unanswered"
+            ]
         );
 
         // Each budget reports its own drops when its next line is written.
@@ -2693,11 +2886,11 @@ mod tests {
         request(&sample_request());
         let lines = buffer.lines();
         assert_eq!(
-            names(&lines)[4..],
+            names(&lines)[6..],
             ["log_suppressed", "store_full", "log_suppressed", "request"]
         );
-        assert_eq!(lines[4]["lines"], 2);
-        assert_eq!(lines[6]["lines"], 48);
+        assert_eq!(lines[6]["lines"], 2);
+        assert_eq!(lines[8]["lines"], 48);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2717,7 +2910,9 @@ mod tests {
         store_down();
         store_up();
         store_full();
-        store_error(StoreOp::Take, StoreErrorKind::Timeout);
+        store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
+        store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
+        store_warning(StoreWarning::Full);
         tls_loaded();
         tls_reload_failed(TlsFailure::KeyMismatch);
         accept_error();
@@ -2737,6 +2932,8 @@ mod tests {
                 "secret_deleted",
                 "store_down",
                 "store_up",
+                "store_unanswered",
+                "store_warning",
                 "tls_loaded",
                 "tls_reload_failed",
                 "accept_error",
@@ -2749,7 +2946,7 @@ mod tests {
         );
         // Three traffic lines and two store lines were dropped. Shutdown
         // accounts for all five, since no later line will.
-        assert_eq!(lines[12]["lines"], 5);
+        assert_eq!(lines[14]["lines"], 5);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2958,8 +3155,18 @@ mod tests {
         );
         assert_eq!(moved(store_full), series(&[("store_full_total", "1")]));
         assert_eq!(
-            moved(|| store_error(StoreOp::Ping, StoreErrorKind::Auth)),
+            moved(|| store_error(StoreOp::Ping, StoreErrorKind::Auth, None)),
             series(&[("store_errors_total{op=\"ping\",kind=\"auth\"}", "1")])
+        );
+        // An operation whose outcome is not known is a failed operation of
+        // its kind like any other, for whoever counts them.
+        assert_eq!(
+            moved(|| store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item())),
+            series(&[("store_errors_total{op=\"take\",kind=\"timeout\"}", "1")])
+        );
+        assert_eq!(
+            moved(|| store_error(StoreOp::Check, StoreErrorKind::Unfit, None)),
+            series(&[("store_errors_total{op=\"check\",kind=\"unfit\"}", "1")])
         );
         assert_eq!(
             moved(|| tls_reload_failed(TlsFailure::KeyMismatch)),
@@ -3008,6 +3215,7 @@ mod tests {
         let lines_only = || {
             startup(&sample_startup());
             errors.iter().for_each(ConfigError::log);
+            StoreWarning::ALL.iter().copied().for_each(store_warning);
             tls_loaded();
             accept_error();
             shutdown_started();
@@ -3128,6 +3336,9 @@ mod tests {
         metrics
             .store_errors
             .add(StoreOp::Put as usize, StoreErrorKind::Internal as usize, 1);
+        metrics
+            .store_errors
+            .add(StoreOp::Check as usize, StoreErrorKind::Unfit as usize, 3);
         metrics.store_full.store(6, Relaxed);
         metrics.rate_limited.add(Flow::Upload as usize, 7);
         metrics.rate_limited.add(Flow::Reveal as usize, 8);
@@ -3352,6 +3563,7 @@ secrets_transfer_store_errors_total{op="put",kind="auth"} 0
 secrets_transfer_store_errors_total{op="put",kind="corrupt"} 0
 secrets_transfer_store_errors_total{op="put",kind="conflict"} 0
 secrets_transfer_store_errors_total{op="put",kind="internal"} 1
+secrets_transfer_store_errors_total{op="put",kind="unfit"} 0
 secrets_transfer_store_errors_total{op="take",kind="timeout"} 5
 secrets_transfer_store_errors_total{op="take",kind="connection"} 0
 secrets_transfer_store_errors_total{op="take",kind="server"} 0
@@ -3360,6 +3572,7 @@ secrets_transfer_store_errors_total{op="take",kind="auth"} 0
 secrets_transfer_store_errors_total{op="take",kind="corrupt"} 0
 secrets_transfer_store_errors_total{op="take",kind="conflict"} 0
 secrets_transfer_store_errors_total{op="take",kind="internal"} 0
+secrets_transfer_store_errors_total{op="take",kind="unfit"} 0
 secrets_transfer_store_errors_total{op="delete",kind="timeout"} 0
 secrets_transfer_store_errors_total{op="delete",kind="connection"} 0
 secrets_transfer_store_errors_total{op="delete",kind="server"} 0
@@ -3368,6 +3581,7 @@ secrets_transfer_store_errors_total{op="delete",kind="auth"} 0
 secrets_transfer_store_errors_total{op="delete",kind="corrupt"} 0
 secrets_transfer_store_errors_total{op="delete",kind="conflict"} 0
 secrets_transfer_store_errors_total{op="delete",kind="internal"} 0
+secrets_transfer_store_errors_total{op="delete",kind="unfit"} 0
 secrets_transfer_store_errors_total{op="ping",kind="timeout"} 0
 secrets_transfer_store_errors_total{op="ping",kind="connection"} 2
 secrets_transfer_store_errors_total{op="ping",kind="server"} 0
@@ -3376,6 +3590,16 @@ secrets_transfer_store_errors_total{op="ping",kind="auth"} 0
 secrets_transfer_store_errors_total{op="ping",kind="corrupt"} 0
 secrets_transfer_store_errors_total{op="ping",kind="conflict"} 0
 secrets_transfer_store_errors_total{op="ping",kind="internal"} 0
+secrets_transfer_store_errors_total{op="ping",kind="unfit"} 0
+secrets_transfer_store_errors_total{op="check",kind="timeout"} 0
+secrets_transfer_store_errors_total{op="check",kind="connection"} 0
+secrets_transfer_store_errors_total{op="check",kind="server"} 0
+secrets_transfer_store_errors_total{op="check",kind="protocol"} 0
+secrets_transfer_store_errors_total{op="check",kind="auth"} 0
+secrets_transfer_store_errors_total{op="check",kind="corrupt"} 0
+secrets_transfer_store_errors_total{op="check",kind="conflict"} 0
+secrets_transfer_store_errors_total{op="check",kind="internal"} 0
+secrets_transfer_store_errors_total{op="check",kind="unfit"} 3
 # HELP secrets_transfer_store_full_total Creates refused because the store was full.
 # TYPE secrets_transfer_store_full_total counter
 secrets_transfer_store_full_total 6

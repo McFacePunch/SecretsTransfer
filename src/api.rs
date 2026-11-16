@@ -705,30 +705,65 @@ impl Drop for Receipt {
 /// its end all the same. What it did to a secret is on record whoever is
 /// left to hear of it: see [`Receipt`]. A read that the store has counted
 /// is therefore always logged, even when nobody received it.
-async fn in_task<T, W, F>(op: StoreOp, work: W) -> Result<T, ApiError>
+///
+/// The one thing that could still cut the task short is the end of the
+/// process. So the task is counted for as long as it exists, and a service
+/// that shuts down waits for the count to reach zero before it ends its
+/// runtime (`AppState::store_tasks_done`). Once it waits, no further task is
+/// begun: the request is told that the store is not available, and nothing
+/// is asked of the store for it.
+async fn in_task<T, W, F>(
+    state: Arc<AppState>,
+    op: StoreOp,
+    item: ItemTag,
+    work: W,
+) -> Result<T, ApiError>
 where
     T: Send + 'static,
-    W: FnOnce(oneshot::Sender<Result<T, ApiError>>) -> F,
+    W: FnOnce(Arc<AppState>, oneshot::Sender<Result<T, ApiError>>) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
     let (answer, answered) = oneshot::channel();
-    tokio::spawn(work(answer));
+    let Some(counted) = state.store_task() else {
+        return Err(ErrorCode::Unavailable.into());
+    };
+    let work = work(state, answer);
+    tokio::spawn(async move {
+        // Declared before the work is awaited, and so given up after all
+        // of it is gone, whether the work ended, panicked or was dropped
+        // with the runtime. Whoever waits for the count then has every line
+        // that the work writes in the log: also that of a receipt which
+        // found nobody left to take it.
+        let _counted = counted;
+        work.await;
+    });
     answered.await.unwrap_or_else(|_| {
-        // The task ended without a word: it panicked.
-        telemetry::store_error(op, StoreErrorKind::Internal);
+        // The task ended without a word: it panicked, and nothing says how
+        // far the operation had come by then.
+        telemetry::store_unanswered(op, StoreErrorKind::Internal, item);
         Err(ErrorCode::Internal.into())
     })
 }
 
-/// One call of the store, bounded by the store timeout, with its failure
-/// logged and turned into the answer for the client. Nothing is ever tried
-/// again: a write that is repeated is how a secret that was read comes back.
+/// One call of the store for the item `item`, with its failure logged and
+/// turned into the answer for the client. Nothing is ever tried again: a
+/// write that is repeated is how a secret that was read comes back.
+///
+/// The line of a failure names the item. Where the operation was sent and
+/// nothing says what became of it, the line is one that is never suppressed
+/// (`store_unanswered`): a take may then have used up a read that nobody was
+/// handed, and this line is all that is ever known of it.
+///
+/// The call is given the time that an operation has in all: for its turn,
+/// and for itself (`Config::store_wait`). A store keeps to that by itself,
+/// and this bound is for one that does not.
 async fn call<T>(
     state: &AppState,
     op: StoreOp,
+    item: ItemTag,
     operation: impl Future<Output = Result<T, StoreError>>,
 ) -> Result<T, ApiError> {
-    let code = match tokio::time::timeout(state.config.store_timeout(), operation).await {
+    let code = match tokio::time::timeout(state.config.store_wait(), operation).await {
         Ok(Ok(done)) => return Ok(done),
         Ok(Err(StoreError::Full)) => {
             telemetry::store_full();
@@ -737,15 +772,21 @@ async fn call<T>(
         // The id was drawn at random a moment ago. If it is taken, the
         // random numbers are not what they should be.
         Ok(Err(StoreError::Conflict)) => {
-            telemetry::store_error(op, StoreErrorKind::Conflict);
+            telemetry::store_error(op, StoreErrorKind::Conflict, Some(item));
             ErrorCode::Internal
         }
         Ok(Err(StoreError::Unavailable(kind) | StoreError::Fatal(kind))) => {
-            telemetry::store_error(op, kind);
+            telemetry::store_error(op, kind, Some(item));
             ErrorCode::Unavailable
         }
+        Ok(Err(StoreError::Unanswered(kind))) => {
+            telemetry::store_unanswered(op, kind, item);
+            ErrorCode::Unavailable
+        }
+        // Cut off in the middle: what the store had done by then is as
+        // little known as when it says so itself.
         Err(_) => {
-            telemetry::store_error(op, StoreErrorKind::Timeout);
+            telemetry::store_unanswered(op, StoreErrorKind::Timeout, item);
             ErrorCode::Unavailable
         }
     };
@@ -761,7 +802,8 @@ async fn put(
     blob: Bytes,
     upload: Upload,
 ) -> Result<Receipt, ApiError> {
-    in_task(StoreOp::Put, |answer| async move {
+    let item = key.item_tag();
+    in_task(state, StoreOp::Put, item, |state, answer| async move {
         let Upload {
             ttl_secs,
             reads,
@@ -771,12 +813,8 @@ async fn put(
         } = upload;
         let size = size(&blob);
         let ttl = Duration::from_secs(ttl_secs);
-        let stored = call(
-            &state,
-            StoreOp::Put,
-            state.store.put(&key, blob, reads, ttl),
-        )
-        .await;
+        let storing = state.store.put(&key, blob, reads, ttl);
+        let stored = call(&state, StoreOp::Put, item, storing).await;
         match stored {
             // Only a secret that is stored counts against the hourly limit.
             Ok(()) => reservation.keep(),
@@ -786,7 +824,7 @@ async fn put(
         drop((slot, permit));
         let created = stored.map(|()| {
             Receipt::of(Done::Created {
-                item: key.item_tag(),
+                item,
                 size,
                 ttl_secs,
                 reads,
@@ -807,9 +845,9 @@ async fn take(
     slot: CounterGuard,
     mut permit: InflightPermit,
 ) -> Result<Option<Revealed>, ApiError> {
-    in_task(StoreOp::Take, |answer| async move {
-        let item = key.item_tag();
-        match call(&state, StoreOp::Take, state.store.take(&key)).await {
+    let item = key.item_tag();
+    in_task(state, StoreOp::Take, item, |state, answer| async move {
+        match call(&state, StoreOp::Take, item, state.store.take(&key)).await {
             Ok(Some(taken)) => {
                 let size = size(&taken.blob);
                 // The permit was taken for the largest blob there can be.
@@ -849,11 +887,12 @@ async fn take(
 
 /// Destroys the item, if there is one.
 async fn remove(state: Arc<AppState>, key: StoreKey) -> Result<(), ApiError> {
-    in_task(StoreOp::Delete, |answer| async move {
-        let deleted = call(&state, StoreOp::Delete, state.store.delete(&key)).await;
+    let item = key.item_tag();
+    in_task(state, StoreOp::Delete, item, |state, answer| async move {
+        let deleted = call(&state, StoreOp::Delete, item, state.store.delete(&key)).await;
         let _ = answer.send(deleted.map(|_| ()));
         if deleted == Ok(true) {
-            telemetry::secret_deleted(key.item_tag());
+            telemetry::secret_deleted(item);
         }
     })
     .await
@@ -1327,36 +1366,100 @@ mod tests {
 
     // ----- a store that fails -----
 
+    /// The tag of the item that [`AN_ID`] is the id of.
+    fn the_item() -> String {
+        let id = SecretId::parse(AN_ID).unwrap();
+        id.store_key().item_tag().to_string()
+    }
+
+    /// The one line of a store operation that failed, of the event `event`,
+    /// as it has to be for the operation `op` and the kind `kind`. It names
+    /// the item: for a reveal and a delete that is the item of the id that
+    /// was asked for, and for a create it is that of an id which the
+    /// service drew and told nobody.
+    #[track_caller]
+    fn assert_names_its_item(log: &Log, event: &str, op: &str, kind: &str) {
+        let lines = log.events(event);
+        assert_eq!(lines.len(), 1, "{op} {kind}");
+        let item = lines[0]["item"].as_str().unwrap();
+        assert!(item.len() == 12 && item.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            lines[0],
+            serde_json::json!({"op": op, "kind": kind, "item": item})
+        );
+        if op != "put" {
+            assert_eq!(item, the_item(), "{op} {kind}");
+        }
+    }
+
     /// Every failure of the store, for every operation: the answer, the one
     /// line that is logged for it, and that nothing is said to have happened
-    /// to a secret.
+    /// to a secret. The line names the item that the operation was about,
+    /// and it is another line where the operation was sent and nothing says
+    /// what became of it: a read may then be used up.
     #[tokio::test]
     async fn a_failing_store_is_answered_by_the_kind_of_its_failure() {
-        use StoreErrorKind::{Auth, Connection, Protocol, Server};
+        use StoreErrorKind::{Auth, Connection, Protocol, Server, Timeout};
+        let not_carried_out = "store_error";
+        let nobody_knows = "store_unanswered";
         let failures = [
             (StoreError::Full, 507, "storage_full", None),
-            (StoreError::Conflict, 500, "internal", Some("conflict")),
+            (
+                StoreError::Conflict,
+                500,
+                "internal",
+                Some((not_carried_out, "conflict")),
+            ),
             (
                 StoreError::Unavailable(Connection),
                 503,
                 "unavailable",
-                Some("connection"),
+                Some((not_carried_out, "connection")),
             ),
             (
                 StoreError::Unavailable(Server),
                 503,
                 "unavailable",
-                Some("server"),
+                Some((not_carried_out, "server")),
             ),
-            (StoreError::Fatal(Auth), 503, "unavailable", Some("auth")),
+            (
+                StoreError::Unavailable(Timeout),
+                503,
+                "unavailable",
+                Some((not_carried_out, "timeout")),
+            ),
+            (
+                StoreError::Fatal(Auth),
+                503,
+                "unavailable",
+                Some((not_carried_out, "auth")),
+            ),
             (
                 StoreError::Fatal(Protocol),
                 503,
                 "unavailable",
-                Some("protocol"),
+                Some((not_carried_out, "protocol")),
+            ),
+            (
+                StoreError::Unanswered(Timeout),
+                503,
+                "unavailable",
+                Some((nobody_knows, "timeout")),
+            ),
+            (
+                StoreError::Unanswered(Connection),
+                503,
+                "unavailable",
+                Some((nobody_knows, "connection")),
+            ),
+            (
+                StoreError::Unanswered(Protocol),
+                503,
+                "unavailable",
+                Some((nobody_knows, "protocol")),
             ),
         ];
-        for (error, status, code, kind) in failures {
+        for (error, status, code, line) in failures {
             let app = app(&[], Some(Failure::Error(error)));
             for (op, request) in operations() {
                 let (log, _guard) = Log::capture();
@@ -1364,11 +1467,10 @@ mod tests {
                 reply.assert_error(status, code);
                 let retry_after = (code == "unavailable").then_some("5");
                 assert_eq!(reply.retry_after.as_deref(), retry_after);
-                match kind {
-                    Some(kind) => {
-                        assert_eq!(log.names(), ["store_error"], "{error:?} {op}");
-                        let line = &log.events("store_error")[0];
-                        assert_eq!(*line, serde_json::json!({"op": op, "kind": kind}));
+                match line {
+                    Some((event, kind)) => {
+                        assert_eq!(log.names(), [event], "{error:?} {op}");
+                        assert_names_its_item(&log, event, op, kind);
                     }
                     None => assert_eq!(log.names(), ["store_full"], "{error:?} {op}"),
                 }
@@ -1382,8 +1484,42 @@ mod tests {
         }
     }
 
+    /// The line of an operation of which nothing is known is written
+    /// whatever the budget of the log has left: for a take it may be all
+    /// that is ever known of a read. The line of an operation that was not
+    /// carried out can be dropped, like every line that a client can cause
+    /// at will.
+    #[tokio::test]
+    async fn the_line_of_a_take_that_may_have_used_a_read_is_never_suppressed() {
+        let unanswered = StoreError::Unanswered(StoreErrorKind::Timeout);
+        let not_sent = StoreError::Unavailable(StoreErrorKind::Timeout);
+        for (error, written) in [(unanswered, 3), (not_sent, 0)] {
+            let app = app(&[], Some(Failure::Error(error)));
+            let log = Log::default();
+            let writer = log.clone();
+            // A log without any budget: whatever has one is dropped.
+            let subscriber = telemetry::capture(move || writer.clone(), 0);
+            let _guard = tracing::subscriber::set_default(subscriber);
+            for _ in 0..3 {
+                let reply = send(&app, reveal(AN_ID)).await;
+                reply.assert_error(503, "unavailable");
+            }
+            let lines = log.lines();
+            assert_eq!(lines.len(), written, "{error:?}");
+            for line in lines {
+                assert_eq!(line["event"], "store_unanswered");
+                assert_eq!(line["op"], "take");
+                assert_eq!(line["item"], the_item());
+            }
+        }
+    }
+
+    /// A store keeps to its own time, and this is what becomes of one that
+    /// does not: the call is given up when the time is over that an
+    /// operation has in all, for its turn and for itself. Nothing is known
+    /// of the operation then, and the line says so.
     #[tokio::test(start_paused = true)]
-    async fn a_store_that_does_not_answer_is_given_up_after_the_store_timeout() {
+    async fn a_store_that_does_not_answer_is_given_up_after_the_time_of_an_operation() {
         let app = app(&[], Some(Failure::Hang));
         for (op, request) in operations() {
             let (log, _guard) = Log::capture();
@@ -1391,14 +1527,12 @@ mod tests {
             let reply = send(&app, request).await;
             reply.assert_error(503, "unavailable");
             assert_eq!(reply.retry_after.as_deref(), Some("5"));
-            // 5 s, and the largest blob at 4 MiB/s: 2.5 s for 10 MiB. That
-            // is before the request's own deadline, so the client is told.
-            assert_eq!(started.elapsed(), Duration::from_millis(7500), "{op}");
-            assert_eq!(log.names(), ["store_error"]);
-            assert_eq!(
-                log.events("store_error")[0],
-                serde_json::json!({"op": op, "kind": "timeout"})
-            );
+            // 5 s, and the largest blob at 4 MiB/s: 2.5 s for 10 MiB. And
+            // as long again for a turn. That is before the request's own
+            // deadline, so the client is told.
+            assert_eq!(started.elapsed(), Duration::from_secs(15), "{op}");
+            assert_eq!(log.names(), ["store_unanswered"]);
+            assert_names_its_item(&log, "store_unanswered", op, "timeout");
         }
     }
 
@@ -1411,9 +1545,9 @@ mod tests {
             reply.assert_error(500, "internal");
             assert_eq!(reply.retry_after, None);
             // Whatever else is running in this process may have the panic
-            // hook that logs a line of its own at this moment.
-            let errors = log.events("store_error");
-            assert_eq!(errors, [serde_json::json!({"op": op, "kind": "internal"})]);
+            // hook that logs a line of its own at this moment. How far the
+            // operation had come when its task panicked is not known.
+            assert_names_its_item(&log, "store_unanswered", op, "internal");
             let request = &log.events("request")[0];
             assert_eq!(request["error"], "internal");
             assert!(!log.text().contains("told to panic"));
@@ -1426,11 +1560,12 @@ mod tests {
     /// taken where the attempts arrive, in the store.
     #[tokio::test(start_paused = true)]
     async fn a_store_call_that_fails_is_made_exactly_once() {
-        use StoreErrorKind::{Auth, Connection};
+        use StoreErrorKind::{Auth, Connection, Timeout};
         let failures = [
             Failure::Error(StoreError::Full),
             Failure::Error(StoreError::Conflict),
             Failure::Error(StoreError::Unavailable(Connection)),
+            Failure::Error(StoreError::Unanswered(Timeout)),
             Failure::Error(StoreError::Fatal(Auth)),
             Failure::Hang,
             Failure::Panic,
@@ -1453,10 +1588,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_store_call_gives_everything_back() {
         let unavailable = StoreError::Unavailable(StoreErrorKind::Connection);
+        let unanswered = StoreError::Unanswered(StoreErrorKind::Connection);
         let failures = [
             (Failure::Error(StoreError::Full), 507, "storage_full"),
             (Failure::Error(StoreError::Conflict), 500, "internal"),
             (Failure::Error(unavailable), 503, "unavailable"),
+            (Failure::Error(unanswered), 503, "unavailable"),
             (Failure::Hang, 503, "unavailable"),
             (Failure::Panic, 500, "internal"),
         ];
@@ -1643,6 +1780,153 @@ mod tests {
         // The delete runs before the take that this reveal then waits for.
         assert_eq!(send(&app, reveal(&id)).await.status, 404);
         assert_eq!(log.names(), ["secret_deleted", "reveal_miss"]);
+    }
+
+    // ----- what the end of the process waits for -----
+
+    /// Whether no store operation of a request is in progress at this
+    /// moment: what the end of the process waits for, asked once and not
+    /// waited for.
+    fn no_store_task_is_left(state: &AppState) -> bool {
+        let done = std::pin::pin!(state.store_tasks_done());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        done.poll(&mut context).is_ready()
+    }
+
+    /// A store operation is counted from the moment its request asks for
+    /// it, before its task has run at all, and for as long as the task is
+    /// there: its request may be long gone. The end of the process waits
+    /// for exactly that, and for every one of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_operation_is_counted_until_its_task_has_ended() {
+        let state = state(&[], Some(Failure::Hang));
+        let app = router(Arc::clone(&state));
+        assert!(no_store_task_is_left(&state));
+
+        // The store never answers, so each operation lasts for the fifteen
+        // seconds that one may take in all. The second begins six seconds
+        // after the first.
+        let started = Instant::now();
+        for (_, request) in operations() {
+            poll_once_and_drop(app.clone().oneshot(request)).await;
+            assert!(!no_store_task_is_left(&state));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        // The first has ended by now, and the other two have not.
+        assert_eq!(started.elapsed(), Duration::from_secs(18));
+        assert!(!no_store_task_is_left(&state));
+        state.store_tasks_done().await;
+        // The last of the three began after twelve seconds.
+        assert_eq!(started.elapsed(), Duration::from_secs(27));
+        assert!(no_store_task_is_left(&state));
+    }
+
+    /// Once the end of the process waits for the store operations that are
+    /// in progress, no other is begun: a request that is still running then
+    /// is told that the store is not available, and the store is asked for
+    /// nothing. A take that began in that moment would be cut with the
+    /// runtime, with its command on its way and no line to say so.
+    #[tokio::test(start_paused = true)]
+    async fn no_store_operation_is_begun_once_the_end_of_the_process_waits_for_them() {
+        let state = state(&[], Some(Failure::Hang));
+        let app = router(Arc::clone(&state));
+        // One that is in progress when the wait begins is waited for.
+        poll_once_and_drop(app.clone().oneshot(reveal(AN_ID))).await;
+        tokio::task::yield_now().await;
+        assert_eq!(state.store().calls(), 1);
+
+        state.refuse_store_tasks();
+        let (log, _guard) = Log::capture();
+        for (op, request) in operations() {
+            let started = Instant::now();
+            let reply = send(&app, request).await;
+            reply.assert_error(503, "unavailable");
+            // At once, and without a word to the store.
+            assert_eq!(started.elapsed(), Duration::ZERO, "{op}");
+            assert_eq!(state.store().calls(), 1, "{op}");
+        }
+        // Nothing was done to any secret, and no store operation failed:
+        // each request has its own line, and that is all.
+        assert_eq!(log.names(), [] as [&str; 0]);
+        assert_eq!(log.events("request").len(), 3);
+        // What the wait is for has not grown: the one operation that was
+        // in progress, and it ends when that does.
+        assert!(!no_store_task_is_left(&state));
+        state.store_tasks_done().await;
+        assert!(no_store_task_is_left(&state));
+    }
+
+    /// The same for a store that works: the gate is what refuses, not the
+    /// store, and nothing is stored or read behind it.
+    #[tokio::test]
+    async fn a_request_that_comes_after_the_end_has_begun_changes_nothing_in_the_store() {
+        let state = state(&TIGHT, None);
+        let app = router(Arc::clone(&state));
+        let items = || state.store().items_lost_at_shutdown().unwrap();
+        let id = send(&app, create("?reads=1", 1024)).await.id();
+        assert_eq!(items(), 1);
+
+        state.refuse_store_tasks();
+        // More often than there is room in flight for a blob: whatever a
+        // request held when it was refused, it has given back.
+        for _ in 0..6 {
+            send(&app, reveal(&id))
+                .await
+                .assert_error(503, "unavailable");
+            send(&app, delete(&id))
+                .await
+                .assert_error(503, "unavailable");
+        }
+        // The secret is as it was, with its one read.
+        assert_eq!(items(), 1);
+    }
+
+    /// An operation that the store answers at once is no longer counted
+    /// when its request has its answer.
+    #[tokio::test]
+    async fn a_store_operation_that_has_been_answered_is_no_longer_counted() {
+        let state = state(&[], None);
+        let app = router(Arc::clone(&state));
+        let id = send(&app, create("", 64)).await.id();
+        assert!(no_store_task_is_left(&state));
+        assert_eq!(send(&app, reveal(&id)).await.status, 200);
+        assert!(no_store_task_is_left(&state));
+        assert_eq!(send(&app, delete(&id)).await.status, 204);
+        assert!(no_store_task_is_left(&state));
+    }
+
+    /// A task that panics is gone, and is not waited for.
+    #[tokio::test]
+    async fn a_store_task_that_panics_is_no_longer_counted() {
+        let state = state(&[], Some(Failure::Panic));
+        let app = router(Arc::clone(&state));
+        for (_, request) in operations() {
+            send(&app, request).await.assert_error(500, "internal");
+            assert!(no_store_task_is_left(&state));
+        }
+    }
+
+    /// Nor is one that went with its runtime, which is how a task ends
+    /// that the process did not wait for any longer.
+    #[test]
+    fn a_store_task_that_is_dropped_with_its_runtime_is_no_longer_counted() {
+        let state = state(&[], Some(Failure::Hang));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let app = router(Arc::clone(&state));
+            for (_, request) in operations() {
+                poll_once_and_drop(app.clone().oneshot(request)).await;
+            }
+            // Each task has begun, and waits for a store that says nothing.
+            tokio::task::yield_now().await;
+            assert_eq!(state.store().calls(), 3);
+            assert!(!no_store_task_is_left(&state));
+        });
+        drop(runtime);
+        assert!(no_store_task_is_left(&state));
     }
 
     /// A request whose client is still there is told `delivered`, and one

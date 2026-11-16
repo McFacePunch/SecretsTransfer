@@ -21,6 +21,7 @@ use std::{
 
 use crate::{
     limits::{Cidr, CidrError, MIN_UPLOAD_CHARGE, Resolved, TrustedProxies},
+    store::redis::{Refusal, Unusable},
     telemetry::{self, ProxyMode, Startup, TlsFailure},
     tls,
     types::{ReadCount, Reads},
@@ -290,7 +291,10 @@ impl Source {
 // ---------------------------------------------------------------------------
 
 mod reason {
-    use crate::telemetry::TlsFailure;
+    use crate::{
+        store::redis::{Refusal, Step, Unusable},
+        telemetry::TlsFailure,
+    };
 
     pub const NOT_A_SETTING: &str = "expected ST_NAME=value";
     pub const UNKNOWN: &str = "unknown setting";
@@ -320,6 +324,7 @@ mod reason {
         "must percent-encode @ / ? and # where they occur in the user name or password";
     pub const REDIS_HOST: &str =
         "must name a host, for example redis://user:password@valkey.internal:6379";
+    pub const REDIS_NO_PASSWORD: &str = "names a user and no password: no login would be sent, and the service would be whoever the server takes a stranger for";
     pub const REDIS_FRAGMENT: &str = "must not contain a # fragment: turning certificate verification off with #insecure is not supported";
     pub const REDIS_QUERY: &str =
         "must not contain a ? query: no connection option can be set in the URL";
@@ -393,8 +398,51 @@ mod reason {
         }
     }
 
-    /// TEMPORARY: goes with `Config::refuse_unbuilt`.
-    pub const NOT_BUILT: &str = "asks for a feature that this version does not have yet (the Redis backend); remove the setting";
+    /// Why the service does not start with the server of `ST_REDIS_URL`,
+    /// or with the file of `ST_REDIS_CA_FILE`. What the checks at start-up
+    /// find begins with the step that found it. Every sentence is fixed:
+    /// nothing of the URL, of the file or of what the server said is known
+    /// here but which of these applies.
+    pub const fn refused(refusal: Refusal) -> &'static str {
+        match refusal {
+            Refusal::Settings(Unusable::CaUnreadable) => {
+                "the file cannot be read: it is missing, it is not a regular file (a directory, a pipe or a device), or this user may not read it"
+            }
+            Refusal::Settings(Unusable::CaTooLarge) => "the file is larger than 1 MiB",
+            Refusal::Settings(Unusable::CaMalformed) => "the file is damaged: it is not valid PEM",
+            Refusal::Settings(Unusable::NoCertificate) => "the file holds no certificate",
+            Refusal::Settings(Unusable::CaInvalid) => {
+                "a certificate of the file cannot be used as an authority: it is damaged, or it is not an X.509 certificate"
+            }
+            Refusal::Settings(Unusable::Url) => {
+                "the client library does not take this URL: the host must not be 0.0.0.0 or ::, and the user name and the password must be UTF-8 once their percent-encoding is undone"
+            }
+            Refusal::Denied(Step::Connect) => {
+                "check at start-up (connect): the server refuses this service. Check the user name and the password, and that the ACL has +ping. A server without a password takes none in the URL. A database number other than 0 in the URL needs a server that has it, and +select, which the reference ACL does not give"
+            }
+            Refusal::Denied(Step::Limit) => {
+                "check at start-up (INFO memory): the server's ACL refuses the command. Add +info: maxmemory and maxmemory-policy cannot be checked without it"
+            }
+            Refusal::NoLimit => {
+                "check at start-up (INFO memory): the server has no maxmemory. A store without a limit can be filled until its host is out of memory: set maxmemory on the server"
+            }
+            Refusal::Evicts => {
+                "check at start-up (INFO memory): the server's maxmemory-policy is not noeviction. At its limit it would delete secrets that nobody has read yet: set maxmemory-policy noeviction on the server"
+            }
+            Refusal::LimitUnknown => {
+                "check at start-up (INFO memory): the server's answer does not say what its maxmemory and its maxmemory_policy are, so they cannot be checked. Such a server is not supported"
+            }
+            Refusal::Denied(Step::Put) => {
+                "check at start-up (probe put): the server's ACL refuses to store a secret. The user needs +set on the keys ~st1:*"
+            }
+            Refusal::Denied(Step::Take) => {
+                "check at start-up (probe take): the server's ACL refuses to hand a secret out. The user needs +eval, and +get +pttl +setrange +del for the script, on the keys ~st1:*"
+            }
+            Refusal::Denied(Step::Delete) => {
+                "check at start-up (probe delete): the server's ACL refuses to destroy a secret. The user needs +del on the keys ~st1:*"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,6 +503,30 @@ impl ConfigError {
             tls::setting_at_fault(failure),
             reason::unloadable(failure),
         )
+    }
+
+    /// The service does not start with the store that the settings name:
+    /// no store can be made of them, or the server is not set up as the
+    /// service needs it. That is an error of the settings like any other,
+    /// reported under the setting to look at: the file of the authorities
+    /// where that is at fault, and the URL for everything else, which is
+    /// what names the server and the user.
+    pub fn store(refusal: Refusal) -> Self {
+        let key = match refusal {
+            Refusal::Settings(
+                Unusable::CaUnreadable
+                | Unusable::CaTooLarge
+                | Unusable::CaMalformed
+                | Unusable::NoCertificate
+                | Unusable::CaInvalid,
+            ) => Key::RedisCaFile,
+            Refusal::Settings(Unusable::Url)
+            | Refusal::Denied(_)
+            | Refusal::NoLimit
+            | Refusal::Evicts
+            | Refusal::LimitUnknown => Key::RedisUrl,
+        };
+        Self::setting(Place::Combined, key, reason::refused(refusal))
     }
 
     /// The setting this error is about, if it names a real one.
@@ -835,13 +907,18 @@ fn redis_url(value: &str) -> Parsed<RedisUrl> {
     if after_authority.contains('@') {
         return Err(reason::REDIS_ENCODING);
     }
-    let (credentials, endpoint) = match authority.rsplit_once('@') {
-        Some((userinfo, endpoint)) => (!userinfo.is_empty(), endpoint),
-        None => (false, authority),
-    };
+    let (userinfo, endpoint) = authority.rsplit_once('@').unwrap_or(("", authority));
     if !is_endpoint(endpoint) {
         return Err(reason::REDIS_HOST);
     }
+    // A login is sent for a password, with the user name if there is one. A
+    // user name alone is sent to nobody: the service would run as the
+    // server's default user, which is not the user that the URL names.
+    let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    if !user.is_empty() && password.is_empty() {
+        return Err(reason::REDIS_NO_PASSWORD);
+    }
+    let credentials = !userinfo.is_empty();
     // The client library reads more out of a URL than the redacted form
     // shows: a `#insecure` fragment turns certificate verification off, and
     // a query selects the wire protocol. Neither is a setting here, so
@@ -1358,8 +1435,8 @@ impl Config {
         self.tls.is_some() || self.trusted_proxies != TrustedProxies::Unset
     }
 
-    /// How long one store operation may take: 5 s plus the largest blob at
-    /// 4 MiB/s.
+    /// How long one store operation may take once it is its turn: 5 s plus
+    /// the largest blob at 4 MiB/s.
     pub fn store_timeout(&self) -> Duration {
         Duration::from_secs(5).saturating_add(transfer_time(
             self.max_secret_bytes,
@@ -1367,10 +1444,21 @@ impl Config {
         ))
     }
 
+    /// How long a request waits for its store operation in all: twice
+    /// [`Config::store_timeout`]. A store on a server takes one operation
+    /// at a time, and an operation waits for its turn for as long as it may
+    /// then take itself.
+    pub fn store_wait(&self) -> Duration {
+        self.store_timeout().saturating_mul(2)
+    }
+
     /// How long a request may take once its head has arrived, not counting
-    /// an upload's body.
+    /// an upload's body: 15 s, or 5 s more than its store operation may
+    /// take in all where that is longer. A request that was cut before its
+    /// store operation is over would leave a read used up and nobody to
+    /// hand the secret to.
     pub fn request_deadline(&self) -> Duration {
-        let store = self.store_timeout().saturating_add(Duration::from_secs(5));
+        let store = self.store_wait().saturating_add(Duration::from_secs(5));
         store.max(Duration::from_secs(15))
     }
 
@@ -1555,37 +1643,6 @@ impl Config {
             log_client_ip: self.log_client_ip,
             hsts: self.hsts(),
             memory_ceiling_bytes: self.worst_case_memory_bytes(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TEMPORARY: settings whose feature is not built yet
-// ---------------------------------------------------------------------------
-
-impl Config {
-    /// TEMPORARY. Phase 5 takes the last two settings out of the list, and
-    /// with them deletes this function, the reason `NOT_BUILT`, the one call
-    /// in `main.rs` and the tests that are marked like this.
-    ///
-    /// Refuses the settings that are valid but ask for something this
-    /// version cannot do yet: keep the secrets in Redis. A service that
-    /// started all the same would run without what its operator asked for,
-    /// with a store that a restart empties, and nothing would say so. So
-    /// every such setting that is set is an error, for `check` as for the
-    /// service.
-    pub fn refuse_unbuilt(&self) -> Result<(), Vec<ConfigError>> {
-        const NOT_BUILT: [Key; 2] = [Key::RedisUrl, Key::RedisCaFile];
-        // None of them has a default, so one that has a source was set.
-        let refused: Vec<ConfigError> = NOT_BUILT
-            .into_iter()
-            .filter(|key| self.source(*key) != Source::Default)
-            .map(|key| ConfigError::setting(Place::Combined, key, reason::NOT_BUILT))
-            .collect();
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(refused)
         }
     }
 }
@@ -2536,8 +2593,10 @@ mod tests {
                 false,
                 true,
             ),
-            ("redis://app@valkey", "redis://valkey", false, true),
             ("redis://@valkey", "redis://valkey", false, false),
+            // Neither a user nor a password: there is nothing to log in
+            // with, and nobody who is named and then not logged in.
+            ("redis://:@valkey", "redis://valkey", false, true),
             (
                 "rediss://app:p%40ss%2Fw%3Ard@valkey.internal:6380",
                 "rediss://valkey.internal:6380",
@@ -2597,6 +2656,15 @@ mod tests {
             ("redis://valkey:+6379", reason::REDIS_HOST),
             ("redis://::1:6379", reason::REDIS_HOST),
             ("redis://val key:6379", reason::REDIS_HOST),
+            // A user without a password is never logged in: the client
+            // library sends a login only where there is a password.
+            ("redis://app@valkey", reason::REDIS_NO_PASSWORD),
+            ("redis://app:@valkey:6379", reason::REDIS_NO_PASSWORD),
+            (
+                "rediss://st-app@valkey.internal:6380/0",
+                reason::REDIS_NO_PASSWORD,
+            ),
+            ("redis://%61pp:@valkey", reason::REDIS_NO_PASSWORD),
             // A raw delimiter in the password would shift where the host
             // seems to start, so it is refused outright.
             ("redis://app:p/ss@valkey:6379", reason::REDIS_ENCODING),
@@ -3454,23 +3522,25 @@ mod tests {
         let config = Config::load(None, NO_ENV).unwrap();
         // 5 s + 10 MiB at 4 MiB/s.
         assert_eq!(config.store_timeout(), Duration::from_millis(7_500));
-        // max(15 s, 7.5 s + 5 s).
-        assert_eq!(config.request_deadline(), Duration::from_secs(15));
-        // 15 s + 30 s + the body at 64 KiB/s.
-        assert_eq!(config.upload_deadline(0), Duration::from_secs(45));
-        assert_eq!(config.upload_deadline(65_536), Duration::from_secs(46));
-        assert_eq!(config.upload_deadline(10_485_760), Duration::from_secs(205));
+        // As long again for the turn.
+        assert_eq!(config.store_wait(), Duration::from_secs(15));
+        // max(15 s, 15 s + 5 s).
+        assert_eq!(config.request_deadline(), Duration::from_secs(20));
+        // 20 s + 30 s + the body at 64 KiB/s.
+        assert_eq!(config.upload_deadline(0), Duration::from_secs(50));
+        assert_eq!(config.upload_deadline(65_536), Duration::from_secs(51));
+        assert_eq!(config.upload_deadline(10_485_760), Duration::from_secs(210));
         // 30 s + the body at 64 KiB/s.
         assert_eq!(config.response_budget(0), Duration::from_secs(30));
         assert_eq!(config.response_budget(1), Duration::from_millis(30_001));
         assert_eq!(config.response_budget(1_048_576), Duration::from_secs(46));
         assert_eq!(config.response_budget(10_485_760), Duration::from_secs(190));
         // The slowest exchange is the largest upload and its short answer:
-        // 10 s head + 205 s + 30 s. The largest reveal needs less
-        // (10 s + 15 s + 190 s), and no connection carries both.
-        assert_eq!(config.connection_deadline(), Duration::from_secs(245));
+        // 10 s head + 210 s + 30 s. The largest reveal needs less
+        // (10 s + 20 s + 190 s), and no connection carries both.
+        assert_eq!(config.connection_deadline(), Duration::from_secs(250));
         // A declared length beyond the cap cannot buy a longer deadline.
-        assert_eq!(config.upload_deadline(u64::MAX), Duration::from_secs(205));
+        assert_eq!(config.upload_deadline(u64::MAX), Duration::from_secs(210));
         assert_eq!(config.response_budget(u64::MAX), Duration::from_secs(190));
     }
 
@@ -3482,27 +3552,30 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(largest.store_timeout(), Duration::from_secs(30));
-        // The store timeout now decides: 30 s + 5 s.
-        assert_eq!(largest.request_deadline(), Duration::from_secs(35));
+        assert_eq!(largest.store_wait(), Duration::from_secs(60));
+        // The store decides: 60 s + 5 s.
+        assert_eq!(largest.request_deadline(), Duration::from_secs(65));
         assert_eq!(
             largest.upload_deadline(104_857_600),
-            Duration::from_secs(1_665)
+            Duration::from_secs(1_695)
         );
         assert_eq!(
             largest.response_budget(104_857_600),
             Duration::from_secs(1_630)
         );
-        // 10 s head + 1665 s + 30 s.
-        assert_eq!(largest.connection_deadline(), Duration::from_secs(1_705));
+        // 10 s head + 1695 s + 30 s.
+        assert_eq!(largest.connection_deadline(), Duration::from_secs(1_735));
 
         let smallest = from_env(&[("ST_MAX_SECRET_BYTES", "29")]).unwrap();
         assert_eq!(smallest.store_timeout(), Duration::from_millis(5_001));
-        assert_eq!(smallest.request_deadline(), Duration::from_secs(15));
-        assert_eq!(smallest.upload_deadline(29), Duration::from_millis(45_001));
-        // 10 s head + 45.001 s + 30 s.
+        assert_eq!(smallest.store_wait(), Duration::from_millis(10_002));
+        // 10.002 s + 5 s.
+        assert_eq!(smallest.request_deadline(), Duration::from_millis(15_002));
+        assert_eq!(smallest.upload_deadline(29), Duration::from_millis(45_003));
+        // 10 s head + 45.003 s + 30 s.
         assert_eq!(
             smallest.connection_deadline(),
-            Duration::from_millis(85_001)
+            Duration::from_millis(85_003)
         );
     }
 
@@ -3797,67 +3870,92 @@ mod tests {
         }
     }
 
-    // ----- TEMPORARY: settings whose feature is not built yet -----
+    // ----- a store that the service does not start with -----
 
-    /// TEMPORARY: goes with `Config::refuse_unbuilt`.
+    /// Whatever keeps a service from starting with the store of its
+    /// settings is an error of the settings: it names the setting to look
+    /// at, and says what is wrong in a sentence of its own. What the checks
+    /// of the server found says which check that was.
     #[test]
-    fn settings_whose_feature_is_not_built_yet_are_refused_by_name() {
-        // What this version can do passes, whatever it is set to: built-in
-        // TLS, the redirect listener and the metrics listener among it.
-        let defaults = Config::load(None, NO_ENV).unwrap();
-        assert_eq!(defaults.refuse_unbuilt(), Ok(()));
-        let built: Vec<(&str, &str)> = FULL
-            .into_iter()
-            .filter(|(key, _)| !key.starts_with("ST_REDIS_"))
-            .collect();
-        assert_eq!(built.len(), FULL.len() - 2);
-        let config = from_env(&built).unwrap();
-        assert!(config.tls.is_some() && config.redirect.is_some());
-        assert!(config.metrics_listen.is_some());
-        assert_eq!(config.refuse_unbuilt(), Ok(()));
-
-        let refused = |config: Config| -> Vec<String> {
-            let errors = config.refuse_unbuilt().unwrap_err();
-            for error in &errors {
-                // The log line names the setting, and there is no line to cite.
-                assert!(error.key().is_some());
-                assert_eq!(error.line(), None);
-                assert_eq!(error.reason(), reason::NOT_BUILT);
-            }
-            errors.iter().map(ConfigError::to_string).collect()
-        };
-        let named = |keys: &[&str]| -> Vec<String> {
-            keys.iter()
-                .map(|key| format!("{key}: {}", reason::NOT_BUILT))
-                .collect()
-        };
-
-        // The Redis backend, with every setting that it takes.
-        let features: [&[(&str, &str)]; 2] = [
-            &[("ST_REDIS_URL", "redis://app:CANARY@valkey.internal:6379")],
-            &[
-                ("ST_REDIS_URL", "rediss://valkey.internal:6380"),
-                ("ST_REDIS_CA_FILE", "/etc/secrets-transfer/valkey-ca.pem"),
-            ],
+    fn a_store_that_is_refused_is_an_error_of_the_setting_to_look_at() {
+        use crate::store::redis::Step;
+        let refusals = [
+            Refusal::Settings(Unusable::CaUnreadable),
+            Refusal::Settings(Unusable::CaTooLarge),
+            Refusal::Settings(Unusable::CaMalformed),
+            Refusal::Settings(Unusable::NoCertificate),
+            Refusal::Settings(Unusable::CaInvalid),
+            Refusal::Settings(Unusable::Url),
+            Refusal::Denied(Step::Connect),
+            Refusal::Denied(Step::Limit),
+            Refusal::NoLimit,
+            Refusal::Evicts,
+            Refusal::LimitUnknown,
+            Refusal::Denied(Step::Put),
+            Refusal::Denied(Step::Take),
+            Refusal::Denied(Step::Delete),
         ];
-        for settings in features {
-            // Every setting of the feature is named, and no other.
-            let keys: Vec<&str> = settings.iter().map(|(key, _)| *key).collect();
-            // From the environment and from the file alike.
-            assert_eq!(refused(from_env(settings).unwrap()), named(&keys));
-            let file: String = settings
-                .iter()
-                .map(|(key, value)| format!("{key}={value}\n"))
-                .collect();
-            let shown = refused(from_file(&file).unwrap());
-            assert_eq!(shown, named(&keys));
-            assert!(!shown.concat().contains(CANARY));
-        }
-
-        // Among every setting there is, those two are named and no other.
+        let shown: Vec<String> = refusals
+            .iter()
+            .map(|refusal| ConfigError::store(*refusal).to_string())
+            .collect();
         assert_eq!(
-            refused(from_file(&full_file()).unwrap()),
-            named(&["ST_REDIS_URL", "ST_REDIS_CA_FILE"])
+            shown,
+            [
+                "ST_REDIS_CA_FILE: the file cannot be read: it is missing, it is not a regular file (a directory, a pipe or a device), or this user may not read it",
+                "ST_REDIS_CA_FILE: the file is larger than 1 MiB",
+                "ST_REDIS_CA_FILE: the file is damaged: it is not valid PEM",
+                "ST_REDIS_CA_FILE: the file holds no certificate",
+                "ST_REDIS_CA_FILE: a certificate of the file cannot be used as an authority: it is damaged, or it is not an X.509 certificate",
+                "ST_REDIS_URL: the client library does not take this URL: the host must not be 0.0.0.0 or ::, and the user name and the password must be UTF-8 once their percent-encoding is undone",
+                "ST_REDIS_URL: check at start-up (connect): the server refuses this service. Check the user name and the password, and that the ACL has +ping. A server without a password takes none in the URL. A database number other than 0 in the URL needs a server that has it, and +select, which the reference ACL does not give",
+                "ST_REDIS_URL: check at start-up (INFO memory): the server's ACL refuses the command. Add +info: maxmemory and maxmemory-policy cannot be checked without it",
+                "ST_REDIS_URL: check at start-up (INFO memory): the server has no maxmemory. A store without a limit can be filled until its host is out of memory: set maxmemory on the server",
+                "ST_REDIS_URL: check at start-up (INFO memory): the server's maxmemory-policy is not noeviction. At its limit it would delete secrets that nobody has read yet: set maxmemory-policy noeviction on the server",
+                "ST_REDIS_URL: check at start-up (INFO memory): the server's answer does not say what its maxmemory and its maxmemory_policy are, so they cannot be checked. Such a server is not supported",
+                "ST_REDIS_URL: check at start-up (probe put): the server's ACL refuses to store a secret. The user needs +set on the keys ~st1:*",
+                "ST_REDIS_URL: check at start-up (probe take): the server's ACL refuses to hand a secret out. The user needs +eval, and +get +pttl +setrange +del for the script, on the keys ~st1:*",
+                "ST_REDIS_URL: check at start-up (probe delete): the server's ACL refuses to destroy a secret. The user needs +del on the keys ~st1:*",
+            ]
+        );
+
+        for refusal in refusals {
+            let error = ConfigError::store(refusal);
+            // The log line names the setting, and there is no line to cite.
+            assert!(matches!(
+                error.key(),
+                Some(Key::RedisUrl | Key::RedisCaFile)
+            ));
+            assert_eq!(error.line(), None);
+            let reason = error.reason();
+            assert_eq!(reason, reason::refused(refusal));
+            // One line of plain text, and no longer than a line of the log
+            // may make it: nothing here has to be escaped anywhere.
+            assert!(reason.len() <= 300, "{reason}");
+            assert!(reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
+            assert!(!reason.contains(['"', '\\']), "{reason}");
+            // What a check of the server found names the check, by the
+            // name that the step has everywhere.
+            let step = match refusal {
+                Refusal::Settings(_) => None,
+                Refusal::Denied(step) => Some(step),
+                Refusal::NoLimit | Refusal::Evicts | Refusal::LimitUnknown => Some(Step::Limit),
+            };
+            let named = step.map(|step| format!("check at start-up ({}): ", step.name()));
+            match named {
+                Some(named) => assert!(reason.starts_with(&named), "{reason}"),
+                None => assert!(!reason.contains("check at start-up"), "{reason}"),
+            }
+        }
+        // The file of the authorities is read as the certificate files are,
+        // with the same bound, and refused in the same words.
+        assert_eq!(
+            reason::refused(Refusal::Settings(Unusable::CaUnreadable)),
+            reason::unloadable(TlsFailure::CertUnreadable)
+        );
+        assert_eq!(
+            reason::refused(Refusal::Settings(Unusable::CaTooLarge)),
+            reason::unloadable(TlsFailure::KeyTooLarge)
         );
     }
 }

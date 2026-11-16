@@ -706,15 +706,15 @@ mod tests {
         assert_eq!(limits.tls_handshake, Duration::from_secs(10));
         assert_eq!(limits.request_head, Duration::from_secs(10));
         assert_eq!(limits.max_header_bytes, 16 * 1024);
-        // The head, the largest upload and its short answer: 10 + 205 + 30.
-        assert_eq!(limits.connection_total, Duration::from_secs(245));
+        // The head, the largest upload and its short answer: 10 + 210 + 30.
+        assert_eq!(limits.connection_total, Duration::from_secs(250));
         assert_eq!(limits.drain, Duration::from_secs(20));
 
         // What the operator sets is what the listener gets.
         let config = settings(&[("ST_MAX_CONNECTIONS", "7"), ("ST_MAX_SECRET_BYTES", "29")]);
         let limits = Limits::from_config(&config);
         assert_eq!(limits.max_connections, 7);
-        assert_eq!(limits.connection_total, Duration::from_millis(85_001));
+        assert_eq!(limits.connection_total, Duration::from_millis(85_003));
     }
 
     /// The two listeners beside the application's have few connections and

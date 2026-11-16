@@ -19,9 +19,45 @@
 //! - **Delete** removes an item whatever reads it has left.
 //! - Nothing is ever retried in here: a retried write is how a consumed
 //!   secret comes back.
-//! - A store returns typed results and writes no log line. The HTTP layer
-//!   logs what happened to an item; the one exception is the corrupt counter
-//!   above, which only the store gets to see.
+//! - A store returns typed results and writes no log line about a request's
+//!   operation. The HTTP layer logs what happened to an item; the one
+//!   exception is the corrupt counter above, which only the store gets to
+//!   see.
+//!
+//! Where the backends differ:
+//!
+//! - The memory backend's items are lost with the process, and its
+//!   operations answer at once. The Redis backend's items outlive the
+//!   process, and each of its operations is a round trip to a server, which
+//!   can fail: with [`StoreError::Unavailable`] while the server cannot be
+//!   reached or cannot answer, with [`StoreError::Fatal`] when it refuses
+//!   this service as it is set up, and with [`StoreError::Unanswered`] when
+//!   the operation was sent and nothing came back that says what became of
+//!   it. Only the last may have been carried out all the same.
+//! - The Redis backend has one connection, and one operation at a time is
+//!   on it: the others wait for their turn, each for as long as it may then
+//!   take itself, and a connection that has to be made first is a part of
+//!   that wait. So an operation takes up to twice the time that it is
+//!   given, and one whose turn does not come in time was never sent.
+//! - The memory backend counts a lifetime itself, on two clocks, and a
+//!   clock that is set back does not let an item live longer (see
+//!   [`Store::put`]). The Redis backend hands the lifetime to its server,
+//!   which keeps it as a moment on the wall clock of its host. So there an
+//!   item is gone when its sender said only as long as that clock is not
+//!   set back: a server whose clock is stepped back by an hour hands every
+//!   item out for an hour longer.
+//! - A store that has room for nothing more answers a put with
+//!   [`StoreError::Full`]. The memory backend still answers a put under a
+//!   key that is taken with [`StoreError::Conflict`] then. A full server
+//!   refuses the command before it looks at the key, so there the answer is
+//!   `Full`. Nothing is changed either way.
+//! - The Redis backend watches over its server ([`Store::run_maintenance`])
+//!   and says in the log when it is lost and when it is back. It also asks
+//!   the server again, while the service runs, whether it still has a limit
+//!   and evicts nothing, and ends the service with a server that does not.
+//! - A memory store is there as soon as it is made. A server has to pass
+//!   the checks of [`Store::open`] first: a service does not start with one
+//!   that could drop a secret, or that it is not allowed to use as a store.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -30,13 +66,16 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::{
-    telemetry::StoreErrorKind,
+    config::Config,
+    telemetry::{StoreErrorKind, StoreWarning},
     types::{Reads, StoreKey},
 };
 
 pub mod memory;
+pub mod redis;
 
 pub use memory::MemoryStore;
+pub use redis::{RedisStore, Refusal, Unfit};
 
 /// The shortest lifetime an item can have. Redis cannot set an expiry of
 /// zero, so no backend is asked for one: [`Store::put`] raises anything
@@ -47,6 +86,8 @@ const MIN_TTL: Duration = Duration::from_millis(1);
 pub enum Store {
     /// Everything is held in this process and lost with it.
     Memory(MemoryStore),
+    /// Everything is held by a Redis or Valkey server.
+    Redis(RedisStore),
     /// No backend at all: every operation ends the way a test chose. The
     /// tests of the HTTP layer use it for the failures that no real backend
     /// produces on demand. Made by [`Store::failing`].
@@ -109,7 +150,9 @@ impl Store {
     /// and nowhere else: its client gets the same answer either way.
     pub fn calls(&self) -> usize {
         match self {
-            Store::Memory(_) => panic!("only a store without a backend counts its calls"),
+            Store::Memory(_) | Store::Redis(_) => {
+                panic!("only a store without a backend counts its calls")
+            }
             Store::Failing(failing) => failing.calls.load(Relaxed),
         }
     }
@@ -138,14 +181,50 @@ pub enum StoreError {
     Full,
     /// A live item already exists under this key.
     Conflict,
-    /// This operation failed; a later one may succeed. Over a network the
-    /// operation may still have been carried out.
+    /// This operation failed and was not carried out; a later one may
+    /// succeed.
     Unavailable(StoreErrorKind),
-    /// The store cannot work as it is set up, and no later attempt will.
+    /// This operation was sent to the store, and what became of it is not
+    /// known: no answer came in time, or the connection was lost, or what
+    /// came was no answer. It may have been carried out all the same. A
+    /// take may so have used a read that nobody was handed, and whoever
+    /// asked for it has to put that on record. Only a store that is asked
+    /// over a network has this to say.
+    Unanswered(StoreErrorKind),
+    /// The store cannot work as it is set up, and no later attempt will: the
+    /// server refuses the login, or its ACL refuses a command or a key. The
+    /// process cannot mend that, so it ends ([`Store::run_maintenance`]
+    /// returns), and the checks of the process that is started in its place
+    /// say what is wrong.
     Fatal(StoreErrorKind),
 }
 
 impl Store {
+    /// The store that the settings ask for, once it is fit to serve, and
+    /// what its operator should know of it: the service writes each of
+    /// those as a `store_warning` when it has started.
+    ///
+    /// The memory backend is made and is there. It always has one thing to
+    /// say, which is that it keeps nothing beyond the end of its process.
+    ///
+    /// The Redis backend is made, which sends nothing, and then put through
+    /// the checks of [`RedisStore::check`], which wait up to thirty seconds
+    /// for a server that is not there yet. This has to run on the runtime
+    /// that the store is then used on: its connection lives on the runtime
+    /// that made it. `Err` says why the service does not
+    /// start with the server, and nothing of the server or of the settings
+    /// is in it.
+    pub async fn open(config: &Config) -> Result<(Self, Vec<StoreWarning>), Unfit> {
+        let Some(redis) = &config.redis else {
+            let store = MemoryStore::new(config.memory_max_bytes);
+            return Ok((Store::Memory(store), vec![StoreWarning::LostOnRestart]));
+        };
+        let store = RedisStore::new(redis, config.store_timeout())
+            .map_err(|unusable| Unfit::Refused(Refusal::Settings(unusable)))?;
+        let warnings = store.check().await?;
+        Ok((Store::Redis(store), warnings))
+    }
+
     /// Stores `blob` under `key`, to be taken `reads` times within `ttl`.
     ///
     /// The key must hold no item: a live one gives [`StoreError::Conflict`]
@@ -164,6 +243,10 @@ impl Store {
     /// request body, keeps all of that buffer alive, and so does a buffer
     /// that was allocated with room to grow. The quota sees none of the
     /// rest.
+    ///
+    /// The Redis backend has the server count the lifetime, in whole
+    /// milliseconds and rounded up. It copies `blob` into the command that
+    /// it sends, and lets go of the buffer before that goes out.
     pub async fn put(
         &self,
         key: &StoreKey,
@@ -174,6 +257,7 @@ impl Store {
         let ttl = ttl.max(MIN_TTL);
         match self {
             Store::Memory(store) => store.put(key, blob, reads, ttl),
+            Store::Redis(store) => store.put(key, blob, reads, ttl).await,
             #[cfg(test)]
             Store::Failing(failing) => failing.call().await,
         }
@@ -186,6 +270,7 @@ impl Store {
     pub async fn take(&self, key: &StoreKey) -> Result<Option<Taken>, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.take(key)),
+            Store::Redis(store) => store.take(key).await,
             #[cfg(test)]
             Store::Failing(failing) => failing.call().await,
         }
@@ -195,6 +280,7 @@ impl Store {
     pub async fn delete(&self, key: &StoreKey) -> Result<bool, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.delete(key)),
+            Store::Redis(store) => store.delete(key).await,
             #[cfg(test)]
             Store::Failing(failing) => failing.call().await,
         }
@@ -205,6 +291,7 @@ impl Store {
         match self {
             // The map is in this process: there is nothing to reach.
             Store::Memory(_) => Ok(()),
+            Store::Redis(store) => store.ping().await,
             #[cfg(test)]
             Store::Failing(failing) => failing.failure.end().await,
         }
@@ -213,21 +300,36 @@ impl Store {
     /// Whether the store is working, as far as this process knows. This is
     /// the flag that `GET /readyz` reads: it is answered from memory and
     /// never calls the store.
+    ///
+    /// No operation is held back because of it. Each one is tried, and
+    /// succeeds or fails by itself.
     pub fn is_up(&self) -> bool {
         match self {
             // The map is in this process: it cannot be down while this runs.
             // A full store is up too, and serves every read.
             Store::Memory(_) => true,
+            // What the monitor of `run_maintenance` and the operations of
+            // the requests have found.
+            Store::Redis(store) => store.is_up(),
             #[cfg(test)]
             Store::Failing(_) => false,
         }
     }
 
-    /// The backend's housekeeping. It never returns: `main` spawns it once
-    /// and treats its end like the end of any other long-lived task.
+    /// What a backend does besides answering: the memory backend drops its
+    /// expired items, and the Redis backend watches over its server.
+    ///
+    /// It does not return while the store can work, and `main` spawns it
+    /// once and treats its end like the end of any other long-lived task.
+    /// That is also how a store that can work no longer ends the service:
+    /// the Redis backend's returns when an operation of it has failed with
+    /// [`StoreError::Fatal`], whoever asked for that operation, when what
+    /// answers its pings is no server of its kind, and when its server is
+    /// no longer set up to keep every secret.
     pub async fn run_maintenance(&self) {
         match self {
             Store::Memory(store) => store.sweep_forever().await,
+            Store::Redis(store) => store.monitor().await,
             #[cfg(test)]
             Store::Failing(_) => std::future::pending().await,
         }
@@ -238,6 +340,7 @@ impl Store {
     pub fn items_lost_at_shutdown(&self) -> Option<u64> {
         match self {
             Store::Memory(store) => Some(store.live_items()),
+            Store::Redis(_) => None,
             #[cfg(test)]
             Store::Failing(_) => None,
         }
