@@ -56,8 +56,8 @@
 #   ST_CREATE_ALLOW_CIDRS cannot be used.
 # - Valkey keeps secrets in memory only. Restarting Valkey, or "compose down",
 #   discards the secrets that were still waiting; restarting the app does not.
-# - Sizing: if you raise ST_MAX_SECRET_BYTES or ST_MAX_INFLIGHT_BYTES, raise the
-#   two memory limits below as their comments say.
+# - Sizing: if you raise ST_MAX_SECRET_BYTES, ST_MAX_INFLIGHT_BYTES or
+#   ST_MAX_CONNECTIONS, raise the memory limits below as their comments say.
 # - A wrong setting makes the app exit with code 2 and Docker restart it in a
 #   loop: "docker compose logs app" names the setting.
 # - "restart: always" brings the stack back after a reboot and after a crash
@@ -149,12 +149,13 @@ services:
       - ALL
     security_opt:
       - no-new-privileges
-    # The app's own worst case with the default settings is 448 MiB
-    # (ST_MAX_INFLIGHT_BYTES x 3.5 on the Redis backend; "secrets-transfer
-    # check" prints it). No swap and no core dump, so nothing it holds reaches
-    # a disk.
-    mem_limit: 640m
-    memswap_limit: 640m
+    # The app's own worst case with the default settings is 576 MiB
+    # (ST_MAX_INFLIGHT_BYTES x 3.5 on the Redis backend, plus 256 KiB for each
+    # of ST_MAX_CONNECTIONS; "secrets-transfer check" prints it as the memory
+    # ceiling). The limit leaves 128 MiB above that for the process itself.
+    # No swap and no core dump, so nothing it holds reaches a disk.
+    mem_limit: 704m
+    memswap_limit: 704m
     ulimits:
       core: 0
       nofile:

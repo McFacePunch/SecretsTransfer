@@ -44,7 +44,7 @@ test('send() then receive() round trips a text, once', async () => {
   const first = await receive(link, { fetch: server.fetch });
   assert.deepEqual(first.item, { kind: 'text', text: 'the launch code' });
   assert.equal(first.remaining, 0);
-  assert.equal(first.expiresIn, 86400);
+  assert.equal(first.expiresIn, 0, 'the last view leaves no lifetime');
 
   await failsWith(receive(link, { fetch: server.fetch }), ApiError, 'not_found');
 

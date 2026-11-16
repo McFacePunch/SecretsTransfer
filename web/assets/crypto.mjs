@@ -182,10 +182,12 @@ export async function parseLink(hashOrUrl) {
 }
 
 /**
- * Makes a file name safe to show and to save under. Used on both sides: before a name is
+ * Cleans a file name before it is shown or saved under. Used on both sides: before a name is
  * encrypted and again after it is decrypted, because the sender is not trusted.
+ * It removes paths, control and direction characters and the characters Windows reserves.
  * The result is never empty, at most 100 characters and at most 255 bytes of UTF-8, never the
  * name of a Windows device, and the same when it is put through this function again.
+ * It does not make a name trustworthy: "photo.jpg.exe" passes unchanged.
  *
  * @param {unknown} name
  * @returns {string}

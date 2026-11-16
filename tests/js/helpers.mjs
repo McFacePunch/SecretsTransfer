@@ -138,8 +138,10 @@ export function fakeServer(configOverrides = {}, { expiresIn = (ttl) => ttl } = 
     }
 
     if (path === '/api/v1/secrets') {
-      if (!config.create_allowed) return error(403, 'create_not_allowed');
+      // The checks come in the order of the real server (docs/PROTOCOL.md, section 8).
       if (request.headers['content-type'] !== 'application/octet-stream') return error(415, 'unsupported_media_type');
+      if (request.body.length > config.max_bytes) return error(413, 'too_large');
+      if (request.body.length < 29) return error(400, 'bad_request');
       const query = new URLSearchParams(request.query);
       const ttl = Number(query.get('ttl'));
       const readsText = query.get('reads') ?? '';
@@ -148,8 +150,8 @@ export function fakeServer(configOverrides = {}, { expiresIn = (ttl) => ttl } = 
       if (!/^\d+$/.test(query.get('ttl') ?? '') || ttl < config.ttl.min || ttl > config.ttl.max || !readsOk) {
         return error(400, 'bad_request');
       }
-      if (request.body.length > config.max_bytes) return error(413, 'too_large');
-      if (request.body.length < 29 || request.body[0] !== 1) return error(400, 'bad_request');
+      if (!config.create_allowed) return error(403, 'create_not_allowed');
+      if (request.body[0] !== 1) return error(400, 'bad_request');
       const id = randomBytes(16).toString('hex');
       const granted = expiresIn(ttl);
       store.set(id, { blob: Buffer.from(request.body), reads, ttl: granted });
@@ -162,17 +164,22 @@ export function fakeServer(configOverrides = {}, { expiresIn = (ttl) => ttl } = 
       const item = store.get(id);
       if (!item) return error(404, 'not_found');
       let remaining = 'unlimited';
+      // Like the real server: 0 once this view has destroyed the item.
+      let left = item.ttl;
       if (item.reads !== 255) {
         item.reads -= 1;
         remaining = String(item.reads);
-        if (item.reads === 0) store.delete(id);
+        if (item.reads === 0) {
+          store.delete(id);
+          left = 0;
+        }
       }
       return {
         status: 200,
         headers: {
           'content-type': 'application/octet-stream',
           'x-reads-remaining': remaining,
-          'x-expires-in': String(item.ttl),
+          'x-expires-in': String(left),
         },
         body: item.blob,
       };
