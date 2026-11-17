@@ -30,7 +30,7 @@ cargo build --release --locked
 
 Open <http://127.0.0.1:8080>. Without any setting the server listens on that address only, keeps the secrets in its own memory, where a restart loses them, and writes its log to standard output as JSON lines. Ctrl-C stops it.
 
-Plain HTTP is acceptable here and nowhere else. Browsers offer the encryption functions to a page only over HTTPS or on the local machine, and a connection to `127.0.0.1` never leaves the machine. On an address that is not loopback the server refuses to start with plain HTTP until it is told what stands in front of it, and the pages that encrypt (create, reveal and the generator), fetched over plain HTTP from another machine, show a fixed message and send nothing.
+Plain HTTP is acceptable here and nowhere else. Browsers offer the encryption functions to a page only over HTTPS or on the local machine, and a connection to `127.0.0.1` never leaves the machine. With `ST_LISTEN` on an address that is not loopback, the server refuses to start with plain HTTP until it is told what stands in front of it, and the pages that encrypt (create, reveal and the generator), fetched over plain HTTP from another machine, show a fixed message and send nothing.
 
 ### The container image
 
@@ -135,7 +135,7 @@ What is lost: every connection comes from the balancer, so no client address is 
 
 ## Using it
 
-- **Create.** On the start page, enter a text or choose a file, choose when the link expires (5 minutes, 1 hour, 1 day or 7 days) and how often it opens (once, a set number of times, or any number of times until it expires), and press **Create link**. The operator's settings bound these choices and the size, which is just under 10 MiB with the defaults.
+- **Create.** On the start page, enter a text or choose a file, choose when the link expires (5 minutes, 1 hour, 1 day or 7 days) and how often it opens (once, a set number of times, or any number of times until it expires), and press **Create link**. The operator's settings bound these choices and the size, which is just under 10 MiB with the defaults. Of the four lifetimes the page offers those that the operator allows, and where the operator's default is none of them, it offers that as a choice of its own and starts on it.
 - **Share.** Copy the link and send it over a channel you trust. Whoever has the link can open the secret, and can destroy it.
 - **Reveal.** The recipient opens the link and presses **Reveal secret**. A text is shown and can be copied. A file is shown with its name and size and is saved with **Download file**. The page says whether this was the last view, how many are left, or until when the secret stays available.
 - **Destroy.** **Destroy now**, on either page, removes the secret for everyone.

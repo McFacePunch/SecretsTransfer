@@ -73,10 +73,12 @@
 		# sends, unless the client said "Connection: close". A client that
 		# sends nothing for a minute is cut off (read_body_idle, a default of
 		# Caddy), with that answer or without it.
-		# One answer of the app may be replaced by a 502 of Caddy's own
+		# An answer of the app may be replaced by a 502 of Caddy's own
 		# over HTTP/1.1: the 413 for an upload that is larger than the app
 		# allows and is sent all the same. The app refuses it from the head
-		# and closes the connection with the body unread.
+		# and closes the connection with the body unread, as it does an
+		# upload of another media type (415), one without a length (411)
+		# and one that its rules against other sites turn away (403).
 		# "enable_full_duplex" would pass such an answer on at once over
 		# HTTP/1.1 as well, and is left out on purpose: with it Caddy no
 		# longer cuts off a client that then sends nothing, and the

@@ -66,7 +66,10 @@
 #   loop: "docker compose logs app" names the setting. A name that is no
 #   setting (a typing error) is the exception: the log does not repeat it and
 #   says only "unknown setting", and "docker compose run --rm app check"
-#   prints the name.
+#   prints the name. (A name that starts with ST_ and has not the shape of a
+#   setting's name, ST_ and capitals, digits or underscores, is printed by
+#   neither: both say only that such a name is set. A name that does not
+#   start with ST_ is ignored, and neither says anything of it.)
 # - "restart: always" brings the stack back after a reboot and after a crash
 #   of the Docker daemon. It also brings back containers that were stopped
 #   with "docker compose stop" the next time the daemon starts: use "docker

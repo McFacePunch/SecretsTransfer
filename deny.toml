@@ -29,7 +29,9 @@ deny = [
     # One TLS stack (rustls + aws-lc-rs). No OpenSSL, no platform TLS.
     { crate = "openssl-sys", reason = "rustls only" },
     { crate = "native-tls", reason = "rustls only" },
-    # One crypto provider.
+    # One crypto provider. Cargo.lock names ring all the same, as an optional
+    # dependency of rustls-webpki that no feature of this build turns on. No
+    # build compiles it: `cargo tree --target all -i ring` finds nothing.
     { crate = "ring", reason = "aws-lc-rs is the only crypto provider" },
 ]
 
