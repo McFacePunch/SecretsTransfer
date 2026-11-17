@@ -987,10 +987,12 @@ export async function startInstance(binary, settings = {}, { name = 'the instanc
 // Values that must not be in a server's output
 // ---------------------------------------------------------------------------------------------
 //
-// The search is the one of tests/log_hygiene.rs. A value is looked for as it is, in hex, as the
-// decimal numbers of its bytes, and in base64 in both alphabets wherever it stands in what was
-// encoded. Each of these forms counts as found when any PIECE characters of it are in the text,
-// so a value that was cut short on its way into a line is found as well. Text forms are compared
+// The search is the one of tests/log_hygiene.rs (tests/hidden/mod.rs), with the same names for
+// what it finds: a form that is added to one of the two belongs in the other. A value is looked
+// for as it is, in hex, as the decimal numbers of its bytes, as the one whole number that eight
+// or sixteen bytes are, and in base64 in both alphabets wherever it stands in what was encoded.
+// Each of these forms counts as found when any PIECE characters of it are in the text, so a
+// value that was cut short on its way into a line is found as well. Text forms are compared
 // without regard to case and with everything left out that is neither a letter nor a digit: an
 // id written with dashes, bytes printed as a list of numbers and a percent-encoded path are
 // found like the plain value.
@@ -1022,6 +1024,14 @@ function squeezed(text) {
   return text.replace(/[^A-Za-z0-9]+/g, '').toLowerCase();
 }
 
+/**
+ * `bytes` as one whole number in decimal, the first of them the highest: what is printed of an
+ * id that a program holds as one 128-bit number, or of a request's random value as one of 64.
+ */
+function wholeNumber(bytes) {
+  return BigInt(`0x${bytes.toString('hex')}`).toString();
+}
+
 // A log line starts with the time it was written, and the digits of a time are the only long
 // run of digits in a line. They are taken out before the search, so that the decimal form of a
 // value cannot be "found" in a time by chance. Only text of exactly this shape is taken out.
@@ -1044,11 +1054,16 @@ export class Hidden {
 
   /**
    * @param {string} place what the value is, for the message of a failure: "the id of the file link"
-   * @param {string | Uint8Array} value at least PIECE bytes
+   * @param {string | Uint8Array} value at least PIECE bytes, or the eight bytes of a number.
+   *   Eight bytes are hidden for the number that they are: of such a value every form is
+   *   looked for that has a piece, as its hex always has, and what is too short to be told
+   *   apart, its base64 among it, is left out. They have to be given as bytes: text of eight
+   *   characters would not be looked for as text, and is refused like any other short one
    */
   hide(place, value) {
     const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value);
-    if (bytes.length < PIECE) throw new Error(`test bug: ${place} is too short to be told apart`);
+    const number = typeof value !== 'string' && bytes.length === 8;
+    if (bytes.length < PIECE && !number) throw new Error(`test bug: ${place} is too short to be told apart`);
     this.#values.push({ place, bytes });
     this.#pieces = null;
   }
@@ -1084,6 +1099,15 @@ export class Hidden {
       if (bytes.every((byte) => byte < 0x80)) add(squeezedText, squeezed(bytes.toString('latin1')), [place, 'as it is']);
       add(squeezedText, bytes.toString('hex'), [place, 'in hex']);
       add(squeezedText, Array.from(bytes).join(''), [place, 'as decimal numbers']);
+      // Eight bytes and sixteen are what a program can hold as one whole number, read from the
+      // first byte on or from the last, and a number is written in decimal. That has no piece
+      // in common with the hex of the bytes, nor with the numbers of the single bytes. A number
+      // of fewer digits than a piece has is left out, as every form is that is so short: so
+      // small a number is in any log, as a count or as a size.
+      if (bytes.length === 8 || bytes.length === 16) {
+        add(squeezedText, wholeNumber(bytes), [place, 'as one whole number']);
+        add(squeezedText, wholeNumber(Buffer.from(bytes).reverse()), [place, 'as one whole number, its last byte first']);
+      }
       for (const text of base64AtAnyAlignment(bytes, false)) add(asWritten, text, [place, 'in base64']);
       for (const text of base64AtAnyAlignment(bytes, true)) add(asWritten, text, [place, 'in URL-safe base64']);
     }

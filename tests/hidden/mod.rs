@@ -1,12 +1,18 @@
 //! How a value that must stay hidden is looked for in what the service
-//! writes: its log, and the two output streams of its binary.
+//! gives out: its log, the two output streams of its binary, and its
+//! metrics.
 //!
 //! A value does not have to stand in a line as it is to be given away. So
 //! the search looks for every piece of it, of twelve characters, in every
 //! form that a formatter could have put it in: as it is, in another letter
-//! case, in hex, as the decimal numbers of its bytes, in base64 of either
-//! alphabet at any alignment, percent-encoded as a URL has it, and broken up
-//! by punctuation.
+//! case, in hex, as the decimal numbers of its bytes, as the one whole
+//! number that eight or sixteen bytes are, in base64 of either alphabet at
+//! any alignment, percent-encoded as a URL has it, and broken up by
+//! punctuation.
+//!
+//! `tests/support.mjs` has the same search for the tests that are written
+//! in JavaScript, with the same names for what it finds. A form that is
+//! added to one of the two belongs in the other.
 //!
 //! The test files that share this are each a program of their own, and
 //! each takes from here what it needs. So what one of them does not use is
@@ -36,6 +42,15 @@ pub fn unhex(text: &str) -> Vec<u8> {
 /// The bytes as decimal numbers, one after the other.
 pub fn decimal(bytes: &[u8]) -> String {
     bytes.iter().map(u8::to_string).collect()
+}
+
+/// The bytes as one whole number in decimal, the first of them the highest:
+/// what is printed of an id that a program holds as a `u128`, or of a
+/// request's random value as a `u64`. Up to sixteen bytes make such a
+/// number.
+pub fn whole_number<'a>(bytes: impl Iterator<Item = &'a u8>) -> String {
+    let number = bytes.fold(0_u128, |number, byte| (number << 8) | u128::from(*byte));
+    number.to_string()
 }
 
 /// Base64 without padding.
@@ -150,6 +165,35 @@ fn forms(hidden: &Hidden) -> Vec<(&'static str, String, Haystack)> {
         for text in base64_at_any_alignment(&hidden.bytes, alphabet) {
             forms.push((name, text, Haystack::AsWritten));
         }
+    }
+    // Eight bytes and sixteen are what a program can hold as one whole
+    // number, read from the first byte on or from the last, and a number is
+    // written in decimal. That has no piece in common with the hex of the
+    // bytes, nor with the numbers of the single bytes. A number of fewer
+    // digits than a piece has is left out: so small a number is in any log,
+    // as a count or as a size.
+    if matches!(hidden.bytes.len(), 8 | 16) {
+        let bytes = hidden.bytes.iter();
+        for (name, number) in [
+            ("as one whole number", whole_number(bytes.clone())),
+            (
+                "as one whole number, its last byte first",
+                whole_number(bytes.rev()),
+            ),
+        ] {
+            if number.len() >= PIECE {
+                forms.push((name, number, Haystack::Squeezed));
+            }
+        }
+    }
+    // Eight bytes are fewer than a piece, and are hidden for the number
+    // that they are. Of such a value every form is looked for that has a
+    // piece, as its hex always has. What is too short to be told apart,
+    // its base64 among it, is left out. So is its text, where the bytes
+    // happen to be text: a name of eight letters is not hidden by this,
+    // and has to be looked for in another way.
+    if hidden.bytes.len() == 8 {
+        forms.retain(|(_, form, _)| form.len() >= PIECE);
     }
     forms
 }

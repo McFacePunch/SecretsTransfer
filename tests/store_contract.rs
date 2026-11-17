@@ -116,10 +116,17 @@ fn pattern(len: usize) -> Bytes {
     bytes.into()
 }
 
+/// Whether whoever asked for a put or a take still waits for its result,
+/// which a store may ask before it sends either. A test that awaits its
+/// call does.
+fn awaited() -> bool {
+    true
+}
+
 /// A take that has to find the item.
 async fn take(store: &Store, key: &StoreKey) -> Taken {
     store
-        .take(key)
+        .take(key, awaited)
         .await
         .unwrap()
         .expect("the item should be there")
@@ -127,7 +134,7 @@ async fn take(store: &Store, key: &StoreKey) -> Taken {
 
 /// Nothing to read and nothing to destroy.
 async fn assert_gone(store: &Store, key: &StoreKey) {
-    assert!(store.take(key).await.unwrap().is_none());
+    assert!(store.take(key, awaited).await.unwrap().is_none());
     assert!(!store.delete(key).await.unwrap());
 }
 
@@ -542,7 +549,10 @@ async fn a_blob_comes_back_byte_for_byte(store: &Store) {
     ];
     for blob in blobs {
         let key = fresh_key();
-        store.put(&key, blob.clone(), ONCE, HOUR).await.unwrap();
+        store
+            .put(&key, blob.clone(), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         let taken = take(store, &key).await;
         // Not `assert_eq`, which would print megabytes when it fails.
         assert!(taken.blob == blob, "{} bytes came back changed", blob.len());
@@ -561,7 +571,10 @@ async fn a_take_reports_the_reads_and_the_lifetime_that_are_left(store: &Store) 
     for (reads, left) in cases {
         for ttl in [Duration::from_secs(90), HOUR, 7 * 24 * HOUR] {
             let key = fresh_key();
-            store.put(&key, pattern(64), reads, ttl).await.unwrap();
+            store
+                .put(&key, pattern(64), reads, ttl, awaited)
+                .await
+                .unwrap();
             let taken = take(store, &key).await;
             assert_eq!(taken.remaining, left);
             // All of the lifetime, less the moment between the two calls.
@@ -575,17 +588,20 @@ async fn a_take_reports_the_reads_and_the_lifetime_that_are_left(store: &Store) 
 async fn a_one_read_item_is_delivered_once(store: &Store) {
     let key = fresh_key();
     // An item that was never stored is no error, it is just not there.
-    assert!(store.take(&key).await.unwrap().is_none());
+    assert!(store.take(&key, awaited).await.unwrap().is_none());
 
-    store.put(&key, pattern(100), ONCE, HOUR).await.unwrap();
+    store
+        .put(&key, pattern(100), ONCE, HOUR, awaited)
+        .await
+        .unwrap();
     let taken = take(store, &key).await;
     assert_eq!(taken.blob, pattern(100));
     assert_eq!(taken.remaining, None);
     // That read deleted it. There is no second one, however often it is
     // asked for, and nothing is left to destroy.
-    assert!(store.take(&key).await.unwrap().is_none());
+    assert!(store.take(&key, awaited).await.unwrap().is_none());
     assert!(!store.delete(&key).await.unwrap());
-    assert!(store.take(&key).await.unwrap().is_none());
+    assert!(store.take(&key, awaited).await.unwrap().is_none());
 }
 
 async fn an_n_read_item_is_delivered_exactly_n_times(store: &Store) {
@@ -593,7 +609,7 @@ async fn an_n_read_item_is_delivered_exactly_n_times(store: &Store) {
         let key = fresh_key();
         let blob = pattern(usize::from(reads));
         store
-            .put(&key, blob.clone(), limited(reads), HOUR)
+            .put(&key, blob.clone(), limited(reads), HOUR, awaited)
             .await
             .unwrap();
         let mut lifetime_left = HOUR;
@@ -618,7 +634,7 @@ async fn an_n_read_item_is_delivered_exactly_n_times(store: &Store) {
 async fn an_unlimited_item_is_still_there_after_many_takes(store: &Store) {
     let key = fresh_key();
     store
-        .put(&key, pattern(40), Reads::Unlimited, HOUR)
+        .put(&key, pattern(40), Reads::Unlimited, HOUR, awaited)
         .await
         .unwrap();
     // More takes than a counter byte could count.
@@ -637,7 +653,10 @@ async fn an_unlimited_item_is_still_there_after_many_takes(store: &Store) {
 async fn nothing_but_the_put_sets_the_deadline(store: &Store) {
     for reads in [limited(3), Reads::Unlimited] {
         let key = fresh_key();
-        store.put(&key, pattern(10), reads, HOUR).await.unwrap();
+        store
+            .put(&key, pattern(10), reads, HOUR, awaited)
+            .await
+            .unwrap();
 
         pass(SOON).await;
         let first = take(store, &key).await;
@@ -647,7 +666,7 @@ async fn nothing_but_the_put_sets_the_deadline(store: &Store) {
         // started the hour again, the next read would find more time left
         // than the bound below allows.
         assert_eq!(
-            store.put(&key, pattern(10), reads, HOUR).await,
+            store.put(&key, pattern(10), reads, HOUR, awaited).await,
             Err(StoreError::Conflict)
         );
 
@@ -677,7 +696,10 @@ async fn an_item_that_has_been_read_still_expires_when_its_put_said(store: &Stor
     for reads in [limited(3), Reads::Unlimited] {
         let (read, destroyed) = (fresh_key(), fresh_key());
         for key in [&read, &destroyed] {
-            store.put(key, pattern(10), reads, LIFETIME).await.unwrap();
+            store
+                .put(key, pattern(10), reads, LIFETIME, awaited)
+                .await
+                .unwrap();
         }
         items.push((read, destroyed));
     }
@@ -695,7 +717,7 @@ async fn an_item_that_has_been_read_still_expires_when_its_put_said(store: &Stor
     // second from here.
     pass(LIFETIME / 2).await;
     for (read, destroyed) in &items {
-        assert!(store.take(read).await.unwrap().is_none());
+        assert!(store.take(read, awaited).await.unwrap().is_none());
         assert!(!store.delete(destroyed).await.unwrap());
     }
 }
@@ -707,16 +729,19 @@ async fn delete_destroys_an_item_once(store: &Store) {
     // Whatever reads an item has left, it is gone at once and only once.
     for reads in [ONCE, limited(9), Reads::Unlimited] {
         let key = fresh_key();
-        store.put(&key, pattern(10), reads, HOUR).await.unwrap();
+        store
+            .put(&key, pattern(10), reads, HOUR, awaited)
+            .await
+            .unwrap();
         assert!(store.delete(&key).await.unwrap());
         assert!(!store.delete(&key).await.unwrap());
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, awaited).await.unwrap().is_none());
     }
 
     // The same for an item that has been read before.
     let key = fresh_key();
     store
-        .put(&key, pattern(10), limited(3), HOUR)
+        .put(&key, pattern(10), limited(3), HOUR, awaited)
         .await
         .unwrap();
     assert_eq!(take(store, &key).await.remaining, Some(limited(2)));
@@ -727,7 +752,7 @@ async fn delete_destroys_an_item_once(store: &Store) {
     // nothing has asked for it since it was put.
     let key = fresh_key();
     store
-        .put(&key, pattern(10), ONCE, Duration::from_millis(1))
+        .put(&key, pattern(10), ONCE, Duration::from_millis(1), awaited)
         .await
         .unwrap();
     pass(SOON).await;
@@ -737,7 +762,7 @@ async fn delete_destroys_an_item_once(store: &Store) {
 async fn a_put_under_a_live_key_is_a_conflict_and_changes_nothing(store: &Store) {
     let key = fresh_key();
     store
-        .put(&key, pattern(100), limited(4), HOUR)
+        .put(&key, pattern(100), limited(4), HOUR, awaited)
         .await
         .unwrap();
     assert_eq!(take(store, &key).await.remaining, Some(limited(3)));
@@ -751,7 +776,7 @@ async fn a_put_under_a_live_key_is_a_conflict_and_changes_nothing(store: &Store)
     ];
     for (blob, reads, ttl) in refused {
         assert_eq!(
-            store.put(&key, blob, reads, ttl).await,
+            store.put(&key, blob, reads, ttl, awaited).await,
             Err(StoreError::Conflict)
         );
     }
@@ -773,11 +798,17 @@ async fn a_put_under_a_live_key_is_a_conflict_and_changes_nothing(store: &Store)
 
 async fn a_key_is_free_again_once_its_item_is_gone(store: &Store) {
     let key = fresh_key();
-    store.put(&key, pattern(1), ONCE, HOUR).await.unwrap();
+    store
+        .put(&key, pattern(1), ONCE, HOUR, awaited)
+        .await
+        .unwrap();
 
     // Consumed.
     assert_eq!(take(store, &key).await.blob, pattern(1));
-    store.put(&key, pattern(2), limited(2), HOUR).await.unwrap();
+    store
+        .put(&key, pattern(2), limited(2), HOUR, awaited)
+        .await
+        .unwrap();
     let second = take(store, &key).await;
     assert_eq!(second.blob, pattern(2));
     assert_eq!(second.remaining, Some(ONCE));
@@ -785,13 +816,22 @@ async fn a_key_is_free_again_once_its_item_is_gone(store: &Store) {
     // Destroyed.
     assert!(store.delete(&key).await.unwrap());
     store
-        .put(&key, pattern(3), Reads::Unlimited, Duration::from_millis(1))
+        .put(
+            &key,
+            pattern(3),
+            Reads::Unlimited,
+            Duration::from_millis(1),
+            awaited,
+        )
         .await
         .unwrap();
 
     // Expired.
     pass(SOON).await;
-    store.put(&key, pattern(4), limited(2), HOUR).await.unwrap();
+    store
+        .put(&key, pattern(4), limited(2), HOUR, awaited)
+        .await
+        .unwrap();
     let fourth = take(store, &key).await;
     assert_eq!(fourth.blob, pattern(4));
     assert_eq!(fourth.remaining, Some(ONCE));
@@ -804,13 +844,16 @@ async fn a_zero_ttl_is_the_shortest_lifetime_and_not_an_error(store: &Store) {
     for ttl in [Duration::ZERO, Duration::from_nanos(1)] {
         let key = fresh_key();
         store
-            .put(&key, pattern(10), Reads::Unlimited, ttl)
+            .put(&key, pattern(10), Reads::Unlimited, ttl, awaited)
             .await
             .unwrap();
         pass(SOON).await;
         assert_gone(store, &key).await;
         // And an item that has expired is no longer in the way.
-        store.put(&key, pattern(11), ONCE, HOUR).await.unwrap();
+        store
+            .put(&key, pattern(11), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         assert_eq!(take(store, &key).await.blob, pattern(11));
     }
 }
@@ -825,27 +868,27 @@ async fn a_store_returns_results_and_writes_no_log_line(store: &Store) {
 
     // A put, and a put that is refused.
     store
-        .put(&key, pattern(40), limited(2), HOUR)
+        .put(&key, pattern(40), limited(2), HOUR, awaited)
         .await
         .unwrap();
     assert_eq!(
-        store.put(&key, pattern(40), ONCE, HOUR).await,
+        store.put(&key, pattern(40), ONCE, HOUR, awaited).await,
         Err(StoreError::Conflict)
     );
     // A read that leaves a read behind, the last read, and a miss.
     assert_eq!(take(store, &key).await.remaining, Some(ONCE));
     assert_eq!(take(store, &key).await.remaining, None);
-    assert!(store.take(&key).await.unwrap().is_none());
+    assert!(store.take(&key, awaited).await.unwrap().is_none());
     // An item that expired, found by a read.
     store
-        .put(&key, pattern(40), ONCE, Duration::ZERO)
+        .put(&key, pattern(40), ONCE, Duration::ZERO, awaited)
         .await
         .unwrap();
     pass(SOON).await;
     assert_gone(store, &key).await;
     // A delete, and a delete of nothing.
     store
-        .put(&key, pattern(40), Reads::Unlimited, HOUR)
+        .put(&key, pattern(40), Reads::Unlimited, HOUR, awaited)
         .await
         .unwrap();
     assert!(store.delete(&key).await.unwrap());
@@ -867,13 +910,16 @@ fn delivered(takes: &[Vec<Option<Taken>>], item: usize) -> Vec<&Taken> {
 /// would otherwise be waited for once for every item of every racer, which
 /// is hours before the test fails.
 async fn take_in_a_race(store: &Store, key: &StoreKey) -> Option<Taken> {
-    store.take(key).await.expect("a take of a race")
+    store.take(key, awaited).await.expect("a take of a race")
 }
 
 async fn concurrent_takes_of_a_one_read_item_deliver_it_once(store: &Store, length: Race) {
     let keys = length.fresh_keys();
     for (item, key) in keys.iter().enumerate() {
-        store.put(key, numbered(item), ONCE, HOUR).await.unwrap();
+        store
+            .put(key, numbered(item), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
     }
     let takes = race(length, |_, item| take_in_a_race(store, &keys[item]));
     for (item, key) in keys.iter().enumerate() {
@@ -889,7 +935,7 @@ async fn concurrent_takes_of_a_seven_read_item_deliver_it_seven_times(store: &St
     let keys = length.fresh_keys();
     for (item, key) in keys.iter().enumerate() {
         store
-            .put(key, numbered(item), limited(7), HOUR)
+            .put(key, numbered(item), limited(7), HOUR, awaited)
             .await
             .unwrap();
     }
@@ -916,7 +962,7 @@ async fn concurrent_puts_under_one_key_store_exactly_one(store: &Store, length: 
     // beforehand, so that a racer spends its lap in the store and not on them.
     let blobs: Vec<Bytes> = (0..RACERS).map(|racer| pattern(racer + 1)).collect();
     let puts = race(length, |racer, item| {
-        let put = store.put(&keys[item], blobs[racer].clone(), ONCE, HOUR);
+        let put = store.put(&keys[item], blobs[racer].clone(), ONCE, HOUR, awaited);
         async move {
             let put = put.await;
             // Stored, or refused for the item that is there. A racer whose
@@ -944,7 +990,7 @@ async fn takes_racing_deletes_have_exactly_one_winner(store: &Store, length: Rac
     /// other half to destroy it.
     async fn read_or_destroy(store: &Store, key: &StoreKey, racer: usize) -> bool {
         if racer.is_multiple_of(2) {
-            store.take(key).await.unwrap().is_some()
+            store.take(key, awaited).await.unwrap().is_some()
         } else {
             store.delete(key).await.unwrap()
         }
@@ -952,7 +998,10 @@ async fn takes_racing_deletes_have_exactly_one_winner(store: &Store, length: Rac
 
     let keys = length.fresh_keys();
     for key in &keys {
-        store.put(key, pattern(8), ONCE, HOUR).await.unwrap();
+        store
+            .put(key, pattern(8), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
     }
     let wins = race(length, |racer, item| {
         read_or_destroy(store, &keys[item], racer)
@@ -1014,9 +1063,12 @@ mod memory_only {
             .unwrap();
         let key = fresh_key();
         runtime.block_on(async {
-            store.put(&key, pattern(10), ONCE, HOUR).await.unwrap();
             store
-                .put(&fresh_key(), pattern(10), ONCE, HOUR)
+                .put(&key, pattern(10), ONCE, HOUR, awaited)
+                .await
+                .unwrap();
+            store
+                .put(&fresh_key(), pattern(10), ONCE, HOUR, awaited)
                 .await
                 .unwrap();
             assert_eq!(take(&store, &key).await.blob, pattern(10));
@@ -1042,7 +1094,7 @@ mod memory_only {
         let (read, destroyed, reused) = (fresh_key(), fresh_key(), fresh_key());
         for key in [&read, &destroyed, &reused] {
             store
-                .put(key, pattern(10), Reads::Unlimited, seconds(60))
+                .put(key, pattern(10), Reads::Unlimited, seconds(60), awaited)
                 .await
                 .unwrap();
         }
@@ -1057,9 +1109,12 @@ mod memory_only {
         // nothing to destroy, and nothing in the way of a new item.
         advance(Duration::from_nanos(1)).await;
         assert_eq!(store.items_lost_at_shutdown(), Some(0));
-        assert!(store.take(&read).await.unwrap().is_none());
+        assert!(store.take(&read, awaited).await.unwrap().is_none());
         assert!(!store.delete(&destroyed).await.unwrap());
-        store.put(&reused, pattern(11), ONCE, HOUR).await.unwrap();
+        store
+            .put(&reused, pattern(11), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         assert_eq!(take(&store, &reused).await.blob, pattern(11));
     }
 
@@ -1068,7 +1123,7 @@ mod memory_only {
         let store = with_quota(ROOMY);
         let key = fresh_key();
         store
-            .put(&key, pattern(10), Reads::Unlimited, seconds(100))
+            .put(&key, pattern(10), Reads::Unlimited, seconds(100), awaited)
             .await
             .unwrap();
         assert_all_but_a_moment_is_left(take(&store, &key).await.expires_in, seconds(100));
@@ -1086,7 +1141,7 @@ mod memory_only {
         let store = with_quota(ROOMY);
         let key = fresh_key();
         store
-            .put(&key, pattern(10), limited(3), seconds(100))
+            .put(&key, pattern(10), limited(3), seconds(100), awaited)
             .await
             .unwrap();
 
@@ -1111,15 +1166,44 @@ mod memory_only {
         let key = fresh_key();
         let blob = pattern(10);
         assert_eq!(
-            store.put(&key, blob.clone(), ONCE, Duration::MAX).await,
+            store
+                .put(&key, blob.clone(), ONCE, Duration::MAX, awaited)
+                .await,
             Err(StoreError::Unavailable(StoreErrorKind::Internal))
         );
         // Nothing was stored and nothing was charged.
         assert!(blob.is_unique());
         assert_eq!(store.items_lost_at_shutdown(), Some(0));
         assert_gone(&store, &key).await;
-        store.put(&key, blob, ONCE, 30 * 24 * HOUR).await.unwrap();
+        store
+            .put(&key, blob, ONCE, 30 * 24 * HOUR, awaited)
+            .await
+            .unwrap();
         assert_all_but_a_moment_is_left(take(&store, &key).await.expires_in, 30 * 24 * HOUR);
+    }
+
+    /// The memory store answers every operation on the spot. No put and
+    /// no take of it ever waits for a turn, so there is no moment at which
+    /// whoever asked could have gone, and it asks nobody whether they
+    /// still wait: what it is given to ask with is never called.
+    #[tokio::test(start_paused = true)]
+    async fn a_memory_store_never_asks_whether_anybody_still_waits() {
+        fn never_asked() -> bool {
+            panic!("the memory store asked whether anybody waits")
+        }
+        let store = with_quota(ROOMY);
+        let key = fresh_key();
+        let stored = store.put(&key, pattern(40), limited(2), HOUR, never_asked);
+        stored.await.unwrap();
+        let taken = store.take(&key, never_asked).await.unwrap().unwrap();
+        assert_eq!(taken.blob, pattern(40));
+        assert_eq!(taken.remaining, Some(ONCE));
+        // Not where there is nothing to do either: a put that is refused,
+        // and a take that finds nothing.
+        let refused = store.put(&key, pattern(40), ONCE, HOUR, never_asked);
+        assert_eq!(refused.await, Err(StoreError::Conflict));
+        let missing = store.take(&fresh_key(), never_asked).await;
+        assert!(missing.unwrap().is_none());
     }
 
     /// The sweeper comes round every thirty seconds, beside whatever else
@@ -1140,7 +1224,7 @@ mod memory_only {
         let third = fresh_key();
         for (key, ttl) in [(&fresh_key(), 10), (&fresh_key(), 10), (&third, 45)] {
             store
-                .put(key, pattern(100), limited(2), seconds(ttl))
+                .put(key, pattern(100), limited(2), seconds(ttl), awaited)
                 .await
                 .unwrap();
         }
@@ -1156,12 +1240,14 @@ mod memory_only {
         // because the item that is still live keeps its place.
         for _ in 0..2 {
             store
-                .put(&fresh_key(), pattern(100), ONCE, HOUR)
+                .put(&fresh_key(), pattern(100), ONCE, HOUR, awaited)
                 .await
                 .unwrap();
         }
         assert_eq!(
-            store.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
+            store
+                .put(&fresh_key(), Bytes::new(), ONCE, HOUR, awaited)
+                .await,
             Err(StoreError::Full)
         );
 
@@ -1171,7 +1257,7 @@ mod memory_only {
         assert_gone(&store, &third).await;
         assert_eq!(store.items_lost_at_shutdown(), Some(2));
         store
-            .put(&fresh_key(), pattern(100), ONCE, HOUR)
+            .put(&fresh_key(), pattern(100), ONCE, HOUR, awaited)
             .await
             .unwrap();
         // Maintenance never ends by itself.
@@ -1184,11 +1270,17 @@ mod memory_only {
         assert_eq!(store.items_lost_at_shutdown(), Some(0));
         let (twice, once, destroyed) = (fresh_key(), fresh_key(), fresh_key());
         store
-            .put(&twice, pattern(1), limited(2), seconds(10))
+            .put(&twice, pattern(1), limited(2), seconds(10), awaited)
             .await
             .unwrap();
-        store.put(&once, pattern(2), ONCE, HOUR).await.unwrap();
-        store.put(&destroyed, pattern(3), ONCE, HOUR).await.unwrap();
+        store
+            .put(&once, pattern(2), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
+        store
+            .put(&destroyed, pattern(3), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         assert_eq!(store.items_lost_at_shutdown(), Some(3));
 
         // A read that leaves reads behind leaves the item.
@@ -1212,12 +1304,14 @@ mod memory_only {
         // a chunk holds nothing at all.
         let exact = with_quota(CHUNK_BYTES);
         exact
-            .put(&fresh_key(), Bytes::new(), ONCE, HOUR)
+            .put(&fresh_key(), Bytes::new(), ONCE, HOUR, awaited)
             .await
             .unwrap();
         let short = with_quota(CHUNK_BYTES - 1);
         assert_eq!(
-            short.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
+            short
+                .put(&fresh_key(), Bytes::new(), ONCE, HOUR, awaited)
+                .await,
             Err(StoreError::Full)
         );
 
@@ -1232,17 +1326,24 @@ mod memory_only {
             assert_eq!(charge(len), chunks * CHUNK_BYTES, "{len} bytes");
             let exact = with_quota(charge(len));
             let key = fresh_key();
-            exact.put(&key, pattern(len), ONCE, HOUR).await.unwrap();
+            exact
+                .put(&key, pattern(len), ONCE, HOUR, awaited)
+                .await
+                .unwrap();
             // That was all the room there is.
             assert_eq!(
-                exact.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
+                exact
+                    .put(&fresh_key(), Bytes::new(), ONCE, HOUR, awaited)
+                    .await,
                 Err(StoreError::Full),
                 "{len} bytes"
             );
             assert_eq!(take(&exact, &key).await.blob, pattern(len));
             let short = with_quota(charge(len) - 1);
             assert_eq!(
-                short.put(&fresh_key(), pattern(len), ONCE, HOUR).await,
+                short
+                    .put(&fresh_key(), pattern(len), ONCE, HOUR, awaited)
+                    .await,
                 Err(StoreError::Full),
                 "{len} bytes"
             );
@@ -1254,7 +1355,10 @@ mod memory_only {
             let store = with_quota(quota);
             let mut stored = 0;
             for reads in [ONCE, limited(200), Reads::Unlimited, ONCE] {
-                match store.put(&fresh_key(), pattern(100), reads, HOUR).await {
+                match store
+                    .put(&fresh_key(), pattern(100), reads, HOUR, awaited)
+                    .await
+                {
                     Ok(()) => stored += 1,
                     Err(error) => assert_eq!(error, StoreError::Full),
                 }
@@ -1269,22 +1373,27 @@ mod memory_only {
         // Three chunks.
         let store = with_quota(3 * CHUNK_BYTES);
         let (first, second) = (fresh_key(), fresh_key());
-        store.put(&first, pattern(100), ONCE, HOUR).await.unwrap();
+        store
+            .put(&first, pattern(100), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         // What is left is two chunks: room for a blob of twice `CHUNK_DATA`
         // bytes, to the byte.
         assert_eq!(
             store
-                .put(&second, pattern(2 * CHUNK_DATA + 1), ONCE, HOUR)
+                .put(&second, pattern(2 * CHUNK_DATA + 1), ONCE, HOUR, awaited)
                 .await,
             Err(StoreError::Full)
         );
         store
-            .put(&second, pattern(2 * CHUNK_DATA), ONCE, HOUR)
+            .put(&second, pattern(2 * CHUNK_DATA), ONCE, HOUR, awaited)
             .await
             .unwrap();
         // Now there is no room at all, not even for nothing.
         assert_eq!(
-            store.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
+            store
+                .put(&fresh_key(), Bytes::new(), ONCE, HOUR, awaited)
+                .await,
             Err(StoreError::Full)
         );
         assert_eq!(take(&store, &first).await.blob, pattern(100));
@@ -1293,11 +1402,13 @@ mod memory_only {
         // The same for an item that has the store to itself.
         let alone = with_quota(CHUNK_BYTES);
         assert_eq!(
-            alone.put(&first, pattern(CHUNK_DATA + 1), ONCE, HOUR).await,
+            alone
+                .put(&first, pattern(CHUNK_DATA + 1), ONCE, HOUR, awaited)
+                .await,
             Err(StoreError::Full)
         );
         alone
-            .put(&first, pattern(CHUNK_DATA), ONCE, HOUR)
+            .put(&first, pattern(CHUNK_DATA), ONCE, HOUR, awaited)
             .await
             .unwrap();
     }
@@ -1309,11 +1420,17 @@ mod memory_only {
         let store = with_quota(charge(100) + charge(200) + charge(100) - 1);
         let (counted, unlimited, refused) = (fresh_key(), fresh_key(), fresh_key());
         store
-            .put(&counted, pattern(100), limited(3), HOUR)
+            .put(&counted, pattern(100), limited(3), HOUR, awaited)
             .await
             .unwrap();
         store
-            .put(&unlimited, pattern(200), Reads::Unlimited, seconds(90))
+            .put(
+                &unlimited,
+                pattern(200),
+                Reads::Unlimited,
+                seconds(90),
+                awaited,
+            )
             .await
             .unwrap();
         assert_eq!(take(&store, &counted).await.remaining, Some(limited(2)));
@@ -1321,12 +1438,12 @@ mod memory_only {
         // This needs a chunk, and what is left is a byte short of one.
         let blob = pattern(100);
         assert_eq!(
-            store.put(&refused, blob.clone(), ONCE, HOUR).await,
+            store.put(&refused, blob.clone(), ONCE, HOUR, awaited).await,
             Err(StoreError::Full)
         );
         // Under a key that is taken it is a conflict, room or no room.
         assert_eq!(
-            store.put(&counted, blob.clone(), ONCE, HOUR).await,
+            store.put(&counted, blob.clone(), ONCE, HOUR, awaited).await,
             Err(StoreError::Conflict)
         );
 
@@ -1353,31 +1470,49 @@ mod memory_only {
         let (first, second, third, fourth) = (fresh_key(), fresh_key(), fresh_key(), fresh_key());
         let full = Err(StoreError::Full);
         store
-            .put(&first, pattern(100), limited(2), HOUR)
+            .put(&first, pattern(100), limited(2), HOUR, awaited)
             .await
             .unwrap();
-        assert_eq!(store.put(&second, pattern(100), ONCE, HOUR).await, full);
+        assert_eq!(
+            store.put(&second, pattern(100), ONCE, HOUR, awaited).await,
+            full
+        );
 
         // A read that leaves reads behind frees nothing; the last one does.
         take(&store, &first).await;
-        assert_eq!(store.put(&second, pattern(100), ONCE, HOUR).await, full);
+        assert_eq!(
+            store.put(&second, pattern(100), ONCE, HOUR, awaited).await,
+            full
+        );
         take(&store, &first).await;
-        store.put(&second, pattern(100), ONCE, HOUR).await.unwrap();
+        store
+            .put(&second, pattern(100), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
 
         // A delete.
-        assert_eq!(store.put(&third, pattern(100), ONCE, HOUR).await, full);
+        assert_eq!(
+            store.put(&third, pattern(100), ONCE, HOUR, awaited).await,
+            full
+        );
         assert!(store.delete(&second).await.unwrap());
         store
-            .put(&third, pattern(100), ONCE, seconds(60))
+            .put(&third, pattern(100), ONCE, seconds(60), awaited)
             .await
             .unwrap();
 
         // An expiry, at the deadline and not before. No sweeper runs here:
         // the put that needs the room drops the expired item itself.
         advance(seconds(60) - Duration::from_nanos(1)).await;
-        assert_eq!(store.put(&fourth, pattern(100), ONCE, HOUR).await, full);
+        assert_eq!(
+            store.put(&fourth, pattern(100), ONCE, HOUR, awaited).await,
+            full
+        );
         advance(Duration::from_nanos(1)).await;
-        store.put(&fourth, pattern(100), ONCE, HOUR).await.unwrap();
+        store
+            .put(&fourth, pattern(100), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         assert_eq!(take(&store, &fourth).await.blob, pattern(100));
     }
 
@@ -1388,32 +1523,37 @@ mod memory_only {
         let (long_key, fourth, large) = (fresh_key(), fresh_key(), fresh_key());
         for reads in [ONCE, Reads::Unlimited] {
             store
-                .put(&fresh_key(), pattern(100), reads, seconds(10))
+                .put(&fresh_key(), pattern(100), reads, seconds(10), awaited)
                 .await
                 .unwrap();
         }
         store
-            .put(&long_key, pattern(100), ONCE, seconds(100))
+            .put(&long_key, pattern(100), ONCE, seconds(100), awaited)
             .await
             .unwrap();
 
         // Two items expire. A put that fits as things are needs nothing of
         // theirs.
         advance(seconds(10)).await;
-        store.put(&fourth, pattern(101), ONCE, HOUR).await.unwrap();
+        store
+            .put(&fourth, pattern(101), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
 
         // The store is full now, and this needs the chunks of both expired
         // items, to the byte. No sweeper runs here: the put drops them.
         let two_chunks = pattern(2 * CHUNK_DATA);
         store
-            .put(&large, two_chunks.clone(), ONCE, HOUR)
+            .put(&large, two_chunks.clone(), ONCE, HOUR, awaited)
             .await
             .unwrap();
 
         // The live items were never candidates. Nothing has expired now, so
         // the store is simply full.
         assert_eq!(
-            store.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
+            store
+                .put(&fresh_key(), Bytes::new(), ONCE, HOUR, awaited)
+                .await,
             Err(StoreError::Full)
         );
         assert_eq!(take(&store, &long_key).await.blob, pattern(100));
@@ -1433,7 +1573,7 @@ mod memory_only {
         let keys: Vec<StoreKey> = (0..RACERS).map(|_| fresh_key()).collect();
         let blob = pattern(100);
         let puts = race(IN_PROCESS, |racer, item| {
-            stores[item].put(&keys[racer], blob.clone(), ONCE, HOUR)
+            stores[item].put(&keys[racer], blob.clone(), ONCE, HOUR, awaited)
         });
         for (item, store) in stores.iter().enumerate() {
             let stored = puts.iter().filter(|racer| racer[item].is_ok()).count();
@@ -1465,16 +1605,18 @@ mod memory_only {
 
         assert_eq!(
             store
-                .put(&fresh_key(), pattern(10), ONCE, Duration::MAX)
+                .put(&fresh_key(), pattern(10), ONCE, Duration::MAX, awaited)
                 .await,
             Err(StoreError::Unavailable(StoreErrorKind::Internal))
         );
         store
-            .put(&fresh_key(), pattern(10), ONCE, seconds(10))
+            .put(&fresh_key(), pattern(10), ONCE, seconds(10), awaited)
             .await
             .unwrap();
         assert_eq!(
-            store.put(&fresh_key(), pattern(10), ONCE, HOUR).await,
+            store
+                .put(&fresh_key(), pattern(10), ONCE, HOUR, awaited)
+                .await,
             Err(StoreError::Full)
         );
         // A put drops the expired item to make room: there is room for one
@@ -1482,7 +1624,7 @@ mod memory_only {
         // place and expired at 20.
         tokio::time::sleep(seconds(10)).await;
         store
-            .put(&fresh_key(), pattern(10), ONCE, seconds(10))
+            .put(&fresh_key(), pattern(10), ONCE, seconds(10), awaited)
             .await
             .unwrap();
         tokio::time::sleep(seconds(21)).await;
@@ -1505,7 +1647,7 @@ mod memory_only {
         let len = 3 * CHUNK_DATA + 100;
         let blob = pattern(len);
         store
-            .put(&key, blob.clone(), limited(2), HOUR)
+            .put(&key, blob.clone(), limited(2), HOUR, awaited)
             .await
             .unwrap();
         // The store has no hold on the buffer it was given.
@@ -1523,13 +1665,16 @@ mod memory_only {
         // The last read took the item out. The next one of that size gets
         // its chunks, and what was read before is not changed by that.
         let other = Bytes::from(vec![0xEE; len]);
-        store.put(&key, other.clone(), ONCE, HOUR).await.unwrap();
+        store
+            .put(&key, other.clone(), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
         assert!(first == blob && last == blob);
 
         // A refused put lets go of its buffer as well, and so does one
         // whose item is destroyed or expires.
         assert_eq!(
-            store.put(&key, blob.clone(), ONCE, HOUR).await,
+            store.put(&key, blob.clone(), ONCE, HOUR, awaited).await,
             Err(StoreError::Conflict)
         );
         assert!(blob.is_unique());
@@ -2056,7 +2201,10 @@ mod redis_only {
         ];
         for (reads, counter, ttl) in cases {
             let key = fresh_key();
-            store.put(&key, blob.clone(), reads, ttl).await.unwrap();
+            store
+                .put(&key, blob.clone(), reads, ttl, awaited)
+                .await
+                .unwrap();
 
             let stored = wire.get(&key).await.unwrap();
             assert_eq!(stored[0], counter);
@@ -2097,7 +2245,10 @@ mod redis_only {
             // Reported missing, and said once in the log: this is the one
             // thing about an item that only a store gets to see.
             let (log, capturing) = capture_log();
-            assert!(matches!(store.take(&key).await, Ok(None)), "{what}");
+            assert!(
+                matches!(store.take(&key, awaited).await, Ok(None)),
+                "{what}"
+            );
             assert_eq!(
                 events(&log),
                 [event("store_error", "take", "corrupt")],
@@ -2111,9 +2262,15 @@ mod redis_only {
             // From here on it is missing like any other item, which is no
             // news, and its key is free.
             let (log, _capturing) = capture_log();
-            assert!(matches!(store.take(&key).await, Ok(None)), "{what}");
+            assert!(
+                matches!(store.take(&key, awaited).await, Ok(None)),
+                "{what}"
+            );
             assert!(!store.delete(&key).await.unwrap(), "{what}");
-            store.put(&key, pattern(9), ONCE, HOUR).await.unwrap();
+            store
+                .put(&key, pattern(9), ONCE, HOUR, awaited)
+                .await
+                .unwrap();
             assert_eq!(take(&store, &key).await.blob, pattern(9));
             log.assert_silent();
         }
@@ -2159,7 +2316,10 @@ mod redis_only {
                 }
 
                 let (log, capturing) = capture_log();
-                assert!(matches!(store.take(&key).await, Ok(None)), "{what}");
+                assert!(
+                    matches!(store.take(&key, awaited).await, Ok(None)),
+                    "{what}"
+                );
                 assert_eq!(
                     events(&log),
                     [event("store_error", "take", "corrupt")],
@@ -2171,7 +2331,10 @@ mod redis_only {
                     .ask::<i64>(cmd("EXISTS").arg(stored_under(&key)))
                     .await;
                 assert_eq!(left, 0, "{what}");
-                store.put(&key, pattern(9), ONCE, HOUR).await.unwrap();
+                store
+                    .put(&key, pattern(9), ONCE, HOUR, awaited)
+                    .await
+                    .unwrap();
                 assert_eq!(take(&store, &key).await.blob, pattern(9));
                 assert_eq!(wire.get(&key).await, None, "{what}");
             }
@@ -2196,7 +2359,10 @@ mod redis_only {
         ];
         for (reads, counters) in cases {
             let key = fresh_key();
-            store.put(&key, blob.clone(), reads, HOUR).await.unwrap();
+            store
+                .put(&key, blob.clone(), reads, HOUR, awaited)
+                .await
+                .unwrap();
             let mut lifetime = wire.pttl(&key).await;
             for counter in counters {
                 assert_eq!(wire.get(&key).await, Some(stored_with(counter)));
@@ -2239,7 +2405,7 @@ mod redis_only {
         let mut wire = Wire::open(&server.url()).await;
         let key = fresh_key();
         store
-            .put(&key, pattern(100), limited(4), HOUR)
+            .put(&key, pattern(100), limited(4), HOUR, awaited)
             .await
             .unwrap();
         assert_eq!(take(&store, &key).await.remaining, Some(limited(3)));
@@ -2255,7 +2421,7 @@ mod redis_only {
         ];
         for (blob, reads, ttl) in refused {
             assert_eq!(
-                store.put(&key, blob, reads, ttl).await,
+                store.put(&key, blob, reads, ttl, awaited).await,
                 Err(StoreError::Conflict)
             );
         }
@@ -2281,7 +2447,7 @@ mod redis_only {
         let blob = pattern(largest);
         let key = fresh_key();
         store
-            .put(&key, blob.clone(), limited(2), HOUR)
+            .put(&key, blob.clone(), limited(2), HOUR, awaited)
             .await
             .unwrap();
         for left in [Some(ONCE), None] {
@@ -2311,7 +2477,7 @@ mod redis_only {
             let keys = OVER_A_NETWORK.fresh_keys();
             for (item, key) in keys.iter().enumerate() {
                 stores[0]
-                    .put(key, numbered(item), reads, HOUR)
+                    .put(key, numbered(item), reads, HOUR, awaited)
                     .await
                     .unwrap();
             }
@@ -2406,7 +2572,10 @@ mod redis_only {
         let keys: Vec<StoreKey> = (0..TAKES).map(|_| fresh_key()).collect();
         let blob = pattern(BLOB);
         for key in &keys {
-            direct.put(key, blob.clone(), ONCE, HOUR).await.unwrap();
+            direct
+                .put(key, blob.clone(), ONCE, HOUR, awaited)
+                .await
+                .unwrap();
         }
         // The connection is made first, so that the time of the first take
         // is that of its blob.
@@ -2416,7 +2585,7 @@ mod redis_only {
             .iter()
             .map(|key| {
                 let (slow, key) = (Arc::clone(&slow), *key);
-                tokio::spawn(async move { slow.take(&key).await })
+                tokio::spawn(async move { slow.take(&key, awaited).await })
             })
             .collect();
         let mut handed_out = 0;
@@ -2462,17 +2631,20 @@ mod redis_only {
         let blob_of = |key: &StoreKey| Bytes::from(key.hex());
         for key in [&first, &second] {
             let two_reads = limited(2);
-            store.put(key, blob_of(key), two_reads, HOUR).await.unwrap();
+            store
+                .put(key, blob_of(key), two_reads, HOUR, awaited)
+                .await
+                .unwrap();
         }
 
         // The take reaches the server, which carries it out, and its reply
         // is held up for longer than the take has.
         proxy.hold_what_the_server_says(true);
-        assert_eq!(store.take(&first).await.err(), Some(UNANSWERED));
+        assert_eq!(store.take(&first, awaited).await.err(), Some(UNANSWERED));
         assert_eq!(wire.get(&first).await.unwrap()[0], 1);
         // While that reply is still owed, the next take is not sent at all:
         // its item keeps both of its reads.
-        assert_eq!(store.take(&second).await.err(), Some(TIMEOUT));
+        assert_eq!(store.take(&second, awaited).await.err(), Some(TIMEOUT));
         assert_eq!(wire.get(&second).await.unwrap()[0], 2);
 
         // The reply is let go. Each operation from here on is answered as
@@ -2483,7 +2655,7 @@ mod redis_only {
         assert_eq!(taken.blob, blob_of(&second));
         assert_eq!(taken.remaining, Some(ONCE));
         store
-            .put(&third, blob_of(&third), ONCE, HOUR)
+            .put(&third, blob_of(&third), ONCE, HOUR, awaited)
             .await
             .unwrap();
         assert!(store.delete(&third).await.unwrap());
@@ -2507,7 +2679,10 @@ mod redis_only {
         let proxy = Proxy::before(&server).await;
         let store = redis_store_at(&server.through(proxy.address), LIMIT);
         let key = fresh_key();
-        store.put(&key, pattern(40), ONCE, HOUR).await.unwrap();
+        store
+            .put(&key, pattern(40), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
 
         proxy.silence_the_connections_so_far();
         let started = Instant::now();
@@ -2518,6 +2693,96 @@ mod redis_only {
         assert_eq!(taken.blob, pattern(40));
         store.ping().await.unwrap();
         assert!(store.is_up());
+    }
+
+    /// A take whose requester has gone by the time its turn comes is not
+    /// sent to the server: the item keeps the read that the take would
+    /// have used up for nobody. The store says that it sent nothing for
+    /// want of anybody waiting, which is no failure of the server.
+    ///
+    /// Here the reply to a first take is held up, a second take waits
+    /// behind it, and whoever asked for the second leaves meanwhile.
+    #[tokio::test]
+    async fn a_take_that_nobody_waits_for_when_its_turn_comes_is_not_sent() {
+        let Some(server) = server() else { return };
+        let proxy = Proxy::before(&server).await;
+        let store = redis_store_at(&server.through(proxy.address), PATIENCE);
+        let mut wire = Wire::open(&server.url()).await;
+        let (first, second) = (fresh_key(), fresh_key());
+        for key in [&first, &second] {
+            store
+                .put(key, pattern(40), limited(2), HOUR, awaited)
+                .await
+                .unwrap();
+        }
+
+        proxy.hold_what_the_server_says(true);
+        let waits = AtomicBool::new(true);
+        let leaving = async {
+            until("the first take to reach the server", || proxy.evals() == 1).await;
+            waits.store(false, Ordering::SeqCst);
+            proxy.hold_what_the_server_says(false);
+        };
+        // In the order in which they are written here: the first take has
+        // the first turn, and the second waits for the next.
+        let (taken, abandoned, ()) = tokio::join!(
+            store.take(&first, awaited),
+            store.take(&second, || waits.load(Ordering::SeqCst)),
+            leaving
+        );
+        assert_eq!(taken.unwrap().unwrap().remaining, Some(ONCE));
+        assert_eq!(abandoned.err(), Some(StoreError::Abandoned));
+        // One take went to the server, and the second item has both of
+        // its reads.
+        assert_eq!(proxy.evals(), 1);
+        assert_eq!(wire.get(&second).await.unwrap()[0], 2);
+        assert!(store.is_up());
+        for key in [&first, &second] {
+            assert!(store.delete(key).await.unwrap());
+        }
+    }
+
+    /// A put whose requester has gone by the time its turn comes is not
+    /// sent to the server either: nothing is stored for somebody who is no
+    /// longer there to be told under which id. The store says the same of
+    /// it as of such a take.
+    ///
+    /// Here the reply to a take is held up, a put waits behind it, and
+    /// whoever asked for the put leaves meanwhile.
+    #[tokio::test]
+    async fn a_put_that_nobody_waits_for_when_its_turn_comes_is_not_sent() {
+        let Some(server) = server() else { return };
+        let proxy = Proxy::before(&server).await;
+        let store = redis_store_at(&server.through(proxy.address), PATIENCE);
+        let mut wire = Wire::open(&server.url()).await;
+        let (first, second) = (fresh_key(), fresh_key());
+        store
+            .put(&first, pattern(40), limited(2), HOUR, awaited)
+            .await
+            .unwrap();
+
+        proxy.hold_what_the_server_says(true);
+        let waits = AtomicBool::new(true);
+        let leaving = async {
+            until("the take to reach the server", || proxy.evals() == 1).await;
+            waits.store(false, Ordering::SeqCst);
+            proxy.hold_what_the_server_says(false);
+        };
+        let still_waits = || waits.load(Ordering::SeqCst);
+        // In the order in which they are written here: the take has the
+        // first turn, and the put waits for the next.
+        let (taken, abandoned, ()) = tokio::join!(
+            store.take(&first, awaited),
+            store.put(&second, pattern(40), ONCE, HOUR, still_waits),
+            leaving
+        );
+        assert_eq!(taken.unwrap().unwrap().remaining, Some(ONCE));
+        assert_eq!(abandoned, Err(StoreError::Abandoned));
+        // Nothing was stored under its key, and the store works on.
+        assert_eq!(wire.get(&second).await, None);
+        assert!(store.is_up());
+        assert!(store.delete(&first).await.unwrap());
+        assert!(!store.delete(&second).await.unwrap());
     }
 
     // ----- a network that fails -----
@@ -2536,16 +2801,19 @@ mod redis_only {
         let mut wire = Wire::open(&server.url()).await;
         let (once, thrice) = (fresh_key(), fresh_key());
         let blob = Bytes::from_static(BLOB);
-        store.put(&once, blob.clone(), ONCE, HOUR).await.unwrap();
         store
-            .put(&thrice, blob.clone(), limited(3), HOUR)
+            .put(&once, blob.clone(), ONCE, HOUR, awaited)
+            .await
+            .unwrap();
+        store
+            .put(&thrice, blob.clone(), limited(3), HOUR, awaited)
             .await
             .unwrap();
 
         let (log, _capturing) = capture_log();
         for (takes, key) in [(1, &once), (2, &thrice)] {
             proxy.cut_the_reply_of_the_next_take();
-            let lost = store.take(key).await.err();
+            let lost = store.take(key, awaited).await.err();
             assert_eq!(lost, Some(CUT_OFF));
             // The command went to the server once.
             assert_eq!(proxy.evals(), takes);
@@ -2562,7 +2830,7 @@ mod redis_only {
         assert_eq!(taken.blob, blob);
         assert_eq!(taken.remaining, Some(ONCE));
         assert_eq!(proxy.evals(), 3);
-        assert!(store.take(&once).await.unwrap().is_none());
+        assert!(store.take(&once, awaited).await.unwrap().is_none());
         assert!(store.delete(&thrice).await.unwrap());
         // What became of these operations is for the request to log.
         log.assert_silent();
@@ -2613,8 +2881,8 @@ mod redis_only {
             // may have its turn just as it gives up, and has no time left
             // then for a connection of its own.
             let (put, taken, deleted, ping) = tokio::join!(
-                store.put(&key, pattern(10), ONCE, HOUR),
-                store.take(&key),
+                store.put(&key, pattern(10), ONCE, HOUR, awaited),
+                store.take(&key, awaited),
                 store.delete(&key),
                 store.ping(),
             );
@@ -2656,8 +2924,11 @@ mod redis_only {
             store.ping().await.err(),
             store.ping().await.err(),
             store.ping().await.err(),
-            store.put(&key, pattern(10), ONCE, HOUR).await.err(),
-            store.take(&key).await.err(),
+            store
+                .put(&key, pattern(10), ONCE, HOUR, awaited)
+                .await
+                .err(),
+            store.take(&key, awaited).await.err(),
             store.delete(&key).await.err(),
         ];
         assert_eq!(failures, [Some(NO_CONNECTION); 6]);
@@ -2684,8 +2955,11 @@ mod redis_only {
         let (log, _capturing) = capture_log();
         let failures = [
             store.ping().await.err(),
-            store.put(&key, pattern(10), ONCE, HOUR).await.err(),
-            store.take(&key).await.err(),
+            store
+                .put(&key, pattern(10), ONCE, HOUR, awaited)
+                .await
+                .err(),
+            store.take(&key, awaited).await.err(),
             store.delete(&key).await.err(),
         ];
         assert_eq!(failures, [Some(REFUSED_FOR_GOOD); 4]);
@@ -2709,7 +2983,7 @@ mod redis_only {
         let (log, _capturing) = capture_log();
         let failures = [
             store.ping().await.err(),
-            store.take(&fresh_key()).await.err(),
+            store.take(&fresh_key(), awaited).await.err(),
         ];
         assert_eq!(failures, [Some(REFUSED_FOR_GOOD); 2]);
         assert_gives_nothing_away(&format!("{failures:?}"), &[&server], &[]);
@@ -2785,7 +3059,7 @@ mod redis_only {
                         .await;
                     let stored = wire.get(&key).await;
                     let (log, _capturing) = capture_log();
-                    let refused = store.take(&key).await.err();
+                    let refused = store.take(&key, awaited).await.err();
                     assert_eq!(refused, Some(REFUSED_FOR_GOOD), "{what}");
                     // The item is as it was, for the user who may read it.
                     assert_eq!(wire.get(&key).await, stored, "{what}");
@@ -2868,7 +3142,7 @@ mod redis_only {
         let up_again = [&down[..], &[event("store_up", "", "")]].concat();
         assert_eq!(events(&log), up_again);
         // What succeeds from here on is no news.
-        assert!(store.take(&fresh_key()).await.unwrap().is_none());
+        assert!(store.take(&fresh_key(), awaited).await.unwrap().is_none());
         assert_eq!(events(&log), up_again);
 
         assert!(!monitor.is_finished());
@@ -2898,7 +3172,7 @@ mod redis_only {
 
         // Down or not, the operation is tried, and it succeeds, on a
         // connection of its own.
-        assert!(store.take(&fresh_key()).await.unwrap().is_none());
+        assert!(store.take(&fresh_key(), awaited).await.unwrap().is_none());
         assert!(store.is_up());
         let up_again = [&down[..], &[event("store_up", "", "")]].concat();
         assert_eq!(events(&log), up_again);
@@ -2926,7 +3200,7 @@ mod redis_only {
         until("the next ping to pass", || proxy.pings() > before).await;
         // And an operation behind it on the same connection: when this has
         // its reply, the monitor has had the one to its ping.
-        assert!(store.take(&fresh_key()).await.unwrap().is_none());
+        assert!(store.take(&fresh_key(), awaited).await.unwrap().is_none());
         assert!(store.is_up());
         assert_eq!(events(&log), [event("store_error", "ping", "connection")]);
 
@@ -2959,7 +3233,7 @@ mod redis_only {
         let started = Instant::now();
         let putting = tokio::spawn({
             let store = Arc::clone(&store);
-            async move { store.put(&key, pattern(BLOB), ONCE, HOUR).await }
+            async move { store.put(&key, pattern(BLOB), ONCE, HOUR, awaited).await }
         });
         // The monitor begins when the blob is on its way: its first ping is
         // due at once, and its second five seconds later.
@@ -2994,12 +3268,15 @@ mod redis_only {
         let before = proxy.pings();
         let monitor = monitored(&store);
         // The first ping, on the connection as it is, and behind it the
-        // monitor's question for the server's limit. Two operations of the
-        // test's own take their turns behind the ping: when the second has
-        // its reply, the monitor has had its two, and waits for nothing.
+        // monitor's four questions of a server behind a new connection: for
+        // its limit, for its run id, for the settings of its persistence
+        // and for its replicas. Five operations of the test's own take
+        // their turns behind the ping, each of them behind one command of
+        // the monitor at the most: when the fifth has its reply, the
+        // monitor has had its five, and waits for nothing.
         until("the first ping", || proxy.pings() > before).await;
-        for _ in 0..2 {
-            assert!(store.take(&fresh_key()).await.unwrap().is_none());
+        for _ in 0..5 {
+            assert!(store.take(&fresh_key(), awaited).await.unwrap().is_none());
         }
         proxy.silence_the_connections_so_far();
         // The second ping is sent into the silence, and the third is the
@@ -3007,7 +3284,7 @@ mod redis_only {
         until("a ping on a new connection", || proxy.pings() > before + 1).await;
         // An operation behind it: when this has its reply, the monitor has
         // had the one to its ping.
-        assert!(store.take(&fresh_key()).await.unwrap().is_none());
+        assert!(store.take(&fresh_key(), awaited).await.unwrap().is_none());
         assert!(store.is_up());
         assert_eq!(events(&log), [event("store_error", "ping", "timeout")]);
         assert!(!monitor.is_finished());
@@ -3155,7 +3432,7 @@ mod redis_only {
             }
             trusting.ping().await.unwrap();
             trusting
-                .put(&key, pattern(1_000), limited(2), HOUR)
+                .put(&key, pattern(1_000), limited(2), HOUR, awaited)
                 .await
                 .unwrap();
             let taken = take(&trusting, &key).await;
@@ -3182,7 +3459,7 @@ mod redis_only {
                 assert_eq!(distrusting.ping().await, Err(NO_CONNECTION), "{host}");
             }
             assert_eq!(
-                distrusting.take(&fresh_key()).await.err(),
+                distrusting.take(&fresh_key(), awaited).await.err(),
                 Some(NO_CONNECTION),
                 "{host}"
             );

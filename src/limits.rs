@@ -21,8 +21,31 @@ use tokio::{
 
 use crate::telemetry::{self, Flow, Metrics};
 
-/// Open connections one client may hold.
-pub const CONNECTIONS_PER_CLIENT: u32 = 64;
+/// The most connections that one client may hold open on one listener,
+/// however many places the listener has.
+const MOST_CONNECTIONS_PER_CLIENT: u32 = 64;
+
+/// How many of the `places` of a listener one client may hold at a time: an
+/// eighth of them, at least 1 and at most 64.
+///
+/// The cap is a share and not a number of its own, because a number says
+/// nothing where the listener has no more places than that: with 64 places
+/// and 64 for each client, one address holds every place with connections
+/// that send nothing, and nobody is ever turned away. With an eighth it
+/// takes eight addresses at the least to fill a listener, however few
+/// places an operator gives it, down to eight. Below that the cap is the
+/// one place that a client has to have, and the listener is as many
+/// addresses away from full as it has places.
+///
+/// The listener of the application has 512 places unless the settings say
+/// otherwise, which makes this 64. The price of a small listener is paid by
+/// browsers. One loads a page over several connections at a time, six at
+/// the most, and of a listener with fewer than 48 places a client's share
+/// is less than that: what the browser opens beyond it is turned away.
+pub fn connections_per_client(places: usize) -> u32 {
+    let eighth = u32::try_from(places / 8).unwrap_or(u32::MAX);
+    eighth.clamp(1, MOST_CONNECTIONS_PER_CLIENT)
+}
 
 /// Blob transfers (uploads plus reveals) one client may have in progress.
 pub const TRANSFERS_PER_CLIENT: u32 = 4;
@@ -556,9 +579,10 @@ pub struct ClientCounters {
 }
 
 impl ClientCounters {
-    /// The per-client connection cap.
-    pub fn connections() -> Self {
-        Self::new(CONNECTIONS_PER_CLIENT)
+    /// The per-client connection cap of a listener that has `places`
+    /// connections: see [`connections_per_client`].
+    pub fn connections(places: usize) -> Self {
+        Self::new(connections_per_client(places))
     }
 
     /// The per-client cap on blob transfers in progress.
@@ -1589,15 +1613,62 @@ mod tests {
 
     // ----- per-client counters -----
 
+    /// One client may hold an eighth of a listener's places, at least 1 and
+    /// at most 64: the table, written out a second time. The three listeners
+    /// of a service with the default settings have 512, 64 and 16 places.
     #[test]
-    fn the_caps_are_64_connections_and_4_transfers() {
+    fn one_client_may_hold_an_eighth_of_a_listeners_places() {
+        for (places, cap) in [
+            (512, 64),
+            (64, 8),
+            (16, 2),
+            // Rounded down, and never to nothing: a client has to have one.
+            (0, 1),
+            (1, 1),
+            (7, 1),
+            (8, 1),
+            (15, 1),
+            (17, 2),
+            (23, 2),
+            (24, 3),
+            (100, 12),
+            (256, 32),
+            (511, 63),
+            // And never more than 64, whatever the listener has.
+            (513, 64),
+            (520, 64),
+            (4096, 64),
+            (65_535, 64),
+            (usize::MAX, 64),
+        ] {
+            assert_eq!(connections_per_client(places), cap, "{places} places");
+        }
+        // Never all of a listener that has two places or more, so that one
+        // address alone cannot fill it, and never more than an eighth of
+        // one that has eight or more.
+        for places in 2..=1024_usize {
+            let cap = usize::try_from(connections_per_client(places)).unwrap();
+            assert!(cap < places, "{places} places");
+            assert!(places < 8 || cap * 8 <= places, "{places} places");
+        }
+    }
+
+    /// The counters of a listener hold each client to that share of its
+    /// places, and the transfers of a client are capped at 4.
+    #[test]
+    fn the_caps_are_a_share_of_the_connections_and_4_transfers() {
         let client = known("203.0.113.7");
-        let connections = ClientCounters::connections();
-        let held: Vec<_> = (0..64)
-            .map(|_| connections.try_acquire(client).unwrap())
-            .collect();
-        assert!(connections.try_acquire(client).is_none());
-        drop(held);
+        for (places, cap) in [(512, 64), (64, 8), (16, 2), (10, 1), (1, 1), (65_535, 64)] {
+            let connections = ClientCounters::connections(places);
+            let held: Vec<_> = (0..cap)
+                .map(|_| connections.try_acquire(client).unwrap())
+                .collect();
+            assert!(connections.try_acquire(client).is_none(), "{places}");
+            // Another client has a share of its own.
+            assert!(connections.try_acquire(known("203.0.113.8")).is_some());
+            drop(held);
+            assert!(connections.try_acquire(client).is_some(), "{places}");
+        }
 
         let transfers = ClientCounters::transfers();
         let held: Vec<_> = (0..4)

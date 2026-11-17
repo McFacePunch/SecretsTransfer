@@ -6,6 +6,8 @@
 // one main instance with the per-client limits switched off, and short-lived instances with
 // small limits for the checks that need them. Each gets a clean environment and a port that the
 // system picks, and everything it writes to standard output and standard error is collected.
+// Each has a listener for its metrics as well (ST_METRICS_LISTEN), and what it has counted is
+// read there before it is ended.
 // All of them keep their secrets in memory: the Redis backend is tested by the Rust tests
 // (tests/store_contract.rs, tests/cli.rs), against a real server.
 // With E2E_ORIGIN the test talks to the instance that already runs at that origin. It then runs
@@ -50,10 +52,13 @@
 //   E  the API with raw requests: every refusal, and what a refusal must not change
 //   F  real time: an item with ttl=60 counts down and is gone after its 60 seconds
 //   G  limits and bounds, each on an instance of its own: 429 for reveals and for uploads, 507,
-//      403 create_not_allowed with every form of X-Forwarded-For, and the bounds an operator sets
+//      403 create_not_allowed with every form of X-Forwarded-For, the bounds an operator sets,
+//      and the connections that one client may hold of those that the instance serves
 //   H  the server's output: JSON lines only, each with the fields of its event and no other,
-//      the events that must occur, a request line for every answer, no id, key, link, secret
-//      or canary in any line, in any encoding, and no file in the directory it ran in
+//      the events that must occur, a request line for every answer, for every create, reveal
+//      and delete the line that says who asked for it, no id, key, link, secret or canary in
+//      any line, in any encoding, none in the metrics either, and no file in the directory it
+//      ran in
 //   I  the end: SIGTERM gives exit code 0, a wrong setting 2, a taken port 1
 //   T  only with E2E_TLS_CERT and E2E_TLS_KEY, what the binary's own TLS has to do: TLS 1.3 and
 //      1.2 and nothing older; the certificate that it was given; HTTP/1.1 as the only protocol,
@@ -244,6 +249,7 @@ const EVENTS_OF_A_RUN = [
   'reveal_miss',
   'secret_deleted',
   'rate_limited',
+  'connection_dropped',
   'store_full',
   'shutdown_started',
   'shutdown_complete',
@@ -2622,13 +2628,14 @@ function startupSaysWhatWasSeen(instance, hsts) {
 }
 
 /**
- * Starts an instance for one check, runs `body` against it, ends it with SIGTERM and keeps what
- * it wrote for section H. What its startup line says of TLS and of Strict-Transport-Security
- * is held to what `body` saw (the main instance is held to the same where it is started).
- * Section I, for this instance: SIGTERM must give exit code 0.
+ * Starts an instance for one check, runs `body` against it, reads its metrics, ends it with
+ * SIGTERM and keeps what it wrote and what it counted for section H. What its startup line
+ * says of TLS and of Strict-Transport-Security is held to what `body` saw (the main instance
+ * is held to the same where it is started). Section I, for this instance: SIGTERM must give
+ * exit code 0.
  */
 async function onInstance(binary, name, settings, facts, body) {
-  const instance = await startInstance(binary, settings, { name });
+  const instance = await startInstance(binary, { ...METRICS_LISTENER, ...settings }, { name });
   started.push(name);
   const target = clientOf(instance.origin, { name, own: true, hsts: facts.hsts, logsClients: facts.logsClients, instance });
   let broken = null;
@@ -2638,6 +2645,14 @@ async function onInstance(binary, name, settings, facts, body) {
     startupSaysWhatWasSeen(instance, facts.hsts === 'present');
   } catch (error) {
     broken = error;
+  }
+  // Now that the instance was sent all that it is sent. Where this fails, section H says
+  // that the metrics of the instance were not searched.
+  let metrics = null;
+  try {
+    metrics = await metricsOf(instance, target);
+  } catch (error) {
+    broken ??= error;
   }
   let ended = null;
   try {
@@ -2651,6 +2666,7 @@ async function onInstance(binary, name, settings, facts, body) {
     instance,
     stdout: instance.stdout(),
     stderr: instance.stderr(),
+    metrics,
     directory: instance.directory,
     seen: target.shared.seen,
     clients: facts.clients ?? ['127.0.0.1'],
@@ -3068,6 +3084,67 @@ async function operatorBounds(binary) {
   });
 }
 
+/**
+ * G: one client may hold an eighth of the connections that an instance serves at a time, at
+ * least one and at most 64. With ST_MAX_CONNECTIONS=16 that is two. Two connections of this
+ * test that say nothing are taken and kept. A third is closed as soon as it is taken, with not
+ * a byte on it, and the instance writes a line for it: why, and from where.
+ *
+ * (With a cap of 64 for one client whatever the instance serves, this one client held all
+ * sixteen places with connections that say nothing, and nobody was ever turned away.)
+ */
+async function connectionShare(binary) {
+  const name = 'the instance with ST_MAX_CONNECTIONS=16';
+  return onInstance(binary, name, { ST_MAX_CONNECTIONS: '16' }, { hsts: hstsByItself() }, async (instance, target) => {
+    check(instance.startup.max_connections === 16, 'the startup line does not show the settings of this instance');
+    const sockets = [];
+    /** A connection on which this test sends nothing: resolves with what is seen of it, once it stands. */
+    const silent = (what) =>
+      new Promise((resolve, reject) => {
+        const socket = net.connect({ host: target.connectTo, port: target.port });
+        sockets.push(socket);
+        const seen = { bytes: 0, closed: false, whenClosed: null };
+        seen.whenClosed = new Promise((closed) => {
+          socket.once('close', () => {
+            seen.closed = true;
+            closed();
+          });
+        });
+        socket.on('data', (piece) => {
+          seen.bytes += piece.length;
+        });
+        socket.once('connect', () => resolve(seen));
+        // Before the connection stands, an error is a connection that could not be made. After
+        // that it is the server's way to close one, which the system may report as a reset.
+        socket.once('error', (error) => reject(new Failure(`the connection for ${what} failed (${errorCode(error)})`)));
+      });
+    try {
+      await pace(3);
+      const mark = instance.mark();
+      // Connections are taken, and counted for their client, in the order in which they were
+      // made: the third finds the two before it.
+      const held = [await silent('the first connection of this client'), await silent('the second connection of this client')];
+      const third = await silent('one connection more than this client may have');
+      await withTimeout(third.whenClosed, 15_000, `${name} to close a connection beyond the two of its client`);
+      check(third.bytes === 0, `${third.bytes} bytes came on the connection that was one too many: it is closed without a word`);
+      const line = await instance.waitForLine('connection_dropped', { from: mark, what: 'the line of the connection that was turned away' });
+      check(
+        line.json.reason === 'client_cap' && line.json.peer === '127.0.0.1' && line.json.level === 'INFO',
+        'the connection_dropped line does not say, at INFO, that a connection of this host was turned away at the cap for one client',
+      );
+      // The two before it are the client's own, and stay: the instance gives a connection
+      // ten seconds to say something. Had one of them been closed, that would have been seen
+      // before the third was, and before its line came.
+      const closed = held.filter((each) => each.closed).length;
+      check(closed === 0 && held.every((each) => each.bytes === 0), `${closed} of the client's two connections were closed with the third`);
+      check(instance.events('connection_dropped').length === 1, 'the instance wrote more than one line for the one connection that it turned away');
+    } finally {
+      for (const socket of sockets) socket.destroy();
+    }
+    return 'two connections of one client were kept, the third was closed without a byte, and its line names the reason and the peer';
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // T: what only an instance that serves TLS itself has
 // ---------------------------------------------------------------------------------------------
@@ -3234,14 +3311,35 @@ function sideListener(instance, field, what) {
   return clientOf(`http://${listen}`, { name: `${what} of ${instance.name}`, own: true, hsts: 'absent' });
 }
 
-/** How many connections failed in their TLS handshake, as the metrics listener counts them. */
-async function failedHandshakes(metrics) {
+/** What `metrics`, the metrics listener of an instance, serves at this moment: the text of Prometheus. */
+async function scrape(metrics) {
   const answer = await ask(metrics, { label: 'GET /metrics', path: '/metrics', bare: true });
   check(
     answer.status === 200 && answer.get('content-type') === 'text/plain; version=0.0.4; charset=utf-8',
     `GET /metrics was answered ${answer.status} by ${metrics.name}, or not as the text of Prometheus`,
   );
-  const count = /^secrets_transfer_connections_failed_total\{kind="tls_handshake"\} ([0-9]{1,15})$/m.exec(answer.text());
+  return answer.text();
+}
+
+/**
+ * What `instance` has counted, as its metrics listener serves it at this moment. The listener
+ * asks for no login, so this is given out like the log, and section H searches it like the
+ * two streams. It is read when the instance was sent all that it is sent, and it has to be
+ * the count of just that: of every answer, at the least, that this test got from the instance
+ * through `target`.
+ */
+async function metricsOf(instance, target) {
+  const text = await scrape(sideListener(instance, 'metrics_listen', 'the metrics listener'));
+  let requests = 0;
+  for (const [, count] of text.matchAll(/^secrets_transfer_requests_total\{[^}\n]*\} ([0-9]{1,15})$/gm)) requests += Number(count);
+  const answers = target.shared.seen.length;
+  check(requests >= answers, `the metrics of ${instance.name} count ${requests} requests, and this test got ${answers} answers from it`);
+  return text;
+}
+
+/** How many connections failed in their TLS handshake, as the metrics listener counts them. */
+async function failedHandshakes(metrics) {
+  const count = /^secrets_transfer_connections_failed_total\{kind="tls_handshake"\} ([0-9]{1,15})$/m.exec(await scrape(metrics));
   check(count, 'the metrics do not count the connections that failed in their TLS handshake (secrets_transfer_connections_failed_total{kind="tls_handshake"})');
   return Number(count[1]);
 }
@@ -3285,9 +3383,8 @@ async function quietSince(instance, target, mark, what) {
 }
 
 async function withoutTls(binary) {
-  const name = 'the instance with ST_METRICS_LISTEN';
-  const settings = { ST_METRICS_LISTEN: '127.0.0.1:0', ...MAIN_SETTINGS };
-  return onInstance(binary, name, settings, { hsts: 'present' }, async (instance, target) => {
+  const name = 'the instance that is spoken to without TLS';
+  return onInstance(binary, name, MAIN_SETTINGS, { hsts: 'present' }, async (instance, target) => {
     const metrics = sideListener(instance, 'metrics_listen', 'the metrics listener');
     const mark = (await caughtUp(instance, target, 0, 'which is sent first')) + 1;
     // The count before, read when the request above has been answered: between this count
@@ -3718,6 +3815,14 @@ function settingNames() {
 
 const METHODS_IN_THE_LOG = new Set(['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH']);
 
+// What an answered POST has done to a secret, by its route: the status that says so, and the
+// event of the line that the log then has for it.
+const DONE_TO_A_SECRET = new Map([
+  [CREATE, { status: 201, event: 'secret_created' }],
+  [REVEAL, { status: 200, event: 'secret_revealed' }],
+  [DELETE, { status: 204, event: 'secret_deleted' }],
+]);
+
 /**
  * Every event that an instance of this run can log (plan, "Logging and observability"), with
  * the fields a line of it always has and the fields it may have, and for each field what a
@@ -3735,6 +3840,7 @@ function knownLogLines(routes, settings) {
   const address = (value) => typeof value === 'string' && net.isIP(value) !== 0;
   const listener = shaped(/^(?:[0-9.]{7,15}|\[[0-9a-f:]{2,39}\]):[0-9]{1,5}$/);
   const tag = shaped(/^[0-9a-f]{12}$/);
+  const requestId = shaped(/^[0-9a-f]{16}$/);
   return {
     common: {
       timestamp: shaped(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z$/),
@@ -3773,7 +3879,7 @@ function knownLogLines(routes, settings) {
       ],
       request: [
         {
-          request_id: shaped(/^[0-9a-f]{16}$/),
+          request_id: requestId,
           method: (value) => METHODS_IN_THE_LOG.has(value) || value === 'OTHER',
           route: (value) => routes.has(value),
           duration_ms: whole,
@@ -3786,11 +3892,16 @@ function knownLogLines(routes, settings) {
           client: address,
         },
       ],
-      secret_created: [{ item: tag, size: whole, ttl_secs: whole, reads: counter, delivered: flag }, {}],
-      secret_revealed: [{ item: tag, size: whole, remaining: counter, delivered: flag }, {}],
+      // What was done to a secret says who asked for it: the request, by its id, and its
+      // client, where the instance logs addresses.
+      secret_created: [{ item: tag, size: whole, ttl_secs: whole, reads: counter, delivered: flag, request_id: requestId }, { client: address }],
+      secret_revealed: [{ item: tag, size: whole, remaining: counter, delivered: flag, request_id: requestId }, { client: address }],
       reveal_miss: [{}, { item: tag }],
-      secret_deleted: [{ item: tag }, {}],
+      secret_deleted: [{ item: tag, request_id: requestId }, { client: address }],
       rate_limited: [{ limit: oneOf('upload', 'reveal') }, { client: address }],
+      // A connection that the instance let go of because it held a place and made no use of
+      // it: why, in one of four fixed words, and the address at its other end.
+      connection_dropped: [{ reason: oneOf('client_cap', 'tls_handshake_timeout', 'head_timeout', 'deadline') }, { peer: address }],
       // What the store of an instance has to say when the instance starts. The instances of
       // this test keep their secrets in memory, and that store has this one thing to say.
       store_warning: [{ reason: oneOf('lost_on_restart') }, {}],
@@ -3840,8 +3951,34 @@ function answersAgainstTheLog(output, staticRoutes) {
   const { name, instance, seen } = output;
   const lines = new Map();
   for (const line of instance.events('request')) lines.set(line.request_id, [...(lines.get(line.request_id) ?? []), line]);
+  // What was done to a secret is logged under the id of the request that asked for it.
+  const done = new Map();
+  for (const { event } of DONE_TO_A_SECRET.values()) {
+    for (const line of instance.events(event)) done.set(line.request_id, [...(done.get(line.request_id) ?? []), line]);
+  }
   let compared = 0;
+  let traced = 0;
   for (const answer of seen) {
+    // What a request did to a secret has a line of its own, which no budget of the log can
+    // remove, and that line names the request and its client as the request line does. A
+    // create that was answered 201 has stored and a reveal that was answered 200 has used a
+    // view: each has exactly one such line. A delete that was answered 204 has one if it
+    // found an item to destroy. No other answer has any.
+    const did = done.get(answer.requestId) ?? [];
+    const does = answer.method === 'POST' ? DONE_TO_A_SECRET.get(answer.route) : undefined;
+    if (does !== undefined && answer.status === does.status) {
+      check(
+        does.event === 'secret_deleted' ? did.length <= 1 : did.length === 1,
+        `${answer.label} has ${did.length} lines in the log of ${name} that say what it did to a secret`,
+      );
+      for (const line of did) {
+        check(line.event === does.event, `the line of what ${answer.label} did to a secret is of another event than ${does.event}`);
+        check(line.client === answer.client, `the ${does.event} line of ${answer.label} does not name the client that asked`);
+        traced += 1;
+      }
+    } else {
+      check(did.length === 0, `${answer.label} did nothing to a secret, and ${did.length} lines in the log of ${name} say that it did`);
+    }
     const logged = lines.get(answer.requestId) ?? [];
     const reading = answer.method === 'GET' || answer.method === 'HEAD';
     const served = staticRoutes.has(answer.route) || answer.route === '/healthz' || answer.route === '/readyz';
@@ -3874,32 +4011,42 @@ function answersAgainstTheLog(output, staticRoutes) {
     check(line.client === answer.client, `the request line of ${answer.label} does not name the client that asked`);
     compared += 1;
   }
-  return compared;
+  return { compared, traced };
 }
 
-/** No output of the run holds a piece of a hidden value. On a failure: where, never what. */
+/**
+ * Nothing that the run gave out holds a piece of a hidden value: neither stream of any process,
+ * and not the metrics of any instance. On a failure: where, never what.
+ */
 function nothingHidden() {
   const found = [];
   let bytes = 0;
   for (const output of outputs) {
-    for (const stream of ['stdout', 'stderr']) {
-      bytes += output[stream].length;
-      const what = hidden.foundIn(output[stream]);
+    const given = [['standard output', output.stdout], ['standard error', output.stderr]];
+    if (output.instance) {
+      // "Nothing found" is said of all that an instance gave out, or not at all.
+      if (typeof output.metrics === 'string') given.push(['the text of the metrics', output.metrics]);
+      else found.push(`the metrics of ${output.name} were not read, so the search is not over all that it gave out`);
+    }
+    for (const [which, text] of given) {
+      bytes += text.length;
+      const what = hidden.foundIn(text);
       if (what.length === 0) continue;
       // Which lines, so that the leak can be looked for: by number and event, never by content.
+      // (A line of the metrics has no event, and is known by its number alone.)
       const places = [];
-      output[stream].split('\n').forEach((line, index) => {
+      text.split('\n').forEach((line, index) => {
         if (hidden.foundIn(line).length === 0) return;
         const event = /"event":"([a-z_]{1,40})"/.exec(line)?.[1];
         places.push(`line ${index + 1}${event ? ` (${eventName(event)})` : ''}`);
       });
-      const where = `${stream === 'stdout' ? 'standard output' : 'standard error'} of ${output.name}`;
       const more = what.length > 6 ? `; and ${what.length - 6} more` : '';
-      found.push(`${where} holds ${what.slice(0, 6).join('; ')}${more} [${places.slice(0, 5).join(', ')}]`);
+      found.push(`${which} of ${output.name} holds ${what.slice(0, 6).join('; ')}${more} [${places.slice(0, 5).join(', ')}]`);
     }
   }
   check(found.length === 0, () => found.join('\n      '));
-  return `${hidden.size} values, each in 9 forms, in ${bytes} bytes of output`;
+  const scraped = outputs.filter((output) => output.instance).length;
+  return `${hidden.size} values, each in 9 forms and as a whole number where it has 8 or 16 bytes, in ${bytes} bytes: the output of ${outputs.length} processes and the metrics of ${scraped} instances`;
 }
 
 /**
@@ -3954,6 +4101,10 @@ function searchFindsWhatIsThere() {
   finds(id, 'an id');
   finds(Buffer.from(id, 'hex').toString('base64'), 'the bytes of an id in base64');
   finds(`[${Array.from(Buffer.from(id, 'hex')).join(', ')}]`, 'the bytes of an id as decimal numbers');
+  // Sixteen bytes are also one whole number to a program that holds them as that, read from
+  // the first byte on or from the last, and a number is written in decimal.
+  finds(BigInt(`0x${id}`).toString(), 'an id as one whole number');
+  finds(BigInt(`0x${Buffer.from(id, 'hex').reverse().toString('hex')}`).toString(), 'an id as one whole number, its last byte first');
   // One character less than a piece is not reported. The characters around it are chosen so
   // that they do not happen to complete the piece.
   const other = (character) => (character.toLowerCase() === 'x' ? 'y' : 'x');
@@ -3962,7 +4113,61 @@ function searchFindsWhatIsThere() {
   check(probe.foundIn(line('nothing of it here, 0123456789abcdef')).length === 0, 'the search finds a value in a line that holds none');
   // The description of what was found never is the value.
   check(!probe.foundIn(line(canary)).join(' ').includes(canary.slice(0, PIECE)), 'the search reports the value itself');
-  return 'raw, hex, decimal and base64 forms are found, by any 12 characters';
+
+  // Whole numbers, of sixteen bytes and of eight. These values and their numbers are written
+  // out in the test of the other search as well (tests/log_hygiene.rs), which has to find the
+  // same, and to call it the same.
+  const sixteen = 'fedcba98765432100123456789abcdef';
+  const eight = '8899aabbccddeeff';
+  const numbers = new Hidden();
+  numbers.hide('sixteen bytes', Buffer.from(sixteen, 'hex'));
+  numbers.hide('eight bytes', Buffer.from(eight, 'hex'));
+  const reports = (text, form) => {
+    const found = numbers.foundIn(text);
+    return found.length === 1 && found[0] === form;
+  };
+  for (const [number, form] of [
+    ['338770000845734292516042252062085074415', 'sixteen bytes (as one whole number)'],
+    ['318753391026855559373308068574770420990', 'sixteen bytes (as one whole number, its last byte first)'],
+    ['9843086184167632639', 'eight bytes (as one whole number)'],
+    ['18441921395520346504', 'eight bytes (as one whole number, its last byte first)'],
+  ]) {
+    check(reports(line(number), form), `the search does not find ${form}, and that alone`);
+    // As a number stands in a line of JSON, and with its digits in groups of three.
+    check(reports(`{"size":${number},"reads":1}`, form), `the search does not find ${form} where a line has it as a number`);
+    check(reports(line(number.match(/.{1,3}/g).join(',')), form), `the search does not find ${form} with its digits in groups`);
+    // By any twelve of its digits, and not by eleven.
+    check(reports(line(number.slice(0, PIECE)), form) && reports(line(number.slice(-PIECE)), form), `the search does not find ${form} by ${PIECE} of its digits`);
+    check(numbers.foundIn(line(number.slice(0, PIECE - 1))).length === 0, `the search reports ${form} for ${PIECE - 1} digits`);
+  }
+  // Eight bytes are hidden for the number that they are. Their hex has a piece and is found,
+  // and so have the numbers of the single bytes here; their base64 has none, and is not
+  // looked for.
+  check(reports(line(eight), 'eight bytes (in hex)'), 'the search does not find eight bytes in hex');
+  check(
+    reports(line(`[${Array.from(Buffer.from(eight, 'hex')).join(', ')}]`), 'eight bytes (as decimal numbers)'),
+    'the search does not find eight bytes as the decimal numbers of the single bytes',
+  );
+  check(numbers.foundIn(line(Buffer.from(eight, 'hex').toString('base64'))).length === 0, 'the search reports eight bytes for their base64, which is shorter than a piece');
+  // That is for bytes. Text of eight characters could not be found as text, and is refused.
+  let taken = true;
+  try {
+    numbers.hide('text of eight characters', 'abcdefgh');
+  } catch {
+    taken = false;
+  }
+  check(!taken, 'the search takes text of eight characters to hide, which it could not find as text');
+  // A number of fewer digits than a piece has is not looked for: such a number is in any
+  // line. Here it is 2164392959, the first byte first.
+  const small = new Hidden();
+  small.hide('a small number', Buffer.from('000000000000000000000000810203ff', 'hex'));
+  check(small.foundIn(line('2164392959')).length === 0, 'the search reports a number of ten digits');
+  const backwards = small.foundIn(line('338968766600981323716796789322147692544'));
+  check(
+    backwards.length === 1 && backwards[0] === 'a small number (as one whole number, its last byte first)',
+    'the search does not find sixteen bytes as one whole number, the last byte first, where the number is a small one the other way round',
+  );
+  return 'raw, hex, decimal, whole-number and base64 forms are found, by any 12 characters';
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4020,7 +4225,9 @@ async function settingsOf(target) {
   }
 }
 
-const MAIN_SETTINGS = { ST_UPLOAD_BYTES_PER_HOUR: '0', ST_REVEALS_PER_MIN: '0' };
+// Every instance of this run has a listener for its metrics, on a port that the system picks.
+const METRICS_LISTENER = { ST_METRICS_LISTEN: '127.0.0.1:0' };
+const MAIN_SETTINGS = { ST_UPLOAD_BYTES_PER_HOUR: '0', ST_REVEALS_PER_MIN: '0', ...METRICS_LISTENER };
 
 // Plan, "Configuration": every setting that has a value when nobody sets it, as "check" prints
 // it. The allowance for uploads is four times the largest secret.
@@ -4400,6 +4607,10 @@ async function main() {
       'G  the bounds an operator sets (size, lifetime, views) are told, enforced, and asked for by the reference client',
       () => operatorBounds(binary),
     );
+    await step(
+      'G  ST_MAX_CONNECTIONS=16: one client holds two connections; a third is closed unanswered, and the log says why and from where',
+      () => connectionShare(binary),
+    );
     // --- T: only where the instances serve TLS themselves ---------------------------------------
     if (ownTls !== null) {
       await step(
@@ -4460,6 +4671,12 @@ async function main() {
 
   // --- I and H: the end of the main instance, and what every instance wrote --------------------
   if (own) {
+    // Read last, when the instance was sent everything that this run sends it.
+    let counted = null;
+    await step('H  the main instance serves its metrics, which count the requests of this run', async () => {
+      counted = await metricsOf(instance, target);
+      return `${counted.length} bytes`;
+    });
     // These last checks run although the run may have given up: they need nothing but what
     // was written until now.
     const always = { always: true };
@@ -4478,6 +4695,7 @@ async function main() {
             instance,
             stdout: instance.stdout(),
             stderr: instance.stderr(),
+            metrics: counted,
             directory: instance.directory,
             seen: target.shared.seen,
             clients: ['127.0.0.1'],
@@ -4494,9 +4712,9 @@ async function main() {
     const instances = outputs.filter((output) => output.instance);
     await step('H  every line on standard output is one JSON object with an "event"; standard error is empty', () => {
       if (ownTls === null) {
-        check(instances.length === 6, `${instances.length} instances were started and ended, not the main one and five for the limits`);
+        check(instances.length === 7, `${instances.length} instances were started and ended, not the main one and six for the limits`);
       } else {
-        check(instances.length === 9, `${instances.length} instances were started and ended, not the main one, five for the limits and three for section T`);
+        check(instances.length === 10, `${instances.length} instances were started and ended, not the main one, six for the limits and three for section T`);
       }
       // With TLS of their own the instances have one more event that has to occur.
       const expected = ownTls === null ? EVENTS_OF_A_RUN : [...EVENTS_OF_A_RUN, 'tls_loaded'];
@@ -4511,6 +4729,14 @@ async function main() {
             check(
               output.clients.includes(line.json.client),
               `a line of ${output.name} (${eventName(line.json.event)}) names a client that asked nothing`,
+            );
+          }
+          // The other end of every connection of this run is this host, whoever a request
+          // on it was said to come from.
+          if ('peer' in line.json) {
+            check(
+              line.json.peer === '127.0.0.1',
+              `a line of ${output.name} (${eventName(line.json.event)}) names a peer that made no connection`,
             );
           }
         }
@@ -4542,11 +4768,17 @@ async function main() {
     }, always);
     await step('H  every answer has its line in the log: one for each request id, with what was answered', () => {
       let compared = 0;
-      for (const output of instances) compared += answersAgainstTheLog(output, staticRoutes);
+      let traced = 0;
+      for (const output of instances) {
+        const found = answersAgainstTheLog(output, staticRoutes);
+        compared += found.compared;
+        traced += found.traced;
+      }
       check(compared >= 200, `only ${compared} answers were compared with the log`);
-      return `${compared} answers against their request lines`;
+      check(traced >= 20, `only ${traced} creates, reveals and deletes were compared with the lines of what they did to a secret`);
+      return `${compared} answers against their request lines, and ${traced} of them against the line that says who created, opened or destroyed`;
     }, always);
-    await step('H  no id, key, link, secret, file name or canary is in any line of either stream, in any encoding', () => {
+    await step('H  no id, key, link, secret, file name or canary is in any line of either stream or in the metrics, in any encoding', () => {
       // "Nothing found" is said of the whole run only: of every instance that was started.
       const unseen = started.filter((name) => !outputs.some((output) => output.name === name));
       check(unseen.length === 0, `what ${unseen.join(' and ')} wrote was not kept, so the search would not be over the whole run`);
@@ -4556,8 +4788,8 @@ async function main() {
     await step('H  no process of the run wrote a file: the directory that each was started in is still empty', nothingOnDisk, always);
   } else {
     run.skip(
-      'H  the server\'s output: JSON lines, the expected events, no id, key, link, secret or canary in any line',
-      'E2E_ORIGIN: the output of the instance is not in reach',
+      'H  the server\'s output and its metrics: JSON lines, the expected events, no id, key, link, secret or canary in any line or in what is counted',
+      'E2E_ORIGIN: neither the output of the instance nor the listener of its metrics is in reach',
     );
   }
 

@@ -36,10 +36,17 @@
 //! having skipped them. Every secret of these tests is stored under an id
 //! that the service drew, and every user of a test has a name of its own,
 //! so the server can be shared.
+//!
+//! Three tests are about what no real server does when a test would like it
+//! to: to be started anew between two pings of the service, and to carry a
+//! take out and never answer it. They bring a server of their own
+//! (`OwnServer`), which speaks as much of the protocol as the service
+//! asks for, and they need no variable.
 
 mod hidden;
 
 use std::{
+    collections::HashMap,
     fs,
     io::{self, BufRead as _, BufReader, Read, Write as _},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -1371,6 +1378,15 @@ fn the_service_serves_and_then_drains_on_sigterm() {
     assert_eq!(log[early]["ttl_secs"], 300);
     assert_eq!(log[read]["item"], log[early]["item"]);
     assert_eq!(log[read]["remaining"], 0);
+    // Each of the two says who asked for it: the request, by the id that
+    // its answer carried, and the client, which is this host.
+    for (line, answer) in [(&log[early], &created), (&log[read], &revealed)] {
+        let request_id = answer.header("x-request-id").unwrap();
+        assert_eq!(line["request_id"], request_id);
+        assert_eq!(line["client"], "127.0.0.1");
+        let own = position(&|line| line["event"] == "request" && line["request_id"] == request_id);
+        assert_eq!(log[own]["client"], "127.0.0.1");
+    }
 
     // After the signal: the readiness check that failed, and the upload
     // that was finished and stored all the same.
@@ -2391,11 +2407,18 @@ fn a_request_that_outlasts_the_wait_at_shutdown_is_cut_and_is_on_record() {
 /// the two smaller ones, whatever the settings say. A connection beyond
 /// that is not turned away. It waits to be taken, and is taken when
 /// another has gone.
+///
+/// All the connections of this test come from one host, and one client may
+/// hold no more than an eighth of a listener's connections. So the service
+/// is told here that it stands behind a balancer which names nobody: no
+/// client can then be told from another, and nobody is held to a share, on
+/// any of the three listeners.
 #[test]
 fn every_listener_serves_its_own_number_of_connections_at_a_time() {
     let _turn = many_connections();
     let mut settings = BOTH_LISTENERS.to_vec();
     settings.push(("ST_MAX_CONNECTIONS", "8"));
+    settings.push(("ST_TRUSTED_PROXIES", "none"));
     let mut service = Service::start(&[], &settings);
     let redirect = address_in(&service.log[0], "redirect_listen");
     let metrics = address_in(&service.log[0], "metrics_listen");
@@ -2446,15 +2469,19 @@ fn every_listener_serves_its_own_number_of_connections_at_a_time() {
     }
 
     service.signal("TERM");
-    let (code, _, stderr) = service.ended();
+    let (code, log, stderr) = service.ended();
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // Nobody was turned away for having as many connections as one client
+    // may have: behind such a balancer there is no client to count them for.
+    assert_eq!(dropped(&log), Vec::new());
 }
 
 // ---------------------------------------------------------------------------
 // The connections of one client
 // ---------------------------------------------------------------------------
 
-/// How many connections one client may have.
+/// How many connections one client may have of the 512 that the listener of
+/// the application serves at a time with the default settings: an eighth.
 const CONNECTIONS_PER_CLIENT: usize = 64;
 
 /// The head of a request that stays in progress: an upload that is refused
@@ -2482,68 +2509,306 @@ fn wait_for_sample(metrics: SocketAddr, series: &str, expected: u64) {
     }
 }
 
-/// One client may have 64 connections open. One more is closed as soon as
-/// it is accepted, with nothing sent on it, and is counted. The count is
-/// exact here: this process has no other clients.
+/// What a log says of the connections that a listener let go of: the reason
+/// of each `connection_dropped` line and the peer that it names, if it
+/// names one, in their order. Every such line is held here to what it is:
+/// a line at INFO with those two fields and no other.
+fn dropped(log: &[Value]) -> Vec<(&str, Option<&str>)> {
+    let lines = log
+        .iter()
+        .filter(|line| line["event"] == "connection_dropped");
+    let dropped = lines.map(|line| {
+        assert_eq!(line["level"], "INFO", "{line}");
+        let of_the_line = ["timestamp", "level", "target", "event", "reason", "peer"];
+        let fields = line.as_object().unwrap();
+        assert!(
+            fields
+                .keys()
+                .all(|field| of_the_line.contains(&field.as_str())),
+            "{line}"
+        );
+        let peer = line.get("peer").map(|peer| peer.as_str().unwrap());
+        (line["reason"].as_str().unwrap(), peer)
+    });
+    dropped.collect()
+}
+
+/// Returns once the server has closed `connection`, on which nothing may
+/// have come: a connection that was turned away, or cut for saying nothing.
+/// It sends nothing itself, so it is closed in good order and not reset.
+#[track_caller]
+fn closed_without_a_byte(mut connection: TcpStream) {
+    let mut sent = Vec::new();
+    connection.read_to_end(&mut sent).unwrap();
+    assert_eq!(sent, b"");
+}
+
+/// Asks for `path` on a new connection until the listener at `address`
+/// serves it, and returns the status of the answer.
+///
+/// This is for a client that was at its cap and has just let a connection
+/// go. Until the listener has noticed that, a new connection is one too
+/// many like those before it, and is closed without a word: the client then
+/// asks again.
+fn served_once_there_is_a_place(address: SocketAddr, path: &str) -> u16 {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let mut stream = connect(address);
+        let mut received = Vec::new();
+        // An error is a connection that was closed with the request unread,
+        // which the system may report as a reset.
+        let _ = stream.write_all(request.as_bytes());
+        let _ = stream.read_to_end(&mut received);
+        if let Some(status) = received.strip_prefix(b"HTTP/1.1 ") {
+            let status = std::str::from_utf8(&status[..3]).unwrap();
+            return status.parse().unwrap();
+        }
+        assert_eq!(received, b"", "what came is no answer in HTTP");
+        assert!(
+            Instant::now() < deadline,
+            "the client is never served again"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One client may have an eighth of the connections that a listener serves
+/// at a time, at least 1 and at most 64, on each of the three listeners.
+/// One more is closed as soon as it is accepted, with nothing sent on it,
+/// is counted, and has a line in the log that says from where. The counts
+/// are exact here: this process has no other clients.
+///
+/// The listener of the application has what `ST_MAX_CONNECTIONS` says: 512
+/// by default, of which a client has 64, and 64 and 16 here as well, of
+/// which a client has 8 and 2. With a cap of 64 whatever the listener has,
+/// one address held every place of such a listener with connections that
+/// say nothing, and nobody was ever turned away. The two smaller listeners
+/// always have 64 and 16, of which a client has 8 and 2, and each of the
+/// three counts for itself: what a client has open on one is not held
+/// against it on another.
+///
+/// Whose connections are counted is the same on all three: everybody's but
+/// those of the proxies that the service is told of. So a service that is
+/// told of proxies, of which this host is none, holds this host to its
+/// share on each listener like a service that is told of none.
 #[test]
-fn one_client_has_64_connections_and_no_more() {
+fn one_client_has_an_eighth_of_the_connections_of_each_listener_and_no_more() {
     let _turn = many_connections();
-    let mut service = Service::start(&[], &BOTH_LISTENERS);
+    // What `ST_MAX_CONNECTIONS` says, what one client has of that, whether
+    // the log may name an address (`ST_LOG_CLIENT_IP`), and the proxies
+    // that the service is told of, if any (`ST_TRUSTED_PROXIES`).
+    for (places, share, addresses, proxies) in [
+        ("512", 64, "true", None),
+        ("64", 8, "true", Some("10.0.0.0/8")),
+        ("16", 2, "false", None),
+    ] {
+        let mut settings = BOTH_LISTENERS.to_vec();
+        settings.push(("ST_MAX_CONNECTIONS", places));
+        settings.push(("ST_LOG_CLIENT_IP", addresses));
+        settings.extend(proxies.map(|listed| ("ST_TRUSTED_PROXIES", listed)));
+        let mut service = Service::start(&[], &settings);
+        let redirect = address_in(&service.log[0], "redirect_listen");
+        let metrics = address_in(&service.log[0], "metrics_listen");
+        let this_host = (addresses == "true").then_some("127.0.0.1");
+        // The line of a connection that was turned away. It is written
+        // where the connection is counted, before the connection is closed.
+        let turned_away = |service: &mut Service| {
+            let line = service.wait_for("connection_dropped");
+            assert_eq!(line["reason"], "client_cap", "{places}");
+            assert_eq!(line.get("peer").and_then(Value::as_str), this_host);
+        };
+
+        // ----- the listener of the application -----
+        // The client's share of it, as requests that stay in progress.
+        let mut held: Vec<TcpStream> = (0..share)
+            .map(|_| {
+                let mut connection = connect(service.address);
+                connection.write_all(held_upload("").as_bytes()).unwrap();
+                connection
+            })
+            .collect();
+        // Connections are taken, and counted for their client, in the order
+        // they arrive. So these find the client's share before them, and
+        // each is closed without a word.
+        for _ in 0..3 {
+            closed_without_a_byte(connect(service.address));
+            turned_away(&mut service);
+        }
+
+        // ----- the listener that redirects to HTTPS -----
+        // Each listener counts for itself: the client that is at its cap on
+        // the listener of the application has eight connections of the 64
+        // here. They say nothing, and such a connection is kept for ten
+        // seconds, which is far longer than any of this takes.
+        let mut on_redirect: Vec<TcpStream> = (0..8).map(|_| connect(redirect)).collect();
+        closed_without_a_byte(connect(redirect));
+        turned_away(&mut service);
+
+        // ----- the listener for the metrics -----
+        // Two of its 16, and a third.
+        let mut first = connect(metrics);
+        let second = connect(metrics);
+        closed_without_a_byte(connect(metrics));
+        turned_away(&mut service);
+        // This host cannot ask for the metrics on a new connection now. It
+        // asks on one of the two that it has. Five connections were turned
+        // away, and each was counted when its line was written.
+        first
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n")
+            .unwrap();
+        let exposition = String::from_utf8(read_reply(&mut first).body).unwrap();
+        assert_eq!(sample(&exposition, "connections_rejected_total"), 5);
+
+        // ----- a connection that goes gives its place back -----
+        // One of the client's connections goes, on each of the first two
+        // listeners, and the client is served there again.
+        drop(held.pop());
+        let health = served_once_there_is_a_place(service.address, "/healthz");
+        assert_eq!(health, 200, "{places}");
+        drop(on_redirect.pop());
+        let sent_on = served_once_there_is_a_place(redirect, "/s");
+        assert_eq!(sent_on, 308, "{places}");
+
+        drop((held, on_redirect, second));
+        service.signal("TERM");
+        let (code, log, stderr) = service.ended();
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        // The log has the five lines of the connections that were turned
+        // away, three on the first listener and one on each of the others.
+        // It may have more of them: a line for each time that the client
+        // asked again before a listener had noticed that it had a place.
+        // And it has no line of that event for any other reason.
+        let said = dropped(&log);
+        assert!(said.len() >= 5, "{said:?}");
+        for line in said {
+            assert_eq!(line, ("client_cap", this_host), "{places}");
+        }
+    }
+}
+
+/// A connection that makes no use of its place is cut when its time is
+/// over, on each of the three listeners, and each has a line in the log
+/// that says why and from where: one that does not begin its TLS handshake
+/// on the listener of the application, and one that sends no request on
+/// each of the two that speak plain HTTP. The line is written where the
+/// connection is counted, under the word that it is counted under.
+///
+/// What anybody does to an open port is counted and not written: here a
+/// request in plain HTTP on the port that speaks TLS, and a request that
+/// is no HTTP.
+///
+/// This test takes the ten seconds that a handshake and a request head are
+/// given.
+#[test]
+fn every_listener_says_whose_connection_it_cut_for_making_no_request() {
+    const TIME_FOR_A_HEAD: Duration = Duration::from_secs(10);
+    let scratch = Scratch::new();
+    let identity = Identity::new();
+    let (cert, key) = identity.files(&scratch);
+    let mut settings = BOTH_LISTENERS.to_vec();
+    settings.extend([("ST_TLS_CERT", cert.as_str()), ("ST_TLS_KEY", key.as_str())]);
+    let mut service = Service::start(&[], &settings);
+    service.wait_for("tls_loaded");
     let redirect = address_in(&service.log[0], "redirect_listen");
     let metrics = address_in(&service.log[0], "metrics_listen");
-    let mut held: Vec<TcpStream> = (0..CONNECTIONS_PER_CLIENT)
-        .map(|_| {
-            let mut connection = connect(service.address);
-            connection.write_all(held_upload("").as_bytes()).unwrap();
-            connection
-        })
-        .collect();
 
-    // Connections are taken, and counted for their client, in the order
-    // they arrive. So these find the 64 before them, and each is closed
-    // without a word. They send nothing themselves: a connection that is
-    // closed with a request unread is reset, and this test wants to see it
-    // closed in good order.
-    for turned_away in 1..=3 {
-        let mut refused = connect(service.address);
-        let mut sent = Vec::new();
-        refused.read_to_end(&mut sent).unwrap();
-        assert_eq!(sent, b"");
-        wait_for_sample(metrics, "connections_rejected_total", turned_away);
+    // One connection to each listener, which says nothing.
+    let opened = Instant::now();
+    let silent = [
+        connect(service.address),
+        connect(redirect),
+        connect(metrics),
+    ];
+
+    // Meanwhile, what is counted and not written. A client that speaks no
+    // TLS gets no answer in HTTP from the listener of the application, and
+    // what is no HTTP gets the bare answer of the HTTP library.
+    let mut speaks_no_tls = connect(service.address);
+    speaks_no_tls
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: test\r\n\r\n")
+        .unwrap();
+    let mut answer = Vec::new();
+    // An error is a connection that the server has reset.
+    let _ = speaks_no_tls.read_to_end(&mut answer);
+    assert!(!answer.starts_with(b"HTTP/"), "{answer:?}");
+    assert_eq!(exchange(redirect, b"GARBAGE\r\n\r\n").status, 400);
+
+    // Each of the three is closed without a byte, and none before its ten
+    // seconds were over: a connection is given that time from when it is
+    // taken, which is no earlier than when it was made.
+    for connection in silent {
+        closed_without_a_byte(connection);
     }
-    // The two smaller listeners have no such cap, and what a client has
-    // open on the application's listener is not held against it there:
-    // every scrape above came from the address that is at its cap, and a
-    // redirect is served to it as well.
-    assert_eq!(get(redirect, "/s").status, 308);
+    assert!(
+        opened.elapsed() >= TIME_FOR_A_HEAD,
+        "{:?}",
+        opened.elapsed()
+    );
+    for _ in 0..3 {
+        service.wait_for("connection_dropped");
+    }
 
-    // One of the 64 goes. Once the gauge shows that (the 63 that are left,
-    // and the scrape that asks), its client has a place again.
-    drop(held.pop());
-    wait_for_sample(metrics, "connections_active", 64);
-    assert_eq!(service.get("/healthz").status, 200);
-    wait_for_sample(metrics, "connections_rejected_total", 3);
+    // Each was counted under the word that its line has, and so were the
+    // two that have no line.
+    let exposition = String::from_utf8(get(metrics, "/metrics").body).unwrap();
+    for (kind, counted) in [
+        ("tls_handshake_timeout", 1),
+        ("head_timeout", 2),
+        ("tls_handshake", 1),
+        ("malformed", 1),
+        ("deadline", 0),
+        ("incomplete", 0),
+        ("other", 0),
+    ] {
+        let series = format!("connections_failed_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample(&exposition, &series), counted, "{kind}");
+    }
+    assert_eq!(sample(&exposition, "connections_rejected_total"), 0);
 
-    drop(held);
     service.signal("TERM");
-    let (code, _, stderr) = service.ended();
+    let (code, log, stderr) = service.ended();
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(
+        events(&log),
+        [
+            "startup",
+            "tls_loaded",
+            "store_warning",
+            "connection_dropped",
+            "connection_dropped",
+            "connection_dropped",
+            "shutdown_started",
+            "shutdown_complete"
+        ]
+    );
+    // The three were cut at the same moment, so their lines come in any
+    // order.
+    let mut said = dropped(&log);
+    said.sort_unstable();
+    let this_host = Some("127.0.0.1");
+    assert_eq!(
+        said,
+        [
+            ("head_timeout", this_host),
+            ("head_timeout", this_host),
+            ("tls_handshake_timeout", this_host)
+        ]
+    );
 }
 
 /// Behind a trusted proxy the 64 are the requests in progress that the
 /// proxy passes on for one client. The proxy's own connections are not
-/// capped: they carry everybody's requests.
+/// capped: they carry everybody's requests. That holds on each of the three
+/// listeners, which take the same peers for proxies.
 #[test]
 fn one_client_behind_a_proxy_has_64_requests_in_progress_and_no_more() {
     const BEYOND: usize = 6;
     let _turn = many_connections();
-    let mut service = Service::start(
-        &[],
-        &[
-            ("ST_TRUSTED_PROXIES", "127.0.0.1"),
-            ("ST_METRICS_LISTEN", "127.0.0.1:0"),
-        ],
-    );
+    let mut settings = BOTH_LISTENERS.to_vec();
+    settings.push(("ST_TRUSTED_PROXIES", "127.0.0.1"));
+    let mut service = Service::start(&[], &settings);
+    let redirect = address_in(&service.log[0], "redirect_listen");
     let metrics = address_in(&service.log[0], "metrics_listen");
     let health = |client: &str| {
         let request =
@@ -2581,6 +2846,26 @@ fn one_client_behind_a_proxy_has_64_requests_in_progress_and_no_more() {
     assert_eq!(health("192.0.2.2").status, 200);
     assert_eq!(service.get("/healthz").status, 200);
 
+    // On the two other listeners this host is the same proxy, and its
+    // connections are not counted there either. Ten of them are open at
+    // once on the listener that redirects, where a client has eight, and
+    // four on the listener for the metrics, where a client has two. Each
+    // is taken before any of them has sent a word, and each is served: one
+    // that had been turned away would have no answer.
+    for (address, at_once, path, status) in
+        [(redirect, 10, "/s", 308), (metrics, 4, "/metrics", 200)]
+    {
+        let mut open: Vec<TcpStream> = (0..at_once).map(|_| connect(address)).collect();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
+        for connection in &mut open {
+            connection.write_all(request.as_bytes()).unwrap();
+        }
+        for connection in &mut open {
+            assert_eq!(read_reply(connection).status, status, "{path}");
+        }
+    }
+    wait_for_sample(metrics, "connections_rejected_total", 9);
+
     // Half of the requests go, which is more than were turned away, and
     // the client is served again as soon as the service has noticed.
     requests.truncate(CONNECTIONS_PER_CLIENT / 2);
@@ -2613,6 +2898,9 @@ fn one_client_behind_a_proxy_has_64_requests_in_progress_and_no_more() {
         .iter()
         .filter(|line| line["route"] == "/api/v1/secrets");
     assert_eq!(uploads.count(), 6);
+    // Those were requests, and each was answered. No connection was turned
+    // away: the only peer of this service is its proxy.
+    assert_eq!(dropped(&log), Vec::new());
 }
 
 // ---------------------------------------------------------------------------
@@ -3010,6 +3298,630 @@ fn a_sigterm_during_the_wait_for_a_server_ends_the_process_on_the_spot() {
     assert!(asked_to_stop.elapsed() < START_UP_WAIT / 2);
     assert_eq!(stdout.join().unwrap(), "");
     assert_eq!(stderr.join().unwrap(), "");
+}
+
+// ---------------------------------------------------------------------------
+// The Redis backend: the service on a server of the tests' own
+// ---------------------------------------------------------------------------
+
+/// What a server of the tests' own calls itself, and what it calls itself
+/// when it was started anew: a run id of forty hex characters, as a server
+/// draws one for itself at every start.
+const FIRST_RUN: &str = "5f0c3a9e7b1d4826a0c5e9f3b7d1a4c8e2f6b0d3";
+const SECOND_RUN: &str = "a8d2f6b0c4e81357f9b3d7a1c5e90264b8f2d6a0";
+
+/// What a server of the tests' own holds, how it is set up, and what it
+/// was sent.
+struct Kept {
+    /// The values by their keys, each a counter and a blob.
+    items: HashMap<Vec<u8>, Vec<u8>>,
+    /// The names of the commands that it was sent. An `INFO` is named with
+    /// the part of what a server says of itself that it asks for.
+    received: Vec<String>,
+    run_id: &'static str,
+    /// Its rule for snapshots. None at all is a server that takes none.
+    save: &'static str,
+    /// How often it was started. A connection that it took in an earlier
+    /// start is one that it has no more.
+    starts: usize,
+    /// Whether it carries the next take out and never answers it.
+    silent_at_the_next_take: bool,
+    /// Whether it carries the next take out and keeps its answer back.
+    holds_at_the_next_take: bool,
+    /// Whether it is keeping an answer back, until it is told to let go.
+    holding: bool,
+}
+
+/// A server of the tests' own that does what a Redis or Valkey server does
+/// as far as the service asks: it stores, hands out as the take script
+/// does, deletes, and answers for itself as a server does that is set up as
+/// the reference stack sets its own up, on this host and without a login.
+///
+/// It is no such server. What it shows is what the service makes of what a
+/// server does, and it can be made to do what a real one does not do when
+/// a test would like it to: to be started anew, to keep an answer back for
+/// as long as the test says, and to fall silent.
+struct OwnServer {
+    address: SocketAddr,
+    kept: Arc<Mutex<Kept>>,
+}
+
+impl OwnServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let kept = Arc::new(Mutex::new(Kept {
+            items: HashMap::new(),
+            received: Vec::new(),
+            run_id: FIRST_RUN,
+            save: "",
+            starts: 1,
+            silent_at_the_next_take: false,
+            holds_at_the_next_take: false,
+            holding: false,
+        }));
+        thread::spawn({
+            let kept = Arc::clone(&kept);
+            move || {
+                for connection in listener.incoming() {
+                    let (connection, kept) = (connection.unwrap(), Arc::clone(&kept));
+                    thread::spawn(move || Self::serve(connection, &kept));
+                }
+            }
+        });
+        Self { address, kept }
+    }
+
+    /// The setting `ST_REDIS_URL` of a service that has this server for
+    /// its store.
+    fn url(&self) -> String {
+        format!("redis://{}", self.address)
+    }
+
+    /// One connection, to its end.
+    fn serve(mut connection: TcpStream, kept: &Mutex<Kept>) {
+        let taken_in = kept.lock().unwrap().starts;
+        let mut commands = BufReader::new(connection.try_clone().unwrap());
+        while let Some(command) = Self::command(&mut commands) {
+            let answer = {
+                let mut kept = kept.lock().unwrap();
+                // A server that was started anew has none of the
+                // connections that it had: what is sent on one of them
+                // finds it closed.
+                if kept.starts != taken_in {
+                    return;
+                }
+                Self::answer(&mut kept, &command)
+            };
+            // An answer that is kept back waits here until the test lets
+            // go, and whoever waits for it waits that long.
+            while kept.lock().unwrap().holding {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Without an answer the connection stays as it is, and
+            // whoever waits on it waits in vain.
+            if let Some(answer) = answer
+                && connection.write_all(&answer).is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// The number behind the character `sign` in the next line.
+    fn number(commands: &mut BufReader<TcpStream>, sign: u8) -> Option<usize> {
+        let mut line = Vec::new();
+        commands.read_until(b'\n', &mut line).ok()?;
+        let digits = line.strip_prefix(&[sign])?.strip_suffix(b"\r\n")?;
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    }
+
+    /// The next command, as a client sends one: an array of bulk strings.
+    /// `None` at the end of the connection.
+    fn command(commands: &mut BufReader<TcpStream>) -> Option<Vec<Vec<u8>>> {
+        let mut words = Vec::new();
+        for _ in 0..Self::number(commands, b'*')? {
+            let mut word = vec![0; Self::number(commands, b'$')? + 2];
+            commands.read_exact(&mut word).ok()?;
+            word.truncate(word.len() - 2);
+            words.push(word);
+        }
+        Some(words)
+    }
+
+    /// What the server answers to `command`, and does for it. `None` is
+    /// no answer at all.
+    fn answer(kept: &mut Kept, command: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let word = |at: usize| String::from_utf8_lossy(&command[at]).into_owned();
+        let bulk = |text: &str| format!("${}\r\n{text}\r\n", text.len()).into_bytes();
+        let name = word(0).to_ascii_uppercase();
+        kept.received.push(match name.as_str() {
+            "INFO" => format!("INFO {}", word(1)),
+            _ => name.clone(),
+        });
+        let answer = match name.as_str() {
+            "PING" => b"+PONG\r\n".to_vec(),
+            "INFO" => match word(1).as_str() {
+                "memory" => {
+                    bulk("# Memory\r\nmaxmemory:268435456\r\nmaxmemory_policy:noeviction\r\n")
+                }
+                "server" => {
+                    let run_id = kept.run_id;
+                    bulk(&format!("# Server\r\nrun_id:{run_id}\r\ntcp_port:6379\r\n"))
+                }
+                _ => bulk("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n"),
+            },
+            // Each setting that it is asked for by name.
+            "CONFIG" => {
+                let settings = [
+                    ("save", kept.save),
+                    ("appendonly", "no"),
+                    ("appendfsync", "everysec"),
+                    ("no-appendfsync-on-rewrite", "no"),
+                    ("shutdown-on-sigterm", "default"),
+                    ("shutdown-on-sigint", "default"),
+                ];
+                let asked_for =
+                    |name: &str| command[2..].iter().any(|asked| asked == name.as_bytes());
+                let mut pairs = Vec::new();
+                for (name, value) in settings {
+                    if asked_for(name) {
+                        pairs.extend([bulk(name), bulk(value)]);
+                    }
+                }
+                [format!("*{}\r\n", pairs.len()).into_bytes(), pairs.concat()].concat()
+            }
+            "SET" if kept.items.contains_key(&command[1]) => b"$-1\r\n".to_vec(),
+            "SET" => {
+                kept.items.insert(command[1].clone(), command[2].clone());
+                b"+OK\r\n".to_vec()
+            }
+            "EVAL" => {
+                let taken = Self::take(kept, &command[3]);
+                if std::mem::take(&mut kept.silent_at_the_next_take) {
+                    return None;
+                }
+                kept.holding |= std::mem::take(&mut kept.holds_at_the_next_take);
+                taken
+            }
+            "DEL" => match kept.items.remove(&command[1]) {
+                Some(_) => b":1\r\n".to_vec(),
+                None => b":0\r\n".to_vec(),
+            },
+            _ => b"-ERR unknown command\r\n".to_vec(),
+        };
+        Some(answer)
+    }
+
+    /// What the take script does to the item under `key`, and answers.
+    fn take(kept: &mut Kept, key: &[u8]) -> Vec<u8> {
+        let Some(value) = kept.items.get_mut(key) else {
+            return b"$-1\r\n".to_vec();
+        };
+        let mut answer = format!("*2\r\n${}\r\n", value.len()).into_bytes();
+        answer.extend_from_slice(value);
+        answer.extend_from_slice(b"\r\n:299990\r\n");
+        match value[0] {
+            1 => drop(kept.items.remove(key)),
+            255 => {}
+            _ => value[0] -= 1,
+        }
+        answer
+    }
+
+    /// Starts the server anew, under another name of its own and with
+    /// `save` as its rule for snapshots: it holds nothing any more, and
+    /// has none of the connections that it had.
+    fn restart(&self, run_id: &'static str, save: &'static str) {
+        let mut kept = self.kept.lock().unwrap();
+        kept.items.clear();
+        kept.run_id = run_id;
+        kept.save = save;
+        kept.starts += 1;
+    }
+
+    /// The next take is carried out, and never answered.
+    fn fall_silent_at_the_next_take(&self) {
+        self.kept.lock().unwrap().silent_at_the_next_take = true;
+    }
+
+    /// The next take is carried out, and its answer is kept back until
+    /// [`OwnServer::let_go`]: when the command has arrived, the answer is
+    /// being kept.
+    fn hold_the_answer_to_the_next_take(&self) {
+        self.kept.lock().unwrap().holds_at_the_next_take = true;
+    }
+
+    fn let_go(&self) {
+        self.kept.lock().unwrap().holding = false;
+    }
+
+    /// How many commands of this name the server was sent.
+    fn sent(&self, name: &str) -> usize {
+        let kept = self.kept.lock().unwrap();
+        kept.received.iter().filter(|sent| *sent == name).count()
+    }
+
+    /// Waits until the server was sent `count` commands of this name.
+    fn wait_until_sent(&self, name: &str, count: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.sent(name) < count {
+            assert!(Instant::now() < deadline, "{name} was not sent");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A restart of the store's server takes every secret that was waiting with
+/// it, where the server keeps nothing on disk, and all that the service
+/// sees of it is a connection that was lost. So the service asks the server
+/// behind every new connection who it is and how it is set up. A server
+/// that was started anew is said in the log, once, and counted, and so is
+/// what its settings have come to be since the service started.
+///
+/// The server here is the test's own. Nobody tells the service that it was
+/// started anew: its next ping finds the connection gone, and the one after
+/// that, five seconds later, has a new one.
+///
+/// This test takes the five to ten seconds of those two pings.
+#[test]
+fn a_restart_of_the_store_server_is_said_once_in_the_log_and_counted() {
+    let server = OwnServer::start();
+    let url = server.url();
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_METRICS_LISTEN", "127.0.0.1:0"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let metrics = address_in(&service.log[0], "metrics_listen");
+    let restarts = || {
+        let exposition = String::from_utf8(get(metrics, "/metrics").body).unwrap();
+        sample(&exposition, "store_server_restarts_total")
+    };
+    // A server on this host that writes nothing to disk and stands alone.
+    assert_eq!(service.store_warnings(), [] as [&str; 0]);
+    let secret = blob(512);
+    let id = create(&service, "?reads=2", &secret);
+    assert!(reveal(&service, &id).body == secret);
+    // The first ping of the service, and the questions behind it to the
+    // last, which the checks at the start have asked once before: the
+    // service knows by now who its server is, and that is news to nobody.
+    server.wait_until_sent("INFO replication", 2);
+    assert_eq!(server.sent("INFO server"), 1);
+    assert_eq!(restarts(), 0);
+
+    server.restart(SECOND_RUN, "900 1");
+    let said = service.wait_for("store_warning");
+    assert_eq!(said["reason"], "server_restarted");
+    assert_eq!(said["level"], "WARN");
+    // The time, the level, the target, the event and the reason.
+    assert_eq!(said.as_object().unwrap().len(), 5);
+    let said = service.wait_for("store_warning");
+    assert_eq!(said["reason"], "persistence_can_restore");
+    assert_eq!(restarts(), 1);
+    // The secret went with the server that held it, and the service goes
+    // on with the one that is there.
+    assert_eq!(reveal(&service, &id).status, 404);
+    assert_eq!(service.get("/readyz").status, 200);
+    let again = create(&service, "", &secret);
+    assert!(reveal(&service, &again).body == secret);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // Each was said once, and what a server calls itself is in no line.
+    let warnings = log.iter().filter(|line| line["event"] == "store_warning");
+    assert_eq!(warnings.count(), 2);
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert!(!text.contains(FIRST_RUN) && !text.contains(SECOND_RUN));
+    // The ping that found the connection gone is all that failed.
+    let failed: Vec<&Value> = log.iter().filter(|line| line["level"] == "ERROR").collect();
+    assert_eq!(failed.len(), 1, "{:?}", events(&log));
+    assert_eq!(failed[0]["event"], "store_error");
+    assert_eq!(failed[0]["op"], "ping");
+    assert_eq!(failed[0]["kind"], "connection");
+}
+
+/// A reveal whose client has left while it waited for its turn at the store
+/// is not sent when its turn comes: its take would use the view up for
+/// nobody, and the client's second attempt would find nothing. It leaves no
+/// line but that of the request that was given up, because nothing has
+/// failed and nothing was used.
+///
+/// The server here is the test's own. It carries the take of a first reveal
+/// out and keeps the answer back. A second reveal waits behind that one for
+/// its turn, and its client leaves. Then the answer is let go, and the turn
+/// of the second take comes.
+///
+/// Nothing here waits for a time of the service to run out, and no two such
+/// times are run against each other: the turn comes when the test says so.
+/// The settings give a store operation thirty seconds, for its turn and for
+/// its answer, which is what the test has for the second that it takes.
+#[test]
+fn a_reveal_whose_client_has_left_is_not_sent_when_its_turn_at_the_store_comes() {
+    let server = OwnServer::start();
+    let url = server.url();
+    // Room in flight for two reveals at a time: each holds room for the
+    // largest secret until its take has said how large its own is.
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "104857600"),
+        ("ST_MAX_INFLIGHT_BYTES", "419430400"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let (sent, kept) = (blob(1053), blob(2077));
+    let on_its_way = create(&service, "?reads=1", &sent);
+    let waiting = create(&service, "?reads=1", &kept);
+
+    let takes_before = server.sent("EVAL");
+    server.hold_the_answer_to_the_next_take();
+    let ask_for = |id: &str| {
+        let mut client = connect(service.address);
+        let request = post_request(REVEAL, "application/json", id_body(id).as_bytes());
+        client.write_all(&request).unwrap();
+        client
+    };
+    let mut first = ask_for(&on_its_way);
+    server.wait_until_sent("EVAL", takes_before + 1);
+    // The second one waits for the turn that the first one has. Nothing
+    // shows from outside that it does, so it is given a moment to get
+    // there. Then its client leaves, and the service gives its request up.
+    let second = ask_for(&waiting);
+    thread::sleep(Duration::from_secs(1));
+    drop(second);
+    service.wait_until("the line of the reveal that was given up", |line| {
+        line["route"] == REVEAL && line["error"] == "cancelled"
+    });
+
+    // The first client has its secret, and the turn of the second take
+    // comes.
+    server.let_go();
+    let revealed = read_reply(&mut first);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == sent);
+    // It was not sent: whoever asks for its secret next, and waits, is
+    // handed it. That take has its turn behind the one that was not sent.
+    let revealed = reveal(&service, &waiting);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == kept);
+    // Two takes reached the server: the first one, and this last one.
+    assert_eq!(server.sent("EVAL"), takes_before + 2);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let log = without_the_monitor(&log);
+    let count = |event: &str| log.iter().filter(|line| line["event"] == event).count();
+    // The take that was not sent has no line of its own: not that of a
+    // store that failed, and not that of a read.
+    assert_eq!(count("store_error"), 0);
+    assert_eq!(count("store_unanswered"), 0);
+    assert_eq!(count("reveal_miss"), 0);
+    // The two reads that the server carried out, each for a client that
+    // was there.
+    let read: Vec<&&Value> = log
+        .iter()
+        .filter(|line| line["event"] == "secret_revealed")
+        .collect();
+    assert_eq!(read.len(), 2);
+    for line in read {
+        assert_eq!(line["delivered"], true);
+    }
+}
+
+/// A create whose client has left while it waited for its turn at the store
+/// is not sent either when its turn comes: nobody is left to be told the id
+/// of what it would store. Nothing has failed, so it leaves no line but
+/// that of the request that was given up, and it gives back what the upload
+/// held, as every create does that stored nothing: here that is all that
+/// its client may upload in an hour.
+///
+/// The server here is the test's own. It keeps the answer to the take of a
+/// reveal back, the create waits behind that take for its turn, and its
+/// client leaves. Then the answer is let go, and the turn of the create
+/// comes.
+///
+/// With these settings a store operation has five seconds, for its turn and
+/// for its answer. The test takes one of them.
+#[test]
+fn a_create_whose_client_has_left_is_not_sent_when_its_turn_at_the_store_comes() {
+    const CREATE: &str = "/api/v1/secrets";
+    const UPLOADING: &str = "inflight_bytes{direction=\"upload\"}";
+    let server = OwnServer::start();
+    let url = server.url();
+    // An upload counts as 64 KiB at the least against what its client may
+    // upload in an hour, and with these settings an hour has no more.
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "65536"),
+        ("ST_UPLOAD_BYTES_PER_HOUR", "65536"),
+        ("ST_METRICS_LISTEN", "127.0.0.1:0"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let metrics = address_in(&service.log[0], "metrics_listen");
+    let secret = blob(1053);
+
+    // A reveal of a secret that is not there: its take has the turn.
+    let (takes_before, puts_before) = (server.sent("EVAL"), server.sent("SET"));
+    server.hold_the_answer_to_the_next_take();
+    let mut first = connect(service.address);
+    let nothing = id_body(&"0".repeat(32));
+    let request = post_request(REVEAL, "application/json", nothing.as_bytes());
+    first.write_all(&request).unwrap();
+    server.wait_until_sent("EVAL", takes_before + 1);
+    // The create waits for the turn that the take has. Nothing shows from
+    // outside that it does, so it is given a moment to get there. Then its
+    // client leaves, and the service gives its request up.
+    let mut second = connect(service.address);
+    let request = post_request(CREATE, "application/octet-stream", &secret);
+    second.write_all(&request).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    drop(second);
+    service.wait_until("the line of the create that was given up", |line| {
+        line["route"] == CREATE && line["error"] == "cancelled"
+    });
+
+    // The reveal is answered, and the turn of the create comes.
+    server.let_go();
+    assert_eq!(read_reply(&mut first).status, 404);
+    // It was not sent, and it gives back what it held: what it had taken
+    // of its client's uploads of the hour, which was all of them, and then
+    // its room in flight. The next create needs the whole hour again, and
+    // is stored.
+    wait_for_sample(metrics, UPLOADING, 0);
+    let stored = create(&service, "?reads=1", &secret);
+    assert_eq!(server.sent("SET"), puts_before + 1);
+    assert!(reveal(&service, &stored).body == secret);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let log = without_the_monitor(&log);
+    let count = |event: &str| log.iter().filter(|line| line["event"] == event).count();
+    // The create that was not sent has no line of its own: not that of a
+    // store that failed, and not that of a secret.
+    assert_eq!(count("store_error"), 0);
+    assert_eq!(count("store_unanswered"), 0);
+    assert_eq!(count("rate_limited"), 0);
+    let created: Vec<&&Value> = log
+        .iter()
+        .filter(|line| line["event"] == "secret_created")
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["delivered"], true);
+}
+
+/// A reveal whose take was sent, and never answered, is told that the store
+/// is not available without the invitation to try again that this answer
+/// carries otherwise: nothing says what became of the take, and its view
+/// may be used. The line that says so is the record of that, and it names
+/// the request and its client.
+///
+/// The server here is the test's own. It carries the take out and never
+/// answers it.
+///
+/// This test takes the five seconds that the service gives its store for an
+/// answer.
+#[test]
+fn a_reveal_whose_take_is_never_answered_is_not_invited_to_try_again() {
+    let server = OwnServer::start();
+    let url = server.url();
+    // With the smallest secrets that the settings take, an operation of
+    // the store has five seconds and no more.
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "65536"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let id = create(&service, "?reads=1", &blob(1053));
+    let item = service.wait_for("secret_created")["item"].clone();
+
+    let takes_before = server.sent("EVAL");
+    server.fall_silent_at_the_next_take();
+    // The client is told when the time of its take is over. Nothing says
+    // what became of the take, so nothing invites a second one.
+    let unanswered = reveal(&service, &id);
+    assert_eq!(unanswered.status, 503);
+    assert_eq!(unanswered.body, br#"{"error":"unavailable"}"#);
+    assert_eq!(unanswered.header("retry-after"), None);
+    let lost = service.wait_for("store_unanswered");
+    assert_eq!(
+        (&lost["op"], &lost["kind"]),
+        (&"take".into(), &"timeout".into())
+    );
+    assert_eq!(lost["item"], item);
+    // The view may be used, and the line says who asked for it: the
+    // request that was just answered, and its client.
+    assert_eq!(
+        lost["request_id"],
+        unanswered.header("x-request-id").unwrap()
+    );
+    assert_eq!(lost["client"], "127.0.0.1");
+
+    // The take was carried out, and its secret is gone.
+    assert_eq!(reveal(&service, &id).status, 404);
+    // Each of the two takes reached the server once.
+    assert_eq!(server.sent("EVAL"), takes_before + 2);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let log = without_the_monitor(&log);
+    let count = |event: &str| log.iter().filter(|line| line["event"] == event).count();
+    assert_eq!(count("store_error"), 0);
+    assert_eq!(count("store_unanswered"), 1);
+    assert_eq!(count("reveal_miss"), 1);
+    assert_eq!(count("secret_revealed"), 0);
+}
+
+/// A take that the server was sent, and has not answered when the process
+/// ends, is cut with the process. The line that it leaves says that nothing
+/// is known of it, and it says who asked for it: the request, by the id of
+/// that request's own line, and its client. That request is long gone by
+/// then, and the line may be all that is ever known of a view that was used.
+///
+/// The server here is the test's own. It carries a take out and never
+/// answers it, the client of the reveal goes away, and the service is told
+/// to stop. The settings give a store operation thirty seconds for its
+/// answer, so that it is the end of the process which cuts the take, after
+/// the five seconds that it waits, and not the time of the take itself.
+///
+/// This test takes those five seconds.
+#[test]
+fn a_take_that_the_end_of_the_process_cuts_is_on_record_with_who_asked_for_it() {
+    let server = OwnServer::start();
+    let url = server.url();
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "104857600"),
+        ("ST_MAX_INFLIGHT_BYTES", "209715200"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let id = create(&service, "?reads=1", &blob(1053));
+    let item = service.wait_for("secret_created")["item"].clone();
+
+    let takes_before = server.sent("EVAL");
+    server.fall_silent_at_the_next_take();
+    let mut client = connect(service.address);
+    let request = post_request(REVEAL, "application/json", id_body(&id).as_bytes());
+    client.write_all(&request).unwrap();
+    server.wait_until_sent("EVAL", takes_before + 1);
+    // The client goes away, and the service gives its request up.
+    drop(client);
+    let given_up = service.wait_until("the line of the reveal that was given up", |line| {
+        line["route"] == REVEAL && line["error"] == "cancelled"
+    });
+
+    let told_to_stop = Instant::now();
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    let took = service.exited.unwrap().duration_since(told_to_stop);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // The take was waited for, for the time that the end of a process has
+    // for it, and not until it would have been given up by itself.
+    assert!(took >= WAIT_FOR_STORE_OPERATIONS, "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    let log = without_the_monitor(&log);
+    let logged: Vec<&str> = log
+        .iter()
+        .map(|line| line["event"].as_str().unwrap())
+        .collect();
+    let end = logged.len() - 3;
+    assert_eq!(
+        logged[end..],
+        ["shutdown_started", "store_unanswered", "shutdown_complete"]
+    );
+    let cut = log[end + 1];
+    assert_eq!(cut["level"], "ERROR");
+    assert_eq!(cut["op"], "take");
+    assert_eq!(cut["kind"], "timeout");
+    assert_eq!(cut["item"], item);
+    assert_eq!(cut["request_id"], given_up["request_id"]);
+    assert_eq!(cut["client"], "127.0.0.1");
+    // The time, the level, the target and the event, and those five.
+    assert_eq!(cut.as_object().unwrap().len(), 9);
+    // The server was sent that one take, and nothing after it.
+    assert_eq!(server.sent("EVAL"), takes_before + 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -3939,7 +4851,10 @@ fn the_service_reaches_its_server_over_tls_on_the_word_of_the_authority_of_its_s
 /// was read already, when it is started again: from a snapshot, or from a
 /// log that is synced later than the server answers. The service starts
 /// with such a server, and says so. A log that is synced with every
-/// command brings nothing back, and there is nothing to say.
+/// command brings nothing back, and there is nothing to say, unless the
+/// server is set not to sync it while it is rewritten. A snapshot can also
+/// be what a server is set to take when it is told to stop, though it has
+/// no rule for taking one.
 ///
 /// The test changes what the server is set to, so it has the server to
 /// itself, and puts the settings back.
@@ -3951,7 +4866,7 @@ fn a_server_whose_persistence_could_bring_a_secret_back_is_warned_of() {
 
     let Some(server) = server() else { return };
     let warned: &[&str] = &["persistence_can_restore"];
-    let cases: [(Settings, &[&str]); 4] = [
+    let cases: [(Settings, &[&str]); 8] = [
         (&[SNAPSHOTS], warned),
         (
             &[("appendfsync", "everysec"), ("appendonly", "yes")],
@@ -3962,6 +4877,18 @@ fn a_server_whose_persistence_could_bring_a_secret_back_is_warned_of() {
             &[SNAPSHOTS, ("appendfsync", "always"), ("appendonly", "yes")],
             warned,
         ),
+        (
+            &[
+                ("no-appendfsync-on-rewrite", "yes"),
+                ("appendfsync", "always"),
+                ("appendonly", "yes"),
+            ],
+            warned,
+        ),
+        // Without a log, that setting says nothing.
+        (&[("no-appendfsync-on-rewrite", "yes")], &[]),
+        (&[("shutdown-on-sigterm", "save")], warned),
+        (&[("shutdown-on-sigint", "nosave now")], &[]),
     ];
     for (settings, warnings) in cases {
         let Some(_rearranged) = Rearranged::with(settings) else {
@@ -3979,6 +4906,62 @@ fn a_server_whose_persistence_could_bring_a_secret_back_is_warned_of() {
         let (code, _, stderr) = service.ended();
         assert_eq!((code, stderr.as_str()), (Some(0), ""));
     }
+}
+
+/// A server can be given a rule for snapshots while the service runs, and
+/// nothing on the connection says so. The service asks the server for its
+/// settings again behind every new connection, and once a minute, and says
+/// what they have come to be since it last asked: here, once, that a secret
+/// which was read could come back. It is the same server as before, so
+/// nothing is said of a restart.
+///
+/// The test changes what the server is set to, so it has the server to
+/// itself, and puts the setting back.
+#[test]
+fn a_server_that_is_set_to_take_snapshots_while_the_service_runs_is_warned_of() {
+    let Some(server) = server() else { return };
+    let Some(mut rearranged) = Rearranged::with(&[]) else {
+        return;
+    };
+    let url = server.url();
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &url)]);
+    assert_eq!(service.store_warnings(), server.warnings());
+    // The service asks behind its first ping as well, which is under way
+    // about now. A moment later that is done, and what follows shows the
+    // question behind a connection that is made anew. (Asked a moment too
+    // early, the service finds the server changed at once, and the test
+    // passes all the same.)
+    thread::sleep(Duration::from_secs(1));
+
+    // A rule for a snapshot that will not be taken while this test runs.
+    rearranged.set("save", "86400 1000000000");
+    // The connection that the service has kept since its last operation.
+    let closed: i64 =
+        rearranged
+            .administrator
+            .tell(&["CLIENT", "KILL", "USER", &server.user, "SKIPME", "yes"]);
+    assert_eq!(closed, 1);
+    // Nobody tells the service. Its next ping finds the connection gone,
+    // the one after that has a new one, and behind that the server is
+    // asked.
+    let said = service.wait_for("store_warning");
+    assert_eq!(said["reason"], "persistence_can_restore");
+    assert_eq!(said["level"], "WARN");
+    assert_eq!(service.get("/readyz").status, 200);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let said: Vec<&str> = log
+        .iter()
+        .filter(|line| line["event"] == "store_warning")
+        .map(|line| line["reason"].as_str().unwrap())
+        .collect();
+    let mut expected = server.warnings();
+    expected.push("persistence_can_restore");
+    assert_eq!(said, expected);
+    let text: String = log.iter().map(Value::to_string).collect();
+    assert_names_no_login(&text, &[&server]);
 }
 
 /// The one question of the checks that the ACL need not allow: how the
@@ -4079,12 +5062,15 @@ fn a_server_without_room_is_started_with_and_serves_every_read() {
 const WAIT_FOR_STORE_OPERATIONS: Duration = Duration::from_secs(5);
 
 /// The lines of a log without those of the monitor, which pings the server
-/// every five seconds whatever a test does, and says so when a ping got no
-/// answer: whether one falls into the moment of a test is not the test's
-/// to decide.
+/// every five seconds whatever a test does, asks it for its limit behind a
+/// ping, and says so when either got no answer: whether one falls into the
+/// moment of a test is not the test's to decide. Behind a take that a test
+/// leaves without an answer, the question for the limit can have its turn
+/// when the time of that take is over, with none left to make the new
+/// connection that it then needs.
 fn without_the_monitor(log: &[Value]) -> Vec<&Value> {
     let of_the_monitor = |line: &Value| {
-        (line["event"] == "store_error" && line["op"] == "ping")
+        (line["event"] == "store_error" && (line["op"] == "ping" || line["op"] == "check"))
             || line["event"] == "store_down"
             || line["event"] == "store_up"
     };
@@ -4166,6 +5152,11 @@ fn the_end_of_the_process_waits_for_a_store_operation_and_its_line() {
     assert_eq!(revealed["size"], 1053);
     assert_eq!(revealed["remaining"], 0);
     assert_eq!(revealed["delivered"], false);
+    // It says who used the read up: the request that was given up, by the
+    // id of that request's own line, and its client.
+    let given_up = log.iter().find(|line| line["error"] == "cancelled");
+    assert_eq!(revealed["request_id"], given_up.unwrap()["request_id"]);
+    assert_eq!(revealed["client"], "127.0.0.1");
     // Before that: the create and the reveal that was given up. A
     // request's own line and the line of what it did to a secret come
     // from two tasks, so their order is left open.
@@ -4215,6 +5206,11 @@ fn the_end_of_the_process_waits_five_seconds_for_a_store_operation_and_no_longer
     assert_eq!(cut["op"], "take");
     assert_eq!(cut["kind"], "timeout");
     assert_eq!(cut["item"], created.unwrap()["item"]);
+    // And it says who asked for the take: the request that was given up,
+    // by the id of that request's own line, and its client.
+    let given_up = log.iter().find(|line| line["error"] == "cancelled");
+    assert_eq!(cut["request_id"], given_up.unwrap()["request_id"]);
+    assert_eq!(cut["client"], "127.0.0.1");
     assert_eq!(logged[0], "startup");
     logged[1..4].sort_unstable();
     assert_eq!(logged[1..4], ["request", "request", "secret_created"]);
@@ -4300,6 +5296,79 @@ fn the_end_of_the_process_sends_nothing_for_a_reveal_that_waited_for_its_turn() 
     service.signal("TERM");
     let (code, _, stderr) = service.ended();
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
+}
+
+/// A reveal whose client has left while it waited for its turn at the store
+/// is not sent when its turn comes: its take would use the view up for
+/// nobody. Nothing has failed and nothing was used, so it leaves no line
+/// but that of the request that was given up, and its secret is there for
+/// whoever asks next.
+///
+/// Here the server's answer to a first reveal is held back, a second
+/// reveal waits behind it, and the client of the second has gone away when
+/// the answer is let go.
+#[test]
+fn a_reveal_whose_client_has_left_is_not_sent_to_the_server_when_its_turn_comes() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let proxy = Proxy::before(&server);
+    let url = server.through(proxy.address);
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", url.as_str())]);
+    let (sent, kept) = (blob(1053), blob(2077));
+    let on_its_way = create(&service, "?reads=1", &sent);
+    let waiting = create(&service, "?reads=1", &kept);
+
+    let taken_before = proxy.takes();
+    proxy.hold_from_the_next_take();
+    let ask_for = |id: &str| {
+        let mut client = connect(service.address);
+        let request = post_request(REVEAL, "application/json", id_body(id).as_bytes());
+        client.write_all(&request).unwrap();
+        client
+    };
+    let mut first = ask_for(&on_its_way);
+    proxy.wait_for_takes(taken_before + 1);
+    // The second one waits for the turn that the first one has. Nothing
+    // shows from outside that it does, so it is given a moment to get
+    // there. Then its client leaves, and the service gives its request up.
+    let second = ask_for(&waiting);
+    thread::sleep(Duration::from_secs(1));
+    drop(second);
+    service.wait_until("the line of the reveal that was given up", |line| {
+        line["route"] == REVEAL && line["error"] == "cancelled"
+    });
+
+    // The first client has its secret, and the turn of the second take
+    // comes.
+    proxy.let_go();
+    let revealed = read_reply(&mut first);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == sent);
+    // It was not sent: whoever asks for its secret next, and waits, is
+    // handed it.
+    let revealed = reveal(&service, &waiting);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == kept);
+    assert_eq!(proxy.takes(), taken_before + 2);
+
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let log = without_the_monitor(&log);
+    let count = |event: &str| log.iter().filter(|line| line["event"] == event).count();
+    assert_eq!(count("store_error"), 0);
+    assert_eq!(count("store_unanswered"), 0);
+    assert_eq!(count("reveal_miss"), 0);
+    // The two reads that the server carried out, each for a client that
+    // was there.
+    let read: Vec<&&Value> = log
+        .iter()
+        .filter(|line| line["event"] == "secret_revealed")
+        .collect();
+    assert_eq!(read.len(), 2);
+    for line in read {
+        assert_eq!(line["delivered"], true);
+    }
 }
 
 /// A read leaves its blob behind in the script memory of the server, which

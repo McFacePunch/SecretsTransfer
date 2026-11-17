@@ -6,13 +6,13 @@
 )]
 //! The accept loop, on sockets.
 //!
-//! Every test here runs `server::serve` or `server::serve_with_client_cap`
-//! on a loopback port that the system picks, as the binary runs them, and
-//! is a client of it: in raw HTTP/1.1 where the listener is plain, and
-//! through a TLS client where it has a certificate. A certificate is made
-//! when its test runs, in a directory of the test's own outside this
-//! checkout, which the test removes again, and it is loaded by `tls::load`:
-//! what a listener serves here is what the service would serve.
+//! Every test here runs `server::serve_with_client_cap` on a loopback port
+//! that the system picks, as the binary runs it, and is a client of it: in
+//! raw HTTP/1.1 where the listener is plain, and through a TLS client where
+//! it has a certificate. A certificate is made when its test runs, in a
+//! directory of the test's own outside this checkout, which the test
+//! removes again, and it is loaded by `tls::load`: what a listener serves
+//! here is what the service would serve.
 //!
 //! What time it is, is the real time, and a test never says that something
 //! happened soon enough: only that it happened, and that it did not happen
@@ -50,10 +50,10 @@ use rustls::{
 };
 use secrets_transfer::{
     app::{AppState, router},
-    config::{Config, TlsFiles},
+    config::{ClientLogging, Config, TlsFiles},
     limits::{ClientCounters, TrustedProxies},
     listeners,
-    server::{ClientCap, Limits, TlsConfig, serve, serve_with_client_cap},
+    server::{ClientCap, Limits, TlsConfig, serve_with_client_cap},
     store::{MemoryStore, Store},
     telemetry,
     tls::{self, Reloader},
@@ -81,7 +81,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// whatever a test sees ended was ended by something else.
 const NEVER: Duration = Duration::from_secs(60 * 60);
 
-/// How many connections one client may have.
+/// How many connections one client may have on a listener that has the 512
+/// places of the default settings: an eighth of them.
 const CAP: u64 = 64;
 
 /// The connection gauge and the counters of failed and rejected connections
@@ -194,9 +195,15 @@ impl Log {
     /// and at any level, for as long as the guard is kept. The thread is
     /// the one that everything of a test runs on.
     fn capture() -> (Self, DefaultGuard) {
+        Self::capture_within(u32::MAX)
+    }
+
+    /// The same, with `lines_per_second` for the lines that have a budget:
+    /// with none at all, every such line is dropped.
+    fn capture_within(lines_per_second: u32) -> (Self, DefaultGuard) {
         let log = Self::default();
         let writer = log.clone();
-        let subscriber = telemetry::capture(move || writer.clone(), u32::MAX);
+        let subscriber = telemetry::capture(move || writer.clone(), lines_per_second);
         (log, tracing::subscriber::set_default(subscriber))
     }
 
@@ -220,6 +227,46 @@ impl Log {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .map(|line| line["event"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// The connections that a listener let go of, as the log has them, in
+    /// their order: the reason of each `connection_dropped` line and the
+    /// peer that it names, if it names one. Every such line is held here
+    /// to what it is: a line at INFO with those two fields and no other.
+    fn dropped(&self) -> Vec<(String, Option<String>)> {
+        let lines = self.events("connection_dropped");
+        let dropped = lines.iter().map(|line| {
+            assert_eq!(line["level"], "INFO", "{line}");
+            let mut fields: Vec<&str> = line
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.retain(|field| !["timestamp", "level", "target", "event"].contains(field));
+            let peer = line
+                .get("peer")
+                .map(|peer| peer.as_str().unwrap().to_owned());
+            let expected: &[&str] = if peer.is_some() {
+                &["peer", "reason"]
+            } else {
+                &["reason"]
+            };
+            fields.sort_unstable();
+            assert_eq!(fields, expected, "{line}");
+            (line["reason"].as_str().unwrap().to_owned(), peer)
+        });
+        dropped.collect()
+    }
+
+    /// How many of those lines give `reason`, each of which has to name
+    /// this host as the peer: every connection of these tests comes from it.
+    fn dropped_for(&self, reason: &str) -> usize {
+        let dropped = self.dropped();
+        let for_it = dropped.iter().filter(|(given, _)| given == reason);
+        for_it
+            .inspect(|(_, peer)| assert_eq!(peer.as_deref(), Some("127.0.0.1")))
+            .count()
     }
 }
 
@@ -250,6 +297,18 @@ impl Instance {
         Limits::from_config(&self.config)
     }
 
+    /// What the service tells the listener of this instance about its
+    /// clients: whose connections are a proxy's, the count that the
+    /// application counts with as well, and whether a line of the log may
+    /// carry an address.
+    fn clients(&self) -> ClientCap {
+        ClientCap {
+            proxies: self.config.trusted_proxies.clone(),
+            connections: self.state.connections(),
+            logging: self.config.client_logging(),
+        }
+    }
+
     /// Puts `blob` into the store, to be read `reads` times, and returns the
     /// id that opens it. The item lives for a day: longer than any [`leap`].
     async fn stored(&self, blob: &[u8], reads: Reads) -> String {
@@ -258,7 +317,7 @@ impl Instance {
         let blob = Bytes::copy_from_slice(blob);
         let store = self.state.store();
         store
-            .put(&id.store_key(), blob, reads, lifetime)
+            .put(&id.store_key(), blob, reads, lifetime, || true)
             .await
             .unwrap();
         id.expose_hex()
@@ -277,9 +336,40 @@ struct Listening {
     serving: JoinHandle<()>,
 }
 
+/// What a listener is told of its clients where a test is about something
+/// else than the cap for one client: that nobody can be told apart, as it
+/// is behind a balancer that names nobody. Every connection of these tests
+/// comes from this host. A listener that took this host for one client
+/// would turn away what a test has to see it serve, or leave in its queue.
+fn nobody_is_counted(limits: &Limits) -> ClientCap {
+    ClientCap {
+        proxies: TrustedProxies::None,
+        connections: Arc::new(ClientCounters::connections(limits.max_connections)),
+        logging: addresses_are_logged(),
+    }
+}
+
+/// What a listener is told of its clients where this host is to be one: a
+/// client that connects itself, and that may hold its share of the places
+/// that `limits` gives the listener.
+fn this_host_is_a_client(limits: &Limits) -> ClientCap {
+    ClientCap {
+        proxies: TrustedProxies::Unset,
+        ..nobody_is_counted(limits)
+    }
+}
+
+/// `ST_LOG_CLIENT_IP` as it is unless an operator says otherwise: a line of
+/// the log may carry an address.
+fn addresses_are_logged() -> ClientLogging {
+    Config::load(None, [] as [(&str, &str); 0])
+        .unwrap()
+        .client_logging()
+}
+
 /// Serves `app` the way the binary does: with a certificate if `tls` is
-/// one, and with the cap on each client's connections if `clients` says
-/// whose connections are counted.
+/// one, and with the cap on each client's connections that `clients` is.
+/// Without one, nobody is counted: see [`nobody_is_counted`].
 ///
 /// In one thing such a listener is not the binary's: at shutdown it waits
 /// for its connections without an end, where the service gives up after
@@ -314,12 +404,10 @@ async fn listen_and_give_up_as_told(
     let stopped = async move {
         let _ = stopped.await;
     };
-    let serving = match clients {
-        Some(clients) => tokio::spawn(serve_with_client_cap(
-            listener, app, tls, clients, limits, stopped,
-        )),
-        None => tokio::spawn(serve(listener, app, tls, limits, stopped)),
-    };
+    let clients = clients.unwrap_or_else(|| nobody_is_counted(&limits));
+    let serving = tokio::spawn(serve_with_client_cap(
+        listener, app, tls, clients, limits, stopped,
+    ));
     Listening {
         address,
         stop,
@@ -703,7 +791,10 @@ async fn exchange_tls(client: &TlsConnector, address: SocketAddr, request: &[u8]
 /// more than the size that a head may have, that arrived in time. Anything
 /// else ends below the application: without an answer, or with the bare
 /// answer of the HTTP library. Each is counted under what was wrong with
-/// it, and that count is the only trace there is.
+/// it. For a request that is no HTTP, or too large, that count is the only
+/// trace there is. The head that did not come in time held a place of the
+/// listener for as long as it could, and has a line in the log that says
+/// from where.
 #[test]
 fn a_head_that_is_late_too_large_or_no_http_never_reaches_the_application() {
     in_turn(async {
@@ -773,9 +864,12 @@ fn a_head_that_is_late_too_large_or_no_http_never_reaches_the_application() {
         listening.stop().await;
         assert_eq!(open_connections(), idle);
         assert_eq!(counted_as("head_timeout"), late + 1);
-        // None of the three reached the application, so none has a line in the
-        // log, and the health check that was served is not written either.
-        assert_eq!(log.text(), "");
+        // None of the three reached the application, so none has the line of
+        // a request in the log, and the health check that was served is not
+        // written either. The one line is that of the head that was late.
+        assert_eq!(log.names(), ["connection_dropped"]);
+        let late_head = ("head_timeout".to_owned(), Some("127.0.0.1".to_owned()));
+        assert_eq!(log.dropped(), [late_head]);
     });
 }
 
@@ -952,22 +1046,25 @@ async fn panics() -> &'static str {
     std::panic::resume_unwind(Box::new(()))
 }
 
-/// One client may have 64 connections, and a connection gives its place
-/// back when it ends, however it ends: answered, given up by its client,
-/// cut for a head that did not come, cut at its deadline, or in a panic.
-/// Every listener here counts with the same counters, as the listener of
-/// the application and the application do, so a place that one of them
-/// kept would be missed on the next.
+/// One client may have 64 connections of a listener that has the 512 places
+/// of the default settings, and a connection gives its place back when it
+/// ends, however it ends: answered, given up by its client, cut for a head
+/// that did not come, cut at its deadline, or in a panic. Every listener
+/// here counts with the same counters, as the listener of the application
+/// and the application do, so a place that one of them kept would be missed
+/// on the next.
 #[test]
 fn a_clients_place_is_given_back_however_its_connection_ends() {
     in_turn(async {
+        let (log, _logging) = Log::capture();
         let instance = Instance::new(&[]);
         let idle = open_connections();
-        let counters = Arc::new(ClientCounters::connections());
+        let places = instance.limits().max_connections;
+        let counters = Arc::new(ClientCounters::connections(places));
         let capped = |app: Router, limits: Limits| {
             let clients = ClientCap {
-                proxies: TrustedProxies::Unset,
                 connections: Arc::clone(&counters),
+                ..this_host_is_a_client(&limits)
             };
             listen(app, None, Some(clients), limits)
         };
@@ -1048,6 +1145,16 @@ fn a_clients_place_is_given_back_however_its_connection_ends() {
         drop(every_place_of_the_client(address, idle).await);
         listening.stop().await;
         assert_eq!(open_connections(), idle);
+
+        // What the log has of all that: a line for each connection that was
+        // turned away at the cap, one for each of the three times that the
+        // client was at it, and a line for each that was cut for want of
+        // time. A connection that was answered, one that its client gave
+        // up, and one that ended in a panic have none.
+        assert_eq!(log.dropped_for("client_cap"), 3);
+        assert_eq!(log.dropped_for("head_timeout"), 64);
+        assert_eq!(log.dropped_for("deadline"), 64);
+        assert_eq!(log.names().len(), 3 + 64 + 64, "{:?}", log.names());
     });
 }
 
@@ -1058,14 +1165,16 @@ fn a_clients_place_is_given_back_however_its_connection_ends() {
 #[test]
 fn over_tls_a_clients_place_is_given_back_however_its_connection_ends() {
     in_turn(async {
+        let (log, _logging) = Log::capture();
         let instance = Instance::new(&[]);
         let identity = Identity::new();
         let idle = open_connections();
-        let counters = Arc::new(ClientCounters::connections());
+        let places = instance.limits().max_connections;
+        let counters = Arc::new(ClientCounters::connections(places));
         let capped = |limits: Limits| {
             let clients = ClientCap {
-                proxies: TrustedProxies::Unset,
                 connections: Arc::clone(&counters),
+                ..this_host_is_a_client(&limits)
             };
             let tls = Some(identity.served());
             listen(instance.router(), tls, Some(clients), limits)
@@ -1136,6 +1245,14 @@ fn over_tls_a_clients_place_is_given_back_however_its_connection_ends() {
         drop(every_place_of_the_client(address, idle).await);
         listening.stop().await;
         assert_eq!(open_connections(), idle);
+
+        // What the log has of all that: the three connections that were
+        // turned away at the cap, and the 64 whose handshake was not done
+        // in time. A handshake that fails is what anybody does to an open
+        // port who speaks something else: it is counted and not written.
+        assert_eq!(log.dropped_for("client_cap"), 3);
+        assert_eq!(log.dropped_for("tls_handshake_timeout"), 64);
+        assert_eq!(log.names().len(), 3 + 64, "{:?}", log.names());
     });
 }
 
@@ -1150,11 +1267,8 @@ fn behind_a_proxy_a_request_beyond_the_64_of_its_client_is_turned_away_unread() 
         // The proxy is this host: the peer of every connection here.
         let instance = Instance::new(&[("ST_TRUSTED_PROXIES", "127.0.0.1")]);
         let idle = open_connections();
-        let clients = ClientCap {
-            proxies: instance.config.trusted_proxies.clone(),
-            connections: instance.state.connections(),
-        };
-        let listening = listen(instance.router(), None, Some(clients), instance.limits()).await;
+        let clients = Some(instance.clients());
+        let listening = listen(instance.router(), None, clients, instance.limits()).await;
         let address = listening.address;
         let before = turned_away();
         let naming = |client: &str| format!("X-Forwarded-For: {client}\r\n");
@@ -1248,11 +1362,8 @@ fn behind_a_balancer_that_names_nobody_no_client_is_held_to_64() {
         let instance = Instance::new(&[("ST_TRUSTED_PROXIES", "none")]);
         let idle = open_connections();
         let before = turned_away();
-        let clients = ClientCap {
-            proxies: instance.config.trusted_proxies.clone(),
-            connections: instance.state.connections(),
-        };
-        let listening = listen(instance.router(), None, Some(clients), instance.limits()).await;
+        let clients = Some(instance.clients());
+        let listening = listen(instance.router(), None, clients, instance.limits()).await;
         let address = listening.address;
 
         // One more request than one client may have, all with the same name in
@@ -1278,6 +1389,234 @@ fn behind_a_balancer_that_names_nobody_no_client_is_held_to_64() {
 
         drop(held);
         listening.stop().await;
+        assert_eq!(open_connections(), idle);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The connections that a listener lets go of
+// ---------------------------------------------------------------------------
+
+/// A listener has a fixed number of places, and a client can sit on them
+/// without ever sending a request. Every connection that a listener lets go
+/// of for that has a line in the log, `connection_dropped`, which says why
+/// and names the address at the other end: one that is turned away because
+/// its client has as many as one client may have, one whose request head
+/// or whose TLS handshake does not come in time, and one that is cut at its
+/// deadline. The line is written where the connection is counted, and the
+/// count alone would not say who it was.
+///
+/// Every other way in which a connection ends below the application is
+/// counted and not written: a request that is no HTTP, a head that is too
+/// large, a client that goes away, a handshake that fails. That is what
+/// anybody does to an open port, and a line for each would be noise.
+///
+/// The address is hidden where the operator has said so, as the client of
+/// a request is, and the line is under a budget, as the line of a request
+/// is: a client can cause either at will.
+#[test]
+fn a_connection_that_held_a_place_for_nothing_is_logged_with_its_reason_and_its_peer() {
+    in_turn(async {
+        const A_MOMENT: Duration = Duration::from_millis(200);
+        let (log, logging) = Log::capture();
+        // Sixteen places, of which one client may hold two.
+        let instance = Instance::new(&[("ST_MAX_CONNECTIONS", "16")]);
+        let identity = Identity::new();
+        let idle = open_connections();
+        let from_this_host = |reason: &str| (reason.to_owned(), Some("127.0.0.1".to_owned()));
+        // Nothing ends on a listener of these limits for want of time.
+        let patient = Limits {
+            tls_handshake: NEVER,
+            request_head: NEVER,
+            connection_total: NEVER,
+            ..instance.limits()
+        };
+        assert_eq!(patient.max_connections, 16);
+        let plain =
+            |limits: Limits| listen(instance.router(), None, Some(instance.clients()), limits);
+        let with_tls = |limits: Limits| {
+            let tls = Some(identity.served());
+            listen(instance.router(), tls, Some(instance.clients()), limits)
+        };
+
+        // ----- turned away at the cap for one client -----
+        let turned_away_before = turned_away();
+        let listening = plain(patient).await;
+        let address = listening.address;
+        let held = [
+            TcpStream::connect(address).await.unwrap(),
+            TcpStream::connect(address).await.unwrap(),
+        ];
+        until("the two of the client are taken", || {
+            open_connections() == idle + 2
+        })
+        .await;
+        // A connection that is taken and kept has no line.
+        assert_eq!(log.text(), "");
+        let mut third = TcpStream::connect(address).await.unwrap();
+        assert_eq!(read_to_close(&mut third).await, b"");
+        assert_eq!(turned_away(), turned_away_before + 1);
+        assert_eq!(log.dropped(), [from_this_host("client_cap")]);
+        drop(held);
+        until("the two are gone", || open_connections() == idle).await;
+
+        // ----- counted and not written -----
+        let (malformed, too_large, left) = (
+            counted_as("malformed"),
+            counted_as("head_too_large"),
+            counted_as("incomplete"),
+        );
+        // What is no HTTP, and a head that has not ended when it is as large
+        // as a head may be: each is answered by the HTTP library.
+        exchange(address, b"GARBAGE\r\n\r\n").await.assert_bare(400);
+        let mut head = b"GET /healthz HTTP/1.1\r\nHost: test\r\nX-Long: ".to_vec();
+        head.resize(patient.max_header_bytes, b'a');
+        exchange(address, &head).await.assert_bare(431);
+        until("the two that were answered are gone", || {
+            open_connections() == idle
+        })
+        .await;
+        // A client that goes away in the middle of its head, and one that
+        // goes away without a word: the two that this client may have.
+        let mut halfway = TcpStream::connect(address).await.unwrap();
+        halfway.write_all(b"GET /healthz HT").await.unwrap();
+        drop(halfway);
+        drop(TcpStream::connect(address).await.unwrap());
+        until("the three that ended badly are counted", || {
+            let counted = (
+                counted_as("malformed"),
+                counted_as("head_too_large"),
+                counted_as("incomplete"),
+            );
+            counted == (malformed + 1, too_large + 1, left + 1)
+        })
+        .await;
+        // Every connection has ended when the listener has.
+        listening.stop().await;
+        assert_eq!(log.dropped(), [from_this_host("client_cap")]);
+
+        // ----- cut because no request head came in time -----
+        let late = counted_as("head_timeout");
+        let listening = plain(Limits {
+            request_head: A_MOMENT,
+            ..patient
+        })
+        .await;
+        let mut silent = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut silent).await, b"");
+        until("the head that did not come is counted", || {
+            counted_as("head_timeout") == late + 1
+        })
+        .await;
+        listening.stop().await;
+        assert_eq!(log.dropped().last(), Some(&from_this_host("head_timeout")));
+
+        // ----- cut at the deadline of the connection -----
+        let cut = counted_as("deadline");
+        let listening = plain(Limits {
+            connection_total: A_MOMENT,
+            ..patient
+        })
+        .await;
+        let mut slow = TcpStream::connect(listening.address).await.unwrap();
+        slow.write_all(b"GET /healthz HT").await.unwrap();
+        assert_eq!(read_to_close(&mut slow).await, b"");
+        until("the cut is counted", || counted_as("deadline") == cut + 1).await;
+        listening.stop().await;
+        assert_eq!(log.dropped().last(), Some(&from_this_host("deadline")));
+
+        // ----- cut because the TLS handshake was not done in time -----
+        let (late, failed) = (
+            counted_as("tls_handshake_timeout"),
+            counted_as("tls_handshake"),
+        );
+        let listening = with_tls(Limits {
+            tls_handshake: A_MOMENT,
+            ..patient
+        })
+        .await;
+        let mut silent = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut silent).await, b"");
+        until("the handshake that was late is counted", || {
+            counted_as("tls_handshake_timeout") == late + 1
+        })
+        .await;
+        // A handshake that fails, here because the client speaks no TLS, is
+        // counted and not written.
+        let mut speaks_no_tls = TcpStream::connect(listening.address).await.unwrap();
+        speaks_no_tls.write_all(HEALTH_CHECK).await.unwrap();
+        let answer = read_to_close(&mut speaks_no_tls).await;
+        assert!(!answer.starts_with(b"HTTP/"), "{answer:?}");
+        until("the handshake that failed is counted", || {
+            counted_as("tls_handshake") == failed + 1
+        })
+        .await;
+        listening.stop().await;
+
+        // Four connections were let go of for holding a place, and the log
+        // has those four lines and no other.
+        let reasons = [
+            "client_cap",
+            "head_timeout",
+            "deadline",
+            "tls_handshake_timeout",
+        ];
+        assert_eq!(log.dropped(), reasons.map(from_this_host));
+        assert_eq!(log.names(), ["connection_dropped"; 4]);
+        drop(logging);
+
+        // ----- an operator who records no addresses -----
+        // The same connections are logged and counted as before, and no line
+        // says from where.
+        let (log, logging) = Log::capture();
+        let private = Instance::new(&[("ST_MAX_CONNECTIONS", "16"), ("ST_LOG_CLIENT_IP", "false")]);
+        let (turned_away_before, late) = (turned_away(), counted_as("head_timeout"));
+        let unnamed =
+            |limits: Limits| listen(private.router(), None, Some(private.clients()), limits);
+        let listening = unnamed(patient).await;
+        let held = [
+            TcpStream::connect(listening.address).await.unwrap(),
+            TcpStream::connect(listening.address).await.unwrap(),
+        ];
+        let mut third = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut third).await, b"");
+        assert_eq!(turned_away(), turned_away_before + 1);
+        drop(held);
+        listening.stop().await;
+        let listening = unnamed(Limits {
+            request_head: A_MOMENT,
+            ..patient
+        })
+        .await;
+        let mut silent = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut silent).await, b"");
+        until("the head that did not come is counted", || {
+            counted_as("head_timeout") == late + 1
+        })
+        .await;
+        listening.stop().await;
+        let nobody = |reason: &str| (reason.to_owned(), None);
+        assert_eq!(log.dropped(), ["client_cap", "head_timeout"].map(nobody));
+        assert!(!log.text().contains("127.0.0.1"), "{}", log.text());
+        drop(logging);
+
+        // ----- a log whose budget is used up -----
+        // The line has the budget of the lines that a client can cause at
+        // will. Here that budget is nothing at all: the connection is turned
+        // away and counted as ever, and nothing is written.
+        let (log, _logging) = Log::capture_within(0);
+        let turned_away_before = turned_away();
+        let listening = plain(patient).await;
+        let held = [
+            TcpStream::connect(listening.address).await.unwrap(),
+            TcpStream::connect(listening.address).await.unwrap(),
+        ];
+        let mut third = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut third).await, b"");
+        assert_eq!(turned_away(), turned_away_before + 1);
+        drop(held);
+        listening.stop().await;
+        assert_eq!(log.text(), "");
         assert_eq!(open_connections(), idle);
     });
 }
@@ -1629,10 +1968,15 @@ fn a_read_whose_request_is_cut_off_is_still_used_and_is_logged_as_not_delivered(
             assert_eq!(request["error"], "cancelled");
             assert_eq!(request.get("status"), None);
 
+            // The connection that was cut has its line as well: it held its
+            // place to the last, and the log says from where.
+            let cut_off = ("deadline".to_owned(), Some("127.0.0.1".to_owned()));
+            assert_eq!(log.dropped().last(), Some(&cut_off));
+
             if request["bytes_in"] == 0 {
                 // The body had not arrived. Nothing was read and nothing is
                 // used: the item is still there for whoever asks next.
-                assert_eq!(logged, ["request"]);
+                assert_eq!(logged, ["request", "connection_dropped"]);
                 let revealed = exchange(listening.address, &reveal(&id)).await;
                 assert_eq!(revealed.status, 200);
                 assert!(revealed.body == content);
@@ -1642,11 +1986,16 @@ fn a_read_whose_request_is_cut_off_is_still_used_and_is_logged_as_not_delivered(
             // The handler had the body and had begun the read when it was
             // dropped. The read was finished without it.
             assert_eq!(request["bytes_in"], body.len());
-            assert_eq!(logged, ["request", "secret_revealed"]);
+            assert_eq!(logged, ["request", "connection_dropped", "secret_revealed"]);
             let used = log.events("secret_revealed").pop().unwrap();
             assert_eq!(used["delivered"], false);
             assert_eq!(used["remaining"], 0);
             assert_eq!(used["size"], 1024);
+            // Who used the view up is on record, though that request got no
+            // answer and no id to quote: the line of the read names the
+            // request by the id of its own line, and its client.
+            assert_eq!(used["request_id"], request["request_id"]);
+            assert_eq!(used["client"], "127.0.0.1");
             // The item is gone, and the blob that nobody took holds nothing:
             // the next reveal is a miss, and not `busy`.
             assert_eq!(instance.items(), 0);
@@ -2166,16 +2515,20 @@ fn over_tls_shutdown_finishes_the_request_in_progress_and_closes_the_rest() {
 /// The two listeners that an operator can add run on the same accept loop,
 /// in plain HTTP, each with limits of its own. What they answer on a socket
 /// is what their routers answer, and each serves its own small number of
-/// connections at a time.
+/// connections at a time, of which one client may hold an eighth.
 #[test]
 fn the_listeners_for_redirects_and_metrics_answer_on_sockets_within_their_own_limits() {
     in_turn(async {
         const ORIGIN: &str = "https://secrets.example.com";
+        let (log, _logging) = Log::capture();
         let idle = open_connections();
 
-        // As the service runs them.
-        let redirect = listen(listeners::redirect(ORIGIN), None, None, Limits::redirect()).await;
-        let metrics = listen(listeners::metrics(), None, None, Limits::metrics()).await;
+        // As the service runs them, where clients connect themselves.
+        let served = |app: Router, limits: Limits| {
+            listen(app, None, Some(this_host_is_a_client(&limits)), limits)
+        };
+        let redirect = served(listeners::redirect(ORIGIN), Limits::redirect()).await;
+        let metrics = served(listeners::metrics(), Limits::metrics()).await;
         // A page is sent on to the public origin, whatever host and whatever
         // query the request names.
         let asked = b"GET /s?next=//elsewhere.example/ HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n";
@@ -2218,7 +2571,8 @@ fn the_listeners_for_redirects_and_metrics_answer_on_sockets_within_their_own_li
         // whatever the settings say. As many clients as that say nothing, and
         // one more sends a whole request. A head has 300 ms here in place of
         // its ten seconds, so the silent ones are cut then, and no sooner, and
-        // until one of them is cut the request has no answer.
+        // until one of them is cut the request has no answer. (All of them
+        // come from this host, so these listeners count nobody: see `listen`.)
         for (app, of_the_service, at_a_time) in [
             (listeners::redirect(ORIGIN), Limits::redirect(), 64),
             (listeners::metrics(), Limits::metrics(), 16),
@@ -2249,6 +2603,58 @@ fn the_listeners_for_redirects_and_metrics_answer_on_sockets_within_their_own_li
             })
             .await;
             listening.stop().await;
+        }
+        assert_eq!(open_connections(), idle);
+        // Each of those 80 connections held a place to the last, and is in
+        // the log for it.
+        assert_eq!(log.dropped_for("head_timeout"), 64 + 16);
+
+        // That was behind a balancer that names nobody, where no client can
+        // be told from another. Where this host is one client, it may hold
+        // an eighth of each listener's places, and no more: 8 of the 64 and
+        // 2 of the 16. The connection after those is closed as soon as it is
+        // accepted, without a byte, is counted and is in the log, and the
+        // rest of the listener's places stay free for everybody else. Nothing
+        // here ends for want of a request.
+        for (app, of_the_service, share) in [
+            (listeners::redirect(ORIGIN), Limits::redirect(), 8),
+            (listeners::metrics(), Limits::metrics(), 2),
+        ] {
+            let limits = Limits {
+                request_head: NEVER,
+                connection_total: NEVER,
+                ..of_the_service
+            };
+            let (before, logged) = (turned_away(), log.dropped_for("client_cap"));
+            let clients = Some(this_host_is_a_client(&limits));
+            let listening = listen(app, None, clients, limits).await;
+            let mut held = Vec::new();
+            for _ in 0..share {
+                held.push(TcpStream::connect(listening.address).await.unwrap());
+            }
+            until("the share of the client is taken", || {
+                open_connections() == idle + share
+            })
+            .await;
+            assert_eq!(turned_away(), before);
+            for beyond in 1..=3 {
+                let mut one_more = TcpStream::connect(listening.address).await.unwrap();
+                assert_eq!(read_to_close(&mut one_more).await, b"");
+                assert_eq!(turned_away(), before + beyond);
+            }
+            assert_eq!(open_connections(), idle + share);
+            assert_eq!(log.dropped_for("client_cap"), logged + 3);
+            // One of them goes, and the client is served again.
+            drop(held.pop());
+            until("the connection that left is gone", || {
+                open_connections() == idle + share - 1
+            })
+            .await;
+            let answer = exchange(listening.address, HEALTH_CHECK).await;
+            assert_eq!(answer.status, 404);
+            drop(held);
+            listening.stop().await;
+            assert_eq!(turned_away(), before + 3);
         }
         assert_eq!(open_connections(), idle);
     });

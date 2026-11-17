@@ -20,7 +20,9 @@
 //! checks of [`RedisStore::check`]. They are made of the same four commands,
 //! and ask two questions besides, `INFO` and `CONFIG GET`: a server that
 //! could drop a secret to make room, or that the service may not use as it
-//! has to, is one that the service does not start with.
+//! has to, is one that the service does not start with. While the service
+//! runs, what watches over the server asks the same two again
+//! ([`RedisStore::monitor`]), and says what has changed.
 //!
 //! Four rules hold for all of them:
 //!
@@ -40,7 +42,9 @@
 //!   with nothing sent, and for a connection where one has to be made
 //!   first. The time that its reply has counts from the moment its command
 //!   is sent: a take that had to share that time with a login would be
-//!   carried out and then run out of time in the same way.
+//!   carried out and then run out of time in the same way. And a put or a
+//!   take that nobody waits for any more when its turn has come is not sent
+//!   at all ([`StoreError::Abandoned`]).
 //! - A reply is a [`Value`] as the wire had it, and is told apart by its
 //!   shape. The library's typed decoding is not used: for a reply that it
 //!   does not expect it builds an error message that quotes the reply, and a
@@ -127,8 +131,9 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const DOWN_AFTER: u32 = 2;
 
 /// How many pings of the monitor are answered before it asks the server
-/// once more for its limit: once a minute. A limit can be taken from a
-/// server while it runs, and the connection says nothing of that.
+/// once more for its limit, and for its other settings behind that: once a
+/// minute. A limit can be taken from a server while it runs, and the
+/// connection says nothing of that.
 const CHECK_EVERY: u32 = 12;
 
 /// How long a service that starts waits for a server that is not there yet,
@@ -165,6 +170,12 @@ const BYTE_ORDER_MARK: &[u8] = &[0xef, 0xbb, 0xbf];
 
 /// What a reply means to the command that it answers.
 type Read<T> = fn(Value) -> Result<T, StoreError>;
+
+/// Whether anybody waits for the result, for a command that is sent in its
+/// turn whoever does: a delete, a ping, and every question and check.
+const fn always() -> bool {
+    true
+}
 
 // ---------------------------------------------------------------------------
 // Making a store
@@ -506,8 +517,12 @@ fn unfit(step: Step, error: StoreError) -> Unfit {
             Unfit::Failed(Failure::At(step, kind))
         }
         // The probe asks for a full store itself, before it comes here, and
-        // it draws its key at random: neither is an answer to a check.
-        StoreError::Full | StoreError::Conflict => Unfit::Failed(Failure::Wrong(step)),
+        // it draws its key at random: neither is an answer to a check. Nor
+        // is a command that was not sent because nobody waited for it: the
+        // checks wait for every answer themselves.
+        StoreError::Full | StoreError::Conflict | StoreError::Abandoned => {
+            Unfit::Failed(Failure::Wrong(step))
+        }
     }
 }
 
@@ -859,11 +874,13 @@ fn limit(reply: Value) -> Result<Limit, StoreError> {
     })
 }
 
-/// The command that asks a server what [`limit`] reads.
-fn info_memory() -> Cmd {
-    let mut memory = redis::cmd("INFO");
-    memory.arg("memory");
-    memory
+/// The command that asks a server for one section of what it says of
+/// itself: `memory` is what [`limit`] reads, `server` what [`run_id`] reads,
+/// and `replication` what [`stands_alone`] reads.
+fn info(section: &str) -> Cmd {
+    let mut info = redis::cmd("INFO");
+    info.arg(section);
+    info
 }
 
 /// The reply to `INFO memory`, as what is wrong with the server's limit, if
@@ -892,9 +909,39 @@ fn stands_alone(reply: Value) -> Result<bool, StoreError> {
     Ok(primary && no_replica)
 }
 
+/// The reply to `INFO replication` as the monitor reads it while the
+/// service runs: as [`stands_alone`] reads it, but for an error reply. To
+/// the monitor that is an answer like any other, and no failure, least of
+/// all one that is for good: a server that refuses the question does not
+/// say that it stands alone.
+fn alone_as_far_as_it_says(reply: Value) -> Result<bool, StoreError> {
+    match reply {
+        Value::ServerError(_) => Ok(false),
+        other => stands_alone(other),
+    }
+}
+
+/// The reply to `INFO server`, of which one line is read: the run id, a name
+/// that a server draws for itself when it is started, and that no other
+/// start of it draws again. `None` is a reply that names none. An error
+/// reply is one of those and no failure: the id is asked for to tell a
+/// server that was started anew, and nothing else depends on it.
+///
+/// The id is compared and never shown: it is in no log line and in no
+/// error.
+fn run_id(reply: Value) -> Result<Option<Vec<u8>>, StoreError> {
+    let info = match reply {
+        Value::BulkString(info) => info,
+        Value::ServerError(_) => return Ok(None),
+        other => return Err(unexpected(&other)),
+    };
+    let id = info_line(&info, b"run_id").filter(|id| !id.is_empty());
+    Ok(id.map(<[u8]>::to_vec))
+}
+
 /// What a server's settings say of a secret that was read: whether a
 /// restart of the server could bring it back.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Persistence {
     /// It could not. The server writes nothing to disk, or it writes every
     /// command to its log and syncs the log before it answers.
@@ -907,7 +954,47 @@ enum Persistence {
     Unknown,
 }
 
-/// The reply to `CONFIG GET save appendonly appendfsync`: the names and the
+impl Persistence {
+    /// What the operator of the service is told of it, if anything.
+    const fn warning(self) -> Option<StoreWarning> {
+        match self {
+            Persistence::Sound => None,
+            Persistence::CanRestore => Some(StoreWarning::PersistenceCanRestore),
+            Persistence::Unknown => Some(StoreWarning::PersistenceUnknown),
+        }
+    }
+}
+
+/// The settings of a server that decide whether it can bring back a secret
+/// which was read: what [`persistence`] reads.
+const PERSISTENCE_SETTINGS: [&str; 6] = [
+    "save",
+    "appendonly",
+    "appendfsync",
+    "no-appendfsync-on-rewrite",
+    "shutdown-on-sigterm",
+    "shutdown-on-sigint",
+];
+
+/// The command that asks a server for those settings, all in one.
+fn config_get() -> Cmd {
+    let mut settings = redis::cmd("CONFIG");
+    settings.arg("GET").arg(&PERSISTENCE_SETTINGS);
+    settings
+}
+
+/// Whether a server takes a snapshot when a signal tells it to stop, though
+/// it has no rule for snapshots: `on_the_signal` is what the server is set
+/// to do then, the value of `shutdown-on-sigterm` or of
+/// `shutdown-on-sigint`. That is a list of words, and `save` is the one
+/// that says so. `nosave` says the opposite, and `default`, `now`, `force`
+/// and whatever else a server may have say nothing of it.
+fn saves_when_stopped(on_the_signal: &[u8]) -> bool {
+    let mut words = on_the_signal.split(u8::is_ascii_whitespace);
+    words.any(|word| word == b"save")
+}
+
+/// The reply to the `CONFIG GET` of [`config_get`]: the names and the
 /// values of the settings by turns, in whatever order the server has them.
 ///
 /// An error reply is no failure here, and above all none that is for good.
@@ -920,28 +1007,67 @@ fn persistence(reply: Value) -> Result<Persistence, StoreError> {
         other => return Err(unexpected(&other)),
     };
     let (pairs, _) = settings.as_chunks::<2>();
-    let setting = |name: &[u8]| {
+    let setting = |name: &str| {
         pairs.iter().find_map(|pair| match pair {
-            [Value::BulkString(named), Value::BulkString(value)] if named == name => Some(value),
+            [Value::BulkString(named), Value::BulkString(value)] if named == name.as_bytes() => {
+                Some(value.as_slice())
+            }
             _ => None,
         })
     };
-    let (Some(snapshots), Some(log), Some(sync)) = (
-        setting(b"save"),
-        setting(b"appendonly"),
-        setting(b"appendfsync"),
-    ) else {
+    // A server that leaves one of them out is one that does not say.
+    let [
+        Some(snapshots),
+        Some(log),
+        Some(sync),
+        Some(rewrite),
+        Some(on_sigterm),
+        Some(on_sigint),
+    ] = PERSISTENCE_SETTINGS.map(setting)
+    else {
         return Ok(Persistence::Unknown);
     };
     // Said the way round in which a value that is not known here counts as
     // one that can bring a secret back.
     let no_snapshots = snapshots.is_empty();
-    let log_is_sound = log == b"no" || sync == b"always";
-    Ok(if no_snapshots && log_is_sound {
+    // A log is synced before the server answers only where it is synced
+    // with every command, and at all times: with `no-appendfsync-on-rewrite
+    // yes` it is not synced for as long as the log is rewritten or a
+    // snapshot is taken.
+    let log_is_sound = log == b"no" || (sync == b"always" && rewrite == b"no");
+    let no_snapshot_at_the_end = !saves_when_stopped(on_sigterm) && !saves_when_stopped(on_sigint);
+    Ok(if no_snapshots && log_is_sound && no_snapshot_at_the_end {
         Persistence::Sound
     } else {
         Persistence::CanRestore
     })
+}
+
+/// Remembers `now` in the place of what was remembered, and says whether
+/// that was something else. What is remembered for the first time has
+/// changed nothing.
+fn renewed<T: PartialEq>(remembered: &mut Option<T>, now: T) -> bool {
+    let before = remembered.replace(now);
+    before.is_some() && before != *remembered
+}
+
+/// What the server has last said of itself, wherever the monitor has to
+/// tell what is new in what the server says next. Each is `None` until the
+/// server was asked for the first time. None of it is ever logged, and none
+/// of it leaves the store.
+#[derive(Default)]
+struct Told {
+    /// The run id of the server: see [`run_id`]. Another one is another
+    /// start of the server, or another server, and either has none of the
+    /// secrets that a server without persistence held before. The monitor
+    /// is the first to ask, and the first id is news to nobody.
+    run_id: Option<Vec<u8>>,
+    /// What its settings say of a secret that was read. The checks at the
+    /// start are the first to ask, and what they find is theirs to report.
+    persistence: Option<Persistence>,
+    /// Whether it stands alone: see [`stands_alone`]. The checks at the
+    /// start are the first to ask this as well.
+    alone: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -990,8 +1116,11 @@ pub struct RedisStore {
     replies: AtomicUsize,
     /// True from the moment a connection is made until the monitor has
     /// asked the server behind it for its limit: a new connection may lead
-    /// to a server that was started anew, or to another one.
+    /// to a server that was started anew, or to another one. And true
+    /// again where one of the monitor's questions could not be asked.
     unasked: AtomicBool,
+    /// What the server said when it was last asked: see [`Told`].
+    told: Mutex<Told>,
     /// How long an operation may wait for its turn, and how long its
     /// command may then take: `Config::store_timeout`.
     timeout: Duration,
@@ -1036,6 +1165,7 @@ impl RedisStore {
             failed_attempts: Arc::default(),
             replies: AtomicUsize::new(0),
             unasked: AtomicBool::new(false),
+            told: Mutex::default(),
             timeout,
             in_the_clear,
             health: Health::new(),
@@ -1234,11 +1364,21 @@ impl RedisStore {
     /// back. So an operation of a request, whose limit is the time of the
     /// turn, is over within twice that time, which is what a request waits
     /// for it (`Config::store_wait`).
+    ///
+    /// When the turn has come, `awaited` is asked whether anybody still
+    /// waits for the result: once, and immediately before the command is
+    /// handed to the connection. Where nobody does, the command is not
+    /// sent. The turn is given up, the connection is kept for whoever comes
+    /// next, and the operation ends with [`StoreError::Abandoned`]. That is
+    /// said of no command that was handed to the connection: from the
+    /// hand-over on nobody is asked any more, and the operation goes to its
+    /// end.
     async fn in_its_turn<T>(
         &self,
         command: &Cmd,
         limit: Duration,
         read: Read<T>,
+        awaited: impl FnOnce() -> bool,
     ) -> Option<Result<T, StoreError>> {
         let turn_ends = Instant::now() + self.timeout;
         let turn = tokio::select! {
@@ -1253,10 +1393,21 @@ impl RedisStore {
         let connection = self.greeted(&mut link, greeted_by).await;
         let handed_over = Instant::now();
         let outcome = match connection {
-            Ok(connection) => {
+            // Asked here, once, and nowhere else. Nothing is waited for
+            // between the answer and the hand-over of the command: the
+            // question is as late as it can be, and behind a "no" nothing
+            // is handed over.
+            Ok(connection) if awaited() => {
                 let deadline = handed_over + limit;
                 let reply = self.exchange(&mut link, connection, command, deadline);
                 reply.await.and_then(read)
+            }
+            Ok(connection) => {
+                // Nothing was sent on it since it last answered: it owes no
+                // reply, and serves the next operation as it would have
+                // served this one.
+                *link = Some(connection);
+                Err(StoreError::Abandoned)
             }
             Err(never_sent) => Err(never_sent),
         };
@@ -1273,7 +1424,9 @@ impl RedisStore {
             Err(StoreError::Fatal(_)) => {
                 self.failed_for_good.send_replace(true);
             }
-            // Only the monitor counts failures.
+            // Only the monitor counts failures. And an operation that was
+            // not sent because nobody waited for it says nothing of the
+            // server either way.
             _ => {}
         }
         Some(outcome)
@@ -1283,9 +1436,15 @@ impl RedisStore {
     /// whoever has nothing else to say of a turn that did not come than of
     /// any other command that could not be sent in time: every operation of
     /// a request, and every check at the start.
-    async fn ask<T>(&self, command: &Cmd, limit: Duration, read: Read<T>) -> Result<T, StoreError> {
+    async fn ask<T>(
+        &self,
+        command: &Cmd,
+        limit: Duration,
+        read: Read<T>,
+        awaited: impl FnOnce() -> bool,
+    ) -> Result<T, StoreError> {
         let never_sent = Err(StoreError::Unavailable(StoreErrorKind::Timeout));
-        self.in_its_turn(command, limit, read)
+        self.in_its_turn(command, limit, read, awaited)
             .await
             .unwrap_or(never_sent)
     }
@@ -1296,16 +1455,21 @@ impl RedisStore {
         blob: Bytes,
         reads: Reads,
         ttl: Duration,
+        awaited: impl FnOnce() -> bool,
     ) -> Result<(), StoreError> {
         let command = set(key, blob, reads, ttl)?;
-        self.ask(&command, self.timeout, stored).await
+        self.ask(&command, self.timeout, stored, awaited).await
     }
 
-    pub(super) async fn take(&self, key: &StoreKey) -> Result<Option<Taken>, StoreError> {
+    pub(super) async fn take(
+        &self,
+        key: &StoreKey,
+        awaited: impl FnOnce() -> bool,
+    ) -> Result<Option<Taken>, StoreError> {
         let mut command = redis::cmd("EVAL");
         // The script, and the one key that it may touch.
         command.arg(TAKE).arg(1).arg(name(key));
-        match self.ask(&command, self.timeout, found).await? {
+        match self.ask(&command, self.timeout, found, awaited).await? {
             Found::Item(taken) => Ok(Some(taken)),
             Found::Nothing => Ok(None),
             Found::Corrupt => {
@@ -1322,11 +1486,12 @@ impl RedisStore {
     pub(super) async fn delete(&self, key: &StoreKey) -> Result<bool, StoreError> {
         let mut command = redis::cmd("DEL");
         command.arg(name(key));
-        self.ask(&command, self.timeout, deleted).await
+        self.ask(&command, self.timeout, deleted, always).await
     }
 
     pub(super) async fn ping(&self) -> Result<(), StoreError> {
-        self.ask(&redis::cmd("PING"), self.timeout, answered).await
+        let ping = redis::cmd("PING");
+        self.ask(&ping, self.timeout, answered, always).await
     }
 
     pub(super) fn is_up(&self) -> bool {
@@ -1362,6 +1527,13 @@ impl RedisStore {
     /// server that was started anew or to another one, and once a minute.
     /// A server that has no limit any more, or that evicts, deletes secrets
     /// that nobody has read, and nothing else would ever say so.
+    ///
+    /// Behind that question the server is asked what an operator should
+    /// hear of when it changes ([`RedisStore::ask_what_is_new`]): whether
+    /// it is still the server that was started when it was last asked, and
+    /// whether its settings have come to be such that a secret which was
+    /// read could come back. What is new is said in a `store_warning`, and
+    /// none of these questions can fail the store.
     ///
     /// This returns when the store cannot go on as it is, and the process
     /// that ends then is started again by its supervisor, whose checks at
@@ -1411,12 +1583,15 @@ impl RedisStore {
         }
     }
 
-    /// One ping of the monitor, and behind it the question for the server's
-    /// limit where that is due. `Break` is the end of the monitor.
+    /// One ping of the monitor, and behind it the questions for the server
+    /// where they are due. `Break` is the end of the monitor.
     async fn ping_and_ask(&self, watch: &mut Watch) -> ControlFlow<()> {
         let ping = redis::cmd("PING");
         let replies_before = self.replies.load(Relaxed);
-        let outcome = match self.in_its_turn(&ping, PING_TIMEOUT, answered).await {
+        let outcome = match self
+            .in_its_turn(&ping, PING_TIMEOUT, answered, always)
+            .await
+        {
             Some(outcome) => outcome,
             // Never sent, behind the commands of others. Where one of them
             // was answered while this ping waited, the server is there, and
@@ -1430,13 +1605,20 @@ impl RedisStore {
         match outcome {
             Ok(()) => {
                 watch.since_asked = watch.since_asked.saturating_add(1);
-                // Taken before the question is sent: a connection that is
-                // made while it is under way is then asked about by the
+                // Taken before a question is sent: a connection that is
+                // made while one is under way is then asked about by the
                 // next ping.
-                if limit_is_due(self.unasked.swap(false, Relaxed), watch.since_asked) {
-                    let memory = info_memory();
-                    match self.in_its_turn(&memory, PING_TIMEOUT, limit_refused).await {
-                        Some(Ok(None)) => watch.since_asked = 0,
+                let new_connection = self.unasked.swap(false, Relaxed);
+                if limit_is_due(new_connection, watch.since_asked) {
+                    let memory = info("memory");
+                    match self
+                        .in_its_turn(&memory, PING_TIMEOUT, limit_refused, always)
+                        .await
+                    {
+                        Some(Ok(None)) => {
+                            watch.since_asked = 0;
+                            return self.ask_what_is_new(new_connection).await;
+                        }
                         Some(Ok(Some(_))) => {
                             let unfit = StoreErrorKind::Unfit;
                             telemetry::store_error(StoreOp::Check, unfit, None);
@@ -1454,8 +1636,11 @@ impl RedisStore {
                         // Not asked, behind the commands of others: asked
                         // with the next ping, and nothing to report.
                         None => self.unasked.store(true, Relaxed),
-                        // The question stores nothing.
-                        Some(Err(StoreError::Full | StoreError::Conflict)) => {}
+                        // The question stores nothing, and is sent whoever
+                        // waits for its answer.
+                        Some(Err(
+                            StoreError::Full | StoreError::Conflict | StoreError::Abandoned,
+                        )) => {}
                     }
                 }
             }
@@ -1473,10 +1658,114 @@ impl RedisStore {
                 return ControlFlow::Break(());
             }
             // A ping stores nothing, so no reply to it means that there is
-            // no room, or that a key is taken.
-            Err(StoreError::Full | StoreError::Conflict) => {}
+            // no room, or that a key is taken. And it is sent whoever waits
+            // for its answer.
+            Err(StoreError::Full | StoreError::Conflict | StoreError::Abandoned) => {}
         }
         ControlFlow::Continue(())
+    }
+
+    /// What the server last said of itself. Each part of it is valid
+    /// whatever happened while it was locked, so a panic elsewhere must not
+    /// end the monitor.
+    fn told(&self) -> MutexGuard<'_, Told> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the monitor asks the server behind a question for its limit
+    /// that was answered well, each as a command of its own. `Break` is the
+    /// end of the monitor.
+    ///
+    /// - Behind a new connection, `INFO server`, for the server's run id.
+    ///   An id that is not the one of the answer before is a server that
+    ///   was started anew in between, or another server: without
+    ///   persistence, every secret that was waiting is gone. The connection
+    ///   that was lost says no more of that than of any moment in which the
+    ///   network failed, so it is said here, once, as the warning
+    ///   `server_restarted`. The first id that a server names is remembered
+    ///   and is news to nobody, and a server that names none is not known
+    ///   to be another one.
+    /// - `CONFIG GET` and `INFO replication`, as the checks at the start
+    ///   ask them, and whenever the limit is asked for: settings can be
+    ///   changed and a replica attached while the server runs, with nothing
+    ///   said on the connection. A warning that the answer gives, and that
+    ///   the answer before it did not give, is written. What the answer
+    ///   before it gave as well was said then, by the monitor or by the
+    ///   checks.
+    ///
+    /// The questions are asked for the log's sake, and nothing else rests
+    /// on them: see [`RedisStore::enquire`] for what becomes of one that is
+    /// not answered. The round ends with the first of those, so that a
+    /// server which has stopped answering is asked nothing more until the
+    /// next ping has found it there.
+    async fn ask_what_is_new(&self, new_connection: bool) -> ControlFlow<()> {
+        if new_connection {
+            let server = info("server");
+            let Some(named) = self.enquire(&server, run_id).await? else {
+                return ControlFlow::Continue(());
+            };
+            if let Some(id) = named {
+                let restarted = renewed(&mut self.told().run_id, id);
+                if restarted {
+                    telemetry::store_warning(StoreWarning::ServerRestarted);
+                }
+            }
+        }
+        let settings = config_get();
+        let Some(found) = self.enquire(&settings, persistence).await? else {
+            return ControlFlow::Continue(());
+        };
+        let changed = renewed(&mut self.told().persistence, found);
+        if let Some(warning) = found.warning().filter(|_| changed) {
+            telemetry::store_warning(warning);
+        }
+        let replication = info("replication");
+        let Some(alone) = self.enquire(&replication, alone_as_far_as_it_says).await? else {
+            return ControlFlow::Continue(());
+        };
+        let changed = renewed(&mut self.told().alone, alone);
+        if changed && !alone {
+            telemetry::store_warning(StoreWarning::Replication);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// One of the questions of [`RedisStore::ask_what_is_new`], with as
+    /// long for its answer as a ping has. `Continue(None)` is a question
+    /// that got no answer.
+    ///
+    /// That is no failure of anything, and it is not said in the log:
+    /// nothing is known of the server that the ping before it has not just
+    /// shown. What was remembered stays as it was, and the question is
+    /// asked again behind the next ping that finds the server unasked.
+    async fn enquire<T>(&self, question: &Cmd, read: Read<T>) -> ControlFlow<(), Option<T>> {
+        match self.in_its_turn(question, PING_TIMEOUT, read, always).await {
+            Some(Ok(answer)) => ControlFlow::Continue(Some(answer)),
+            // Not asked, behind the commands of others.
+            None => {
+                self.unasked.store(true, Relaxed);
+                ControlFlow::Continue(None)
+            }
+            // The connection that owed the answer is given up, or none
+            // could be made for the question: the next one is new, and
+            // what is behind a new connection is unasked.
+            Some(Err(StoreError::Unavailable(_) | StoreError::Unanswered(_))) => {
+                ControlFlow::Continue(None)
+            }
+            // No reply to one of these questions is read as a refusal. What
+            // has failed for good is the login of a connection that the
+            // question needed, or the library: either fails the store
+            // whoever asks, and the monitor is the one to say so.
+            Some(Err(StoreError::Fatal(kind))) => {
+                telemetry::store_error(StoreOp::Check, kind, None);
+                ControlFlow::Break(())
+            }
+            // No question stores anything, and each is sent whoever waits
+            // for its answer.
+            Some(Err(StoreError::Full | StoreError::Conflict | StoreError::Abandoned)) => {
+                ControlFlow::Continue(None)
+            }
+        }
     }
 }
 
@@ -1549,28 +1838,28 @@ impl RedisStore {
         if !had_room {
             warnings.push(StoreWarning::Full);
         }
-        let mut settings = redis::cmd("CONFIG");
-        settings
-            .arg("GET")
-            .arg(&["save", "appendonly", "appendfsync"]);
         // Never a reason not to start: a question without an answer is a
         // warning that there was none.
-        match self.ask(&settings, self.timeout, persistence).await {
-            Ok(Persistence::Sound) => {}
-            Ok(Persistence::CanRestore) => warnings.push(StoreWarning::PersistenceCanRestore),
-            Ok(Persistence::Unknown) | Err(_) => warnings.push(StoreWarning::PersistenceUnknown),
-        }
+        let settings = config_get();
+        let asked = self.ask(&settings, self.timeout, persistence, always);
+        let found = asked.await.unwrap_or(Persistence::Unknown);
+        warnings.extend(found.warning());
         // A replica can bring a secret back as a file can: one that takes
         // the server's place may not have been told yet of a read. A
         // question without an answer counts as a server that has one.
-        let mut copies = redis::cmd("INFO");
-        copies.arg("replication");
-        if self.ask(&copies, self.timeout, stands_alone).await != Ok(true) {
+        let copies = info("replication");
+        let alone = self.ask(&copies, self.timeout, stands_alone, always).await == Ok(true);
+        if !alone {
             warnings.push(StoreWarning::Replication);
         }
         if self.in_the_clear {
             warnings.push(StoreWarning::Plaintext);
         }
+        // The monitor asks both questions again while the service runs, and
+        // holds each answer against the one before it: these are the first.
+        let mut told = self.told();
+        told.persistence = Some(found);
+        told.alone = Some(alone);
         Ok(warnings)
     }
 
@@ -1584,7 +1873,8 @@ impl RedisStore {
         loop {
             let left = give_up.saturating_duration_since(Instant::now());
             let limit = attempt_limit(left);
-            let kind = match self.ask(&redis::cmd("PING"), limit, answered).await {
+            let ping = redis::cmd("PING");
+            let kind = match self.ask(&ping, limit, answered, always).await {
                 Ok(()) => return Ok(()),
                 // Not there, not there yet, or not ready.
                 Err(StoreError::Unavailable(kind) | StoreError::Unanswered(kind)) => kind,
@@ -1602,8 +1892,8 @@ impl RedisStore {
 
     /// The second step: the server has a limit, and evicts nothing at it.
     async fn has_a_limit_and_keeps_everything(&self) -> Result<(), Unfit> {
-        let memory = info_memory();
-        match self.ask(&memory, self.timeout, limit_refused).await {
+        let memory = info("memory");
+        match self.ask(&memory, self.timeout, limit_refused, always).await {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(Unfit::Refused(refusal)),
             Err(error) => Err(unfit(Step::Limit, error)),
@@ -1647,7 +1937,7 @@ impl RedisStore {
             None,
         ];
         for expected in reads {
-            let taken = self.take(key).await;
+            let taken = self.take(key, always).await;
             let taken = taken.map_err(|error| unfit(Step::Take, error))?;
             let found = taken.map(|taken| (taken.blob, taken.remaining));
             let expected = expected.map(|remaining| (Bytes::from_static(PROBE), remaining));
@@ -1667,7 +1957,7 @@ impl RedisStore {
     /// Stores the probe's item, and says whether the server had room for it.
     async fn probe_put(&self, key: &StoreKey, reads: Reads) -> Result<bool, Unfit> {
         let blob = Bytes::from_static(PROBE);
-        match self.put(key, blob, reads, PROBE_LIFETIME).await {
+        match self.put(key, blob, reads, PROBE_LIFETIME, always).await {
             Ok(()) => Ok(true),
             Err(StoreError::Full) => Ok(false),
             Err(error) => Err(unfit(Step::Put, error)),
@@ -2481,6 +2771,8 @@ mod tests {
     enum Then {
         /// It answers with these bytes.
         Say(&'static [u8]),
+        /// It answers with these bytes, which its script has put together.
+        Reply(Vec<u8>),
         /// It answers with these bytes after this long.
         After(Duration, &'static [u8]),
         /// It answers with these bytes and closes the connection.
@@ -2566,12 +2858,13 @@ mod tests {
                     let then = script(&command);
                     received.lock().unwrap().push(command);
                     let (answer, hang_up) = match then {
-                        Then::Say(answer) => (answer, false),
+                        Then::Say(answer) => (answer.to_vec(), false),
+                        Then::Reply(answer) => (answer, false),
                         Then::After(wait, answer) => {
                             tokio::time::sleep(wait).await;
-                            (answer, false)
+                            (answer.to_vec(), false)
                         }
-                        Then::SayAndHangUp(answer) => (answer, true),
+                        Then::SayAndHangUp(answer) => (answer.to_vec(), true),
                         Then::HangUp => return,
                     };
                     // Whatever has arrived by now was sent before this
@@ -2582,7 +2875,7 @@ mod tests {
                     if !unread.is_empty() {
                         overlapped.store(true, Relaxed);
                     }
-                    if connection.write_all(answer).await.is_err() || hang_up {
+                    if connection.write_all(&answer).await.is_err() || hang_up {
                         return;
                     }
                 }
@@ -2636,10 +2929,15 @@ mod tests {
                 .collect()
         }
 
-        /// The names of the commands that have arrived.
+        /// The names of the commands that have arrived. An `INFO` is named
+        /// with the part of what a server says of itself that it asks for.
         fn names(&self) -> Vec<String> {
             let received = self.received().into_iter();
-            received.map(|command| command[0].clone()).collect()
+            let name = |command: Vec<String>| match command[0].as_str() {
+                "INFO" => command.join(" "),
+                _ => command[0].clone(),
+            };
+            received.map(name).collect()
         }
 
         /// The store of a service whose settings name this server, with
@@ -2670,14 +2968,53 @@ mod tests {
     const EVICTS: &[u8] =
         b"$59\r\n# Memory\r\nmaxmemory:1048576\r\nmaxmemory_policy:allkeys-lru\r\n\r\n";
 
-    /// A server on which everything works and nothing is stored.
+    /// The settings that a server is asked for, as the server of the
+    /// reference stack has them: it writes nothing to disk.
+    const WRITES_NOTHING: [(&str, &str); 6] = [
+        ("save", ""),
+        ("appendonly", "no"),
+        ("appendfsync", "everysec"),
+        ("no-appendfsync-on-rewrite", "no"),
+        ("shutdown-on-sigterm", "default"),
+        ("shutdown-on-sigint", "default"),
+    ];
+
+    /// The run id of a server of the tests, and the one that it has when
+    /// it was started anew: forty hex characters, as a server draws them.
+    const FIRST_RUN: &str = "3b1e6c0d9a7f4e25b8c1d0f3a6e59b7c2d4f8a10";
+    const SECOND_RUN: &str = "c94d2f7a0b6e8135d7a2f9c4e1b0863f5a7d2e96";
+
+    /// What a server whose run id is `id` says of itself in the reply to
+    /// `INFO server`, between lines that look like the one that is read.
+    fn info_server(id: &str) -> Vec<u8> {
+        let lines = format!(
+            "# Server\r\nredis_version:7.2.4\r\nrun_id_human:another\r\nrun_id:{id}\r\n\
+             tcp_port:6379\r\nuptime_in_seconds:42\r\n"
+        );
+        bulk(lines.as_bytes())
+    }
+
+    /// What a server says in the reply to `INFO replication` that has
+    /// `replicas` of them.
+    fn info_replication(replicas: usize) -> Vec<u8> {
+        let lines = format!("# Replication\r\nrole:master\r\nconnected_slaves:{replicas}\r\n");
+        bulk(lines.as_bytes())
+    }
+
+    /// A server on which everything works and nothing is stored. Of itself
+    /// it says what the server of the reference stack says.
     fn obliging(command: &[Vec<u8>]) -> Then {
         Then::Say(match command[0].as_slice() {
             b"AUTH" | b"SELECT" | b"SET" => b"+OK\r\n",
             b"PING" => b"+PONG\r\n",
             b"EVAL" => b"$-1\r\n",
             b"DEL" => b":0\r\n",
-            b"INFO" => KEEPS_EVERYTHING,
+            b"INFO" => match command[1].as_slice() {
+                b"memory" => KEEPS_EVERYTHING,
+                b"server" => return Then::Reply(info_server(FIRST_RUN)),
+                _ => return Then::Reply(info_replication(0)),
+            },
+            b"CONFIG" => return Then::Reply(settings_reply(&WRITES_NOTHING)),
             _ => b"-ERR unknown command\r\n",
         })
     }
@@ -2706,10 +3043,10 @@ mod tests {
         let name = name(&key);
         store.ping().await.unwrap();
         store
-            .put(&key, Bytes::from_static(b"blob"), limited(3), HOUR)
+            .put(&key, Bytes::from_static(b"blob"), limited(3), HOUR, always)
             .await
             .unwrap();
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert!(!store.delete(&key).await.unwrap());
 
         assert_eq!(
@@ -2766,10 +3103,10 @@ mod tests {
         let key = fresh_key();
         let blob = Bytes::from_static(b"blob");
         assert_eq!(
-            store.put(&key, blob, ONCE, HOUR).await,
+            store.put(&key, blob, ONCE, HOUR, always).await,
             Err(StoreError::Full)
         );
-        assert_eq!(store.take(&key).await.err(), Some(SERVER));
+        assert_eq!(store.take(&key, always).await.err(), Some(SERVER));
         assert_eq!(store.delete(&key).await, Err(SERVER));
         assert_eq!(store.ping().await, Err(SERVER));
         // A full store is a store that is there.
@@ -2797,11 +3134,14 @@ mod tests {
         let key = fresh_key();
         let name = name(&key);
 
-        assert_eq!(store.take(&key).await.err(), Some(CUT_OFF));
+        assert_eq!(store.take(&key, always).await.err(), Some(CUT_OFF));
         assert_eq!(server.received()[1..], [words(&["EVAL", TAKE, "1", &name])]);
         store.ping().await.unwrap();
         let blob = Bytes::from_static(b"blob");
-        assert_eq!(store.put(&key, blob, ONCE, HOUR).await, Err(CUT_OFF));
+        assert_eq!(
+            store.put(&key, blob, ONCE, HOUR, always).await,
+            Err(CUT_OFF)
+        );
         store.ping().await.unwrap();
         assert_eq!(store.delete(&key).await, Err(CUT_OFF));
         store.ping().await.unwrap();
@@ -2833,7 +3173,7 @@ mod tests {
         let server = Scripted::new(garbled).await;
         let store = server.store("the-user:the-password@", "");
         let key = fresh_key();
-        assert_eq!(store.take(&key).await.err(), Some(PROTOCOL));
+        assert_eq!(store.take(&key, always).await.err(), Some(PROTOCOL));
         assert_eq!(store.delete(&key).await, Err(PROTOCOL));
         assert_eq!(store.ping().await, Err(PROTOCOL));
         // Whatever answered so is asked nothing else on that connection:
@@ -2861,10 +3201,10 @@ mod tests {
         }
         let server = Scripted::new(another_shape).await;
         let store = server.store("the-user:the-password@", "");
-        assert_eq!(store.take(&key).await.err(), Some(never_sent));
+        assert_eq!(store.take(&key, always).await.err(), Some(never_sent));
         assert_eq!(server.names(), ["AUTH"]);
         let store = server.store("", "");
-        assert_eq!(store.take(&key).await.err(), Some(never_sent));
+        assert_eq!(store.take(&key, always).await.err(), Some(never_sent));
         assert_eq!(server.names(), ["AUTH", "PING"]);
     }
 
@@ -2887,8 +3227,8 @@ mod tests {
         let (key, blob) = (fresh_key(), Bytes::from_static(b"blob"));
         let started = Instant::now();
         let (put, taken, deleted, ping) = tokio::join!(
-            store.put(&key, blob, ONCE, HOUR),
-            store.take(&key),
+            store.put(&key, blob, ONCE, HOUR, always),
+            store.take(&key, always),
             store.delete(&key),
             store.ping(),
         );
@@ -2926,10 +3266,15 @@ mod tests {
         let store = server.store_with("the-user:the-password@", "", Duration::from_secs(3));
         let key = fresh_key();
         let started = Instant::now();
+        let asked = AtomicUsize::new(0);
+        let awaited = || asked.fetch_add(1, Relaxed) == 0;
         // In the order in which they are written here: whoever asks first
         // has the first turn.
-        let (first, second, never_sent) =
-            tokio::join!(store.delete(&key), store.delete(&key), store.take(&key));
+        let (first, second, never_sent) = tokio::join!(
+            store.delete(&key),
+            store.delete(&key),
+            store.take(&key, awaited)
+        );
         assert_eq!((first, second), (Ok(false), Ok(false)));
         assert_eq!(
             never_sent.err(),
@@ -2937,8 +3282,11 @@ mod tests {
         );
         assert!(started.elapsed() >= Duration::from_secs(4));
         assert_eq!(server.names(), ["AUTH", "DEL", "DEL"]);
+        // Its turn never came, so nobody was asked whether they still
+        // waited for it.
+        assert_eq!(asked.load(Relaxed), 0);
         // And the store is as it was for the next one.
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert_eq!(server.names(), ["AUTH", "DEL", "DEL", "EVAL"]);
     }
 
@@ -2967,7 +3315,7 @@ mod tests {
         let server = Scripted::new(slow).await;
         let store = server.store_with("the-user:the-password@", "", LIMIT);
         let started = Instant::now();
-        let taken = store.take(&fresh_key()).await.unwrap().unwrap();
+        let taken = store.take(&fresh_key(), always).await.unwrap().unwrap();
         assert_eq!(taken.blob, &b"blob"[..]);
         assert_eq!(taken.remaining, None);
         assert!(started.elapsed() >= 2 * SLOW, "{:?}", started.elapsed());
@@ -3009,7 +3357,7 @@ mod tests {
         let started = Instant::now();
         // In the order in which they are written here: whoever asks first
         // has the first turn.
-        let (deleted, never_sent) = tokio::join!(store.delete(&key), store.take(&key));
+        let (deleted, never_sent) = tokio::join!(store.delete(&key), store.take(&key, always));
         assert_eq!(deleted, Err(PROTOCOL));
         assert_eq!(
             never_sent.err(),
@@ -3100,12 +3448,23 @@ mod tests {
             async move { store.monitor().await }
         });
         assert_eq!(deleting.await.unwrap(), Ok(false));
-        // The ping, and behind it the monitor's question for the limit.
-        while !sent("INFO") {
+        // The ping, and behind it the monitor's questions, to the last.
+        while !sent("INFO replication") {
             assert!(Instant::now() < give_up, "the ping was not sent");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(server.names(), ["AUTH", "DEL", "PING", "INFO"]);
+        assert_eq!(
+            server.names(),
+            [
+                "AUTH",
+                "DEL",
+                "PING",
+                "INFO memory",
+                "INFO server",
+                "CONFIG",
+                "INFO replication"
+            ]
+        );
         // No ping has failed.
         assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
         assert!(store.is_up());
@@ -3209,23 +3568,51 @@ mod tests {
     /// answered, which is once a minute: not behind every ping, and not
     /// behind every ping from the twelfth on.
     ///
+    /// Behind each answer to that question it asks what an operator should
+    /// hear of when it changes, every time for the settings of the
+    /// server's persistence and for its replicas, and behind a new
+    /// connection also for its run id, before the other two. Each is a
+    /// command of its own, and the settings are asked for by their names,
+    /// all in one command.
+    ///
     /// The pings of the monitor are five seconds apart. Here they are sent
     /// one after the other, as the monitor sends each of them, without the
     /// wait in between.
     #[tokio::test]
-    async fn the_monitor_asks_for_the_limit_behind_its_first_ping_and_behind_every_twelfth() {
+    async fn the_monitor_asks_its_questions_behind_its_first_ping_and_behind_every_twelfth() {
         let server = Scripted::new(obliging).await;
         let store = server.store("the-user:the-password@", "");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
         let mut watch = Watch::default();
         let mut sent = vec!["AUTH"];
         for ping in 1..=26 {
             assert!(store.ping_and_ask(&mut watch).await.is_continue());
             sent.push("PING");
-            if [1, 13, 25].contains(&ping) {
-                sent.push("INFO");
+            if ping == 1 {
+                sent.extend(["INFO memory", "INFO server", "CONFIG", "INFO replication"]);
+            }
+            if [13, 25].contains(&ping) {
+                sent.extend(["INFO memory", "CONFIG", "INFO replication"]);
             }
             assert_eq!(server.names(), sent, "after ping {ping}");
         }
+        let settings = [
+            "CONFIG",
+            "GET",
+            "save",
+            "appendonly",
+            "appendfsync",
+            "no-appendfsync-on-rewrite",
+            "shutdown-on-sigterm",
+            "shutdown-on-sigint",
+        ];
+        for asked in [4, 19, 34] {
+            assert_eq!(server.received()[asked], words(&settings));
+        }
+        // A server that says the same every time gives nothing to say.
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
     }
 
     /// The answer to the monitor's question for the limit has the two
@@ -3256,7 +3643,9 @@ mod tests {
         // Half of what an operation has: a question that had the time of
         // an operation would still be waiting.
         assert!(took < PATIENCE / 2, "{took:?}");
-        assert_eq!(server.names(), ["AUTH", "PING", "INFO"]);
+        // And nothing is asked behind a question for the limit that was
+        // not answered.
+        assert_eq!(server.names(), ["AUTH", "PING", "INFO memory"]);
         let lines = log.lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "store_error");
@@ -3310,7 +3699,17 @@ mod tests {
         assert!(store.ping_and_ask(&mut watch).await.is_continue());
         assert_eq!(
             server.names(),
-            ["AUTH", "PING", "DEL", "DEL", "PING", "INFO"]
+            [
+                "AUTH",
+                "PING",
+                "DEL",
+                "DEL",
+                "PING",
+                "INFO memory",
+                "INFO server",
+                "CONFIG",
+                "INFO replication"
+            ]
         );
         assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
     }
@@ -3346,7 +3745,7 @@ mod tests {
             deleted
         };
         let taking = async {
-            let taken = store.take(&key).await.err();
+            let taken = store.take(&key, always).await.err();
             ended.lock().unwrap().push("the take");
             taken
         };
@@ -3367,8 +3766,11 @@ mod tests {
         assert_eq!(*ended.lock().unwrap(), ["the take", "the delete"]);
 
         let blob = Bytes::from_static(b"blob");
-        assert_eq!(store.put(&key, blob, ONCE, HOUR).await, Err(never_sent));
-        assert_eq!(store.take(&key).await.err(), Some(never_sent));
+        assert_eq!(
+            store.put(&key, blob, ONCE, HOUR, always).await,
+            Err(never_sent)
+        );
+        assert_eq!(store.take(&key, always).await.err(), Some(never_sent));
         assert_eq!(store.delete(&key).await, Err(never_sent));
         assert_eq!(store.ping().await, Err(never_sent));
         assert_eq!(server.names(), ["AUTH", "DEL"]);
@@ -3402,7 +3804,7 @@ mod tests {
         // Half of what an operation has: one that waited for its login to
         // be answered would not have ended by then.
         let ended = tokio::time::timeout(PATIENCE / 2, async {
-            tokio::join!(store.take(&key), ending).0.err()
+            tokio::join!(store.take(&key, always), ending).0.err()
         });
         let never_sent = StoreError::Unavailable(StoreErrorKind::Timeout);
         assert_eq!(ended.await.expect("the take still waits"), Some(never_sent));
@@ -3486,14 +3888,14 @@ mod tests {
         let store = server.store_with("the-user:the-password@", "", Duration::from_millis(500));
         let key = fresh_key();
         let unanswered = StoreError::Unanswered(StoreErrorKind::Timeout);
-        assert_eq!(store.take(&key).await.err(), Some(unanswered));
+        assert_eq!(store.take(&key, always).await.err(), Some(unanswered));
         // At once, while the first reply is still owed: a miss, a delete of
         // nothing and a pong, each for the command that asked.
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert_eq!(store.delete(&key).await, Ok(false));
         assert_eq!(store.ping().await, Ok(()));
         tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert_eq!(
             server.names(),
             ["AUTH", "EVAL", "AUTH", "EVAL", "DEL", "PING", "EVAL"]
@@ -3532,7 +3934,7 @@ mod tests {
             tokio::time::timeout(PATIENCE, connected)
                 .await
                 .expect("the server answers a ping");
-            let taken = store.take(&fresh_key()).await.err();
+            let taken = store.take(&fresh_key(), always).await.err();
             assert_eq!(taken, Some(unanswered), "{millis}");
         }
     }
@@ -3558,14 +3960,14 @@ mod tests {
         let key = fresh_key();
         // The caller waits for less long than the server takes, and then
         // drops what it was waiting for.
-        let gone = tokio::time::timeout(Duration::from_millis(500), store.take(&key)).await;
+        let gone = tokio::time::timeout(Duration::from_millis(500), store.take(&key, always)).await;
         assert!(gone.is_err(), "the server answered at once");
         assert_eq!(server.names(), ["AUTH", "EVAL"]);
 
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert_eq!(store.delete(&key).await, Ok(false));
         tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert_eq!(
             server.names(),
             ["AUTH", "EVAL", "AUTH", "EVAL", "DEL", "EVAL"]
@@ -3608,14 +4010,15 @@ mod tests {
         // Given up because its command had no reply in time.
         let impatient = store(Duration::from_millis(500));
         let unanswered = StoreError::Unanswered(StoreErrorKind::Timeout);
-        assert_eq!(impatient.take(&key).await.err(), Some(unanswered));
+        assert_eq!(impatient.take(&key, always).await.err(), Some(unanswered));
         tokio::time::timeout(PATIENCE, ends.recv())
             .await
             .expect("the connection is still open");
 
         // Given up because its caller went away.
         let patient = store(PATIENCE);
-        let gone = tokio::time::timeout(Duration::from_millis(500), patient.take(&key)).await;
+        let gone =
+            tokio::time::timeout(Duration::from_millis(500), patient.take(&key, always)).await;
         assert!(gone.is_err(), "the server answered");
         tokio::time::timeout(PATIENCE, ends.recv())
             .await
@@ -3639,12 +4042,20 @@ mod tests {
             let server = Scripted::new(silent).await;
             let store = server.store_with(login, "", Duration::from_millis(500));
             let key = fresh_key();
-            assert_eq!(store.take(&key).await.err(), never_sent);
+            let asked = AtomicUsize::new(0);
+            let awaited = || asked.fetch_add(1, Relaxed) < 2;
+            assert_eq!(store.take(&key, awaited).await.err(), never_sent);
             let blob = Bytes::from_static(b"blob");
-            assert_eq!(store.put(&key, blob, ONCE, HOUR).await.err(), never_sent);
+            assert_eq!(
+                store.put(&key, blob, ONCE, HOUR, awaited).await.err(),
+                never_sent
+            );
             assert_eq!(store.delete(&key).await.err(), never_sent);
             // A connection for each, and on each the greeting alone.
             assert_eq!(server.names(), [greeting; 3]);
+            // No connection was greeted, so no command was about to be
+            // sent, and nobody was asked whether they still waited for it.
+            assert_eq!(asked.load(Relaxed), 0);
         }
     }
 
@@ -3668,7 +4079,7 @@ mod tests {
         }
         BACK.store(true, Relaxed);
         assert_eq!(store.ping().await, Ok(()));
-        assert!(store.take(&fresh_key()).await.unwrap().is_none());
+        assert!(store.take(&fresh_key(), always).await.unwrap().is_none());
     }
 
     /// A connection is made by the operation that needs one, and by nothing
@@ -3718,7 +4129,7 @@ mod tests {
         assert_eq!(taken_and_greeted(), (2, 2));
 
         // The same where the connection is lost with a command on it.
-        assert_eq!(store.take(&key).await.err(), Some(CUT_OFF));
+        assert_eq!(store.take(&key, always).await.err(), Some(CUT_OFF));
         tokio::time::sleep(A_MOMENT).await;
         assert_eq!(taken_and_greeted(), (2, 2));
         assert_eq!(store.delete(&key).await, Ok(false));
@@ -3747,7 +4158,10 @@ mod tests {
         let store = RedisStore::new(&settings(&[("ST_REDIS_URL", url)]), PATIENCE).unwrap();
         for attempts in 1..=3 {
             let started = Instant::now();
-            assert_eq!(store.take(&fresh_key()).await.err(), Some(NOT_REACHED));
+            assert_eq!(
+                store.take(&fresh_key(), always).await.err(),
+                Some(NOT_REACHED)
+            );
             let took = started.elapsed();
             assert!(took < Duration::from_secs(1), "{took:?}");
             assert_eq!(store.failed_attempts.load(Relaxed), attempts);
@@ -3956,7 +4370,7 @@ mod tests {
                 tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
 
             let key = fresh_key();
-            assert_eq!(store.take(&key).await.err(), Some(REFUSED_FOR_GOOD));
+            assert_eq!(store.take(&key, always).await.err(), Some(REFUSED_FOR_GOOD));
             assert_eq!(store.ping().await, Err(REFUSED_FOR_GOOD));
             // Refused at the greeting: the command itself was never sent.
             assert!(!server.names().contains(&"EVAL".to_owned()));
@@ -3996,7 +4410,7 @@ mod tests {
         let server = Scripted::new(crowded).await;
         let store = server.store("the-user:the-password@", "");
         let key = fresh_key();
-        assert_eq!(store.take(&key).await.err(), Some(SERVER));
+        assert_eq!(store.take(&key, always).await.err(), Some(SERVER));
         assert_eq!(store.ping().await, Err(SERVER));
         // Nothing but the login reached the server, once for each of the
         // two.
@@ -4007,7 +4421,7 @@ mod tests {
         assert!(running.is_err(), "the monitor has ended");
 
         CROWDED.store(false, Relaxed);
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert_eq!(store.ping().await, Ok(()));
     }
 
@@ -4037,7 +4451,7 @@ mod tests {
             let url = format!("redis://{login}{address}");
             let store = RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), PATIENCE).unwrap();
             for _ in 0..20 {
-                let turned_away = store.take(&fresh_key()).await.err();
+                let turned_away = store.take(&fresh_key(), always).await.err();
                 assert!(
                     matches!(turned_away, Some(SERVER | NOT_REACHED)),
                     "{turned_away:?}"
@@ -4106,7 +4520,10 @@ mod tests {
         for (script, login, rest, sent) in cases {
             let server = Scripted::new(script).await;
             let store = server.store(login, rest);
-            assert_eq!(store.take(&fresh_key()).await.err(), Some(REFUSED_FOR_GOOD));
+            assert_eq!(
+                store.take(&fresh_key(), always).await.err(),
+                Some(REFUSED_FOR_GOOD)
+            );
             assert_eq!(server.names(), sent);
             tokio::time::timeout(PATIENCE, store.monitor())
                 .await
@@ -4142,7 +4559,7 @@ mod tests {
         }
         let server = Scripted::new(busy).await;
         let store = server.store("the-user:the-password@", "/3");
-        assert_eq!(store.take(&fresh_key()).await.err(), Some(SERVER));
+        assert_eq!(store.take(&fresh_key(), always).await.err(), Some(SERVER));
         assert_eq!(server.names(), ["AUTH", "SELECT"]);
 
         fn loading(command: &[Vec<u8>]) -> Then {
@@ -4161,7 +4578,7 @@ mod tests {
         for script in scripts {
             let server = Scripted::new(script).await;
             let store = server.store("the-user:the-password@", "");
-            assert_eq!(store.take(&fresh_key()).await.err(), Some(SERVER));
+            assert_eq!(store.take(&fresh_key(), always).await.err(), Some(SERVER));
             assert_eq!(server.names(), ["AUTH", "PING"]);
             // Nothing ends: the monitor goes on, and nothing can be waited
             // for here but the end that must not come.
@@ -4340,7 +4757,7 @@ mod tests {
 
         assert_eq!(store.delete(&key).await, Ok(false));
         assert!(!store.is_up());
-        assert!(store.take(&key).await.unwrap().is_none());
+        assert!(store.take(&key, always).await.unwrap().is_none());
         assert!(store.is_up());
         assert_eq!(names(&log.lines()), ["store_down", "store_up"]);
     }
@@ -4375,14 +4792,23 @@ mod tests {
             let store = Arc::clone(&store);
             async move { store.monitor().await }
         });
-        // The first ping, and the question behind it: all is well.
-        let asked = || server.names().contains(&"INFO".to_owned());
+        // The first ping, and the questions behind it, to the last: all
+        // is well.
+        let asked = || server.names().contains(&"INFO replication".to_owned());
         let give_up = Instant::now() + PATIENCE;
         while !asked() {
             assert!(Instant::now() < give_up, "the server was not asked");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(server.names(), ["AUTH", "PING", "INFO"]);
+        let at_first = [
+            "AUTH",
+            "PING",
+            "INFO memory",
+            "INFO server",
+            "CONFIG",
+            "INFO replication",
+        ];
+        assert_eq!(server.names(), at_first);
         assert!(!monitor.is_finished());
 
         CHANGED.store(true, Relaxed);
@@ -4392,11 +4818,9 @@ mod tests {
             .expect("the monitor should end")
             .unwrap();
         // The next ping made a connection, and was followed by the
-        // question.
-        assert_eq!(
-            server.names(),
-            ["AUTH", "PING", "INFO", "DEL", "AUTH", "PING", "INFO"]
-        );
+        // question for the limit, and by nothing behind that.
+        let then = ["DEL", "AUTH", "PING", "INFO memory"];
+        assert_eq!(server.names(), [&at_first[..], &then[..]].concat());
         let lines = log.lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "store_error");
@@ -4433,12 +4857,25 @@ mod tests {
             let store = Arc::clone(&store);
             async move { store.monitor().await }
         });
+        // The second ping, and behind it every question, to the last.
         let give_up = Instant::now() + PATIENCE;
-        while server.names().iter().filter(|name| *name == "INFO").count() < 2 {
+        while !server.names().contains(&"INFO replication".to_owned()) {
             assert!(Instant::now() < give_up, "the question was not asked again");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(server.names(), ["AUTH", "PING", "INFO", "PING", "INFO"]);
+        assert_eq!(
+            server.names(),
+            [
+                "AUTH",
+                "PING",
+                "INFO memory",
+                "PING",
+                "INFO memory",
+                "INFO server",
+                "CONFIG",
+                "INFO replication"
+            ]
+        );
         assert!(!monitor.is_finished());
         assert!(store.is_up());
         let lines = log.lines();
@@ -4486,6 +4923,249 @@ mod tests {
         assert_eq!(pings(), 4);
         assert!(!monitor.is_finished());
         monitor.abort();
+    }
+
+    // ----- an operation that nobody waits for -----
+
+    /// One read of an item, which was its last: what a server says to a
+    /// take that it has carried out.
+    const THE_LAST_READ: &[u8] = b"*2\r\n$5\r\n\x01blob\r\n:60000\r\n";
+
+    /// Waits until the server has received a command of this name.
+    async fn until_sent(server: &Scripted, name: &str) {
+        let give_up = Instant::now() + PATIENCE;
+        while !server.names().contains(&name.to_owned()) {
+            assert!(Instant::now() < give_up, "{name} was not sent");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A put and a take ask, when their turn has come, whether anybody
+    /// still waits for what they are about to do. Where nobody does, the
+    /// command is not sent: the server has stored nothing and counted no
+    /// read. The connection is kept for whoever comes next, and the store
+    /// is neither better nor worse for it: such an operation is no answer
+    /// of the server, and no failure of it.
+    #[tokio::test]
+    async fn a_put_or_a_take_that_nobody_waits_for_is_not_sent() {
+        fn hands_out_a_last_read(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"EVAL" => Then::Say(THE_LAST_READ),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(hands_out_a_last_read).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = fresh_key();
+        let blob = Bytes::from_static(b"blob");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        // A store that is down, so that an answer of the server would show.
+        (0..DOWN_AFTER).for_each(|_| store.health.ping_failed());
+        assert_eq!(names(&log.lines()), ["store_down"]);
+
+        let nobody_waits = || false;
+        let abandoned = Some(StoreError::Abandoned);
+        assert_eq!(store.take(&key, nobody_waits).await.err(), abandoned);
+        let put = store.put(&key, blob.clone(), ONCE, HOUR, nobody_waits);
+        assert_eq!(put.await.err(), abandoned);
+        // The connection was made and greeted, for the first of the two,
+        // and neither command was sent on it.
+        assert_eq!(server.names(), ["AUTH"]);
+        assert_eq!(store.replies.load(Relaxed), 0);
+        // No success, and no failure.
+        assert!(!store.is_up());
+        assert_eq!(*store.health.failed_pings(), DOWN_AFTER);
+        assert!(!*store.failed_for_good.borrow());
+        assert_eq!(names(&log.lines()), ["store_down"]);
+
+        // The same two for somebody who waits are sent, on the connection
+        // that the others have left as it was.
+        let somebody_waits = || true;
+        let taken = store.take(&key, somebody_waits).await.unwrap().unwrap();
+        assert_eq!(taken.blob, &b"blob"[..]);
+        assert!(store.is_up());
+        let put = store.put(&key, blob, ONCE, HOUR, somebody_waits);
+        assert_eq!(put.await, Ok(()));
+        assert_eq!(server.names(), ["AUTH", "EVAL", "SET"]);
+        assert_eq!(server.connections.load(Relaxed), 1);
+    }
+
+    /// The store asks once, and at the last moment: when the operation has
+    /// its turn and a connection that has answered its greeting, with
+    /// nothing left to do but to send the command. Asked any earlier, a
+    /// requester that left while the operation waited would go unnoticed.
+    ///
+    /// Here the server takes half a second for a login, and a second for a
+    /// delete, which it then answers with what is no reply to one. A take
+    /// waits behind such a delete for its turn, and then for a connection
+    /// of its own, because the one that answered so is given up.
+    #[tokio::test]
+    async fn the_store_asks_once_whether_anybody_waits_when_the_command_is_about_to_be_sent() {
+        fn slow(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"AUTH" => Then::After(Duration::from_millis(500), b"+OK\r\n"),
+                b"DEL" => Then::After(Duration::from_secs(1), b"+no reply to a delete\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(slow).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = fresh_key();
+        // What the server had been sent each time that the store asked.
+        let asked = Mutex::new(Vec::new());
+        let awaited = || {
+            asked.lock().unwrap().push(server.names());
+            true
+        };
+        // In the order in which they are written here: the delete has the
+        // first turn. It is answered with what is no reply to a delete, so
+        // its connection is given up, and the take makes its own.
+        let (deleted, taken) = tokio::join!(store.delete(&key), store.take(&key, awaited));
+        assert_eq!(deleted, Err(PROTOCOL));
+        assert!(matches!(taken, Ok(None)));
+        // Once, behind the login of the take's own connection, and before
+        // its command.
+        assert_eq!(*asked.lock().unwrap(), [["AUTH", "DEL", "AUTH"]]);
+        assert_eq!(server.names(), ["AUTH", "DEL", "AUTH", "EVAL"]);
+    }
+
+    /// A take whose requester leaves while it waits for its turn is not
+    /// sent when its turn comes: sent, it would use the read up for nobody,
+    /// and whoever asked a second time, behind it, would find nothing.
+    ///
+    /// Here the server takes a second for a delete, and the requester of
+    /// the take behind it leaves meanwhile.
+    #[tokio::test]
+    async fn a_take_whose_requester_leaves_while_it_waits_for_its_turn_is_not_sent() {
+        fn slow_to_delete(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"DEL" => Then::After(Duration::from_secs(1), b":0\r\n"),
+                b"EVAL" => Then::Say(THE_LAST_READ),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(slow_to_delete).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = fresh_key();
+        let waits = AtomicBool::new(true);
+        let leaving = async {
+            until_sent(&server, "DEL").await;
+            waits.store(false, Relaxed);
+        };
+        // In the order in which they are written here: the delete has the
+        // first turn, and the take waits for the next.
+        let (deleted, taken, ()) = tokio::join!(
+            store.delete(&key),
+            store.take(&key, || waits.load(Relaxed)),
+            leaving
+        );
+        assert_eq!(deleted, Ok(false));
+        assert_eq!(taken.err(), Some(StoreError::Abandoned));
+        assert_eq!(server.names(), ["AUTH", "DEL"]);
+        // The read is there for whoever asks next, and waits.
+        let taken = store.take(&key, always).await.unwrap().unwrap();
+        assert_eq!(taken.blob, &b"blob"[..]);
+        assert_eq!(server.names(), ["AUTH", "DEL", "EVAL"]);
+    }
+
+    /// Once the command has been handed to the connection, nobody is asked
+    /// any more: the operation goes to its end, whoever is left to hear of
+    /// it, and its caller is handed what it did. A take that the server
+    /// has been sent may have used a read up, and that is not to be taken
+    /// for a take that was never sent.
+    ///
+    /// Here the server takes half a second to hand an item out, and the
+    /// requester leaves as soon as the take is on its way.
+    #[tokio::test]
+    async fn a_take_whose_requester_leaves_when_its_command_is_sent_goes_to_its_end() {
+        fn slow_to_take(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"EVAL" => Then::After(Duration::from_millis(500), THE_LAST_READ),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(slow_to_take).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = fresh_key();
+        let asked = AtomicUsize::new(0);
+        let waits = AtomicBool::new(true);
+        let awaited = || {
+            asked.fetch_add(1, Relaxed);
+            waits.load(Relaxed)
+        };
+        let leaving = async {
+            until_sent(&server, "EVAL").await;
+            waits.store(false, Relaxed);
+        };
+        let (taken, ()) = tokio::join!(store.take(&key, awaited), leaving);
+        let taken = taken.unwrap().unwrap();
+        assert_eq!(taken.blob, &b"blob"[..]);
+        assert_eq!(taken.remaining, None);
+        assert_eq!(asked.load(Relaxed), 1);
+        assert_eq!(server.names(), ["AUTH", "EVAL"]);
+    }
+
+    /// "Not sent" is said of no command that the server was sent, however
+    /// the moment at which a requester leaves falls: an operation that ends
+    /// as abandoned has used nothing, and whoever asks again must find the
+    /// item there.
+    ///
+    /// Sixty takes of an item each wait for their turn, on four threads.
+    /// The requester of each leaves when the take before it has ended,
+    /// which is the moment at which its own turn comes: for some the store
+    /// asks first, and for some the requester has just gone. Whichever it
+    /// was, the server is then asked whether it was sent the take.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_take_that_the_server_was_sent_is_said_to_have_been_abandoned() {
+        const TAKES: usize = 60;
+        fn hands_out_a_last_read(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"EVAL" => Then::Say(THE_LAST_READ),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(hands_out_a_last_read).await;
+        let store = Arc::new(server.store("the-user:the-password@", ""));
+        let keys: Vec<StoreKey> = (0..TAKES).map(|_| fresh_key()).collect();
+        let waits: Arc<Vec<AtomicBool>> =
+            Arc::new((0..TAKES).map(|_| AtomicBool::new(true)).collect());
+        store.ping().await.unwrap();
+
+        let takes: Vec<JoinHandle<_>> = (0..TAKES)
+            .map(|take| {
+                let (store, waits, key) = (Arc::clone(&store), Arc::clone(&waits), keys[take]);
+                tokio::spawn(async move {
+                    let taken = store.take(&key, || waits[take].load(Relaxed)).await;
+                    if let Some(of_the_next) = waits.get(take + 1) {
+                        of_the_next.store(false, Relaxed);
+                    }
+                    taken.map(|taken| taken.is_some())
+                })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for take in takes {
+            outcomes.push(take.await.unwrap());
+        }
+        // Behind everything that was handed to the connection: when this
+        // is answered, the server has had all of it.
+        store.ping().await.unwrap();
+
+        let received = server.received();
+        let sent = |key: &StoreKey| {
+            let takes_of_it =
+                |command: &&Vec<String>| command[0] == "EVAL" && command[3] == name(key);
+            received.iter().filter(takes_of_it).count()
+        };
+        for (key, outcome) in keys.iter().zip(outcomes) {
+            match outcome {
+                Err(StoreError::Abandoned) => assert_eq!(sent(key), 0),
+                Ok(true) => assert_eq!(sent(key), 1),
+                other => panic!("neither sent nor abandoned: {other:?}"),
+            }
+        }
     }
 
     // ----- the checks at start-up -----
@@ -4573,52 +5253,106 @@ mod tests {
         wire.into_bytes()
     }
 
+    /// The six settings as a server has them that is set up as the
+    /// reference stack sets its own up, but for `changed`.
+    fn settings_but_for(
+        changed: &[(&'static str, &'static str)],
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut settings = WRITES_NOTHING.to_vec();
+        for (name, value) in changed {
+            let setting = settings.iter_mut().find(|(known, _)| known == name);
+            setting.expect("one of the six settings").1 = value;
+        }
+        settings
+    }
+
     #[test]
     fn the_reply_to_config_get_says_whether_a_restart_could_bring_a_secret_back() {
         use Persistence::{CanRestore, Sound, Unknown};
-        let told = |save, appendonly, appendfsync| {
+        let told = |changed: &[(&'static str, &'static str)]| {
+            let mut pairs = settings_but_for(changed);
             // In the order that a server has them, which is not the order
             // they were asked for in.
-            let pairs = [
-                ("appendfsync", appendfsync),
-                ("appendonly", appendonly),
-                ("save", save),
-            ];
+            pairs.reverse();
             persistence(reply(&settings_reply(&pairs)))
         };
-        let cases = [
+        let log = ("appendonly", "yes");
+        let synced = ("appendfsync", "always");
+        let cases: [(&[(&str, &str)], Persistence); 22] = [
             // Nothing is written to disk.
-            ("", "no", "everysec", Sound),
-            ("", "no", "always", Sound),
-            ("", "no", "no", Sound),
+            (&[], Sound),
+            (&[synced], Sound),
+            (&[("appendfsync", "no")], Sound),
             // A log that is synced before the server answers.
-            ("", "yes", "always", Sound),
+            (&[log, synced], Sound),
             // A log that is synced later than that, or by nobody.
-            ("", "yes", "everysec", CanRestore),
-            ("", "yes", "no", CanRestore),
+            (&[log], CanRestore),
+            (&[log, ("appendfsync", "no")], CanRestore),
+            // A log that is synced with every command, but for the time in
+            // which it is rewritten. Without a log, that says nothing.
+            (
+                &[log, synced, ("no-appendfsync-on-rewrite", "yes")],
+                CanRestore,
+            ),
+            (&[("no-appendfsync-on-rewrite", "yes")], Sound),
             // Snapshots, whatever else there is.
-            ("3600 1 300 100 60 10000", "no", "everysec", CanRestore),
-            ("900 1", "yes", "always", CanRestore),
+            (&[("save", "3600 1 300 100 60 10000")], CanRestore),
+            (&[("save", "900 1"), log, synced], CanRestore),
+            // A snapshot when the server is told to stop, by either signal,
+            // and whatever stands beside the word that says so.
+            (&[("shutdown-on-sigterm", "save")], CanRestore),
+            (&[("shutdown-on-sigint", "save")], CanRestore),
+            (&[("shutdown-on-sigterm", "save now")], CanRestore),
+            (&[("shutdown-on-sigint", "force save")], CanRestore),
+            (&[log, synced, ("shutdown-on-sigterm", "save")], CanRestore),
+            // The words that say no such thing: the one that says the
+            // opposite, though the word is in it, and those that are about
+            // something else, one of a later server among them.
+            (&[("shutdown-on-sigterm", "nosave")], Sound),
+            (&[("shutdown-on-sigint", "nosave now force")], Sound),
+            (
+                &[
+                    ("shutdown-on-sigterm", "now"),
+                    ("shutdown-on-sigint", "force"),
+                ],
+                Sound,
+            ),
+            (&[("shutdown-on-sigterm", "safe failover")], Sound),
+            (&[("shutdown-on-sigint", "")], Sound),
             // Values that nobody has heard of count as the worse case.
-            ("", "maybe", "everysec", CanRestore),
-            ("", "YES", "ALWAYS", CanRestore),
+            (&[("appendonly", "maybe")], CanRestore),
+            (
+                &[log, synced, ("no-appendfsync-on-rewrite", "NO")],
+                CanRestore,
+            ),
         ];
-        for (save, appendonly, appendfsync, expected) in cases {
+        for (changed, expected) in cases {
+            assert_eq!(told(changed), Ok(expected), "{changed:?}");
+        }
+        assert_eq!(
+            told(&[("appendonly", "YES"), ("appendfsync", "ALWAYS")]),
+            Ok(CanRestore)
+        );
+
+        // A setting that the reply does not name is not known, whichever of
+        // the six it is, and neither is one that it names in another shape.
+        for missing in 0..WRITES_NOTHING.len() {
+            let mut pairs = WRITES_NOTHING.to_vec();
+            let (name, _) = pairs.remove(missing);
             assert_eq!(
-                told(save, appendonly, appendfsync),
-                Ok(expected),
-                "{save:?} {appendonly} {appendfsync}"
+                persistence(reply(&settings_reply(&pairs))),
+                Ok(Unknown),
+                "{name}"
             );
         }
-
-        // A setting that the reply does not name is not known, and neither
-        // is one that it names in another shape.
-        let partly = [("save", ""), ("appendonly", "no")];
-        assert_eq!(persistence(reply(&settings_reply(&partly))), Ok(Unknown));
+        // What a server answered that was asked for three of them.
+        let three = &WRITES_NOTHING[..3];
+        assert_eq!(persistence(reply(&settings_reply(three))), Ok(Unknown));
         assert_eq!(persistence(reply(b"*0\r\n")), Ok(Unknown));
-        let odd = b"*6\r\n$4\r\nsave\r\n:0\r\n$10\r\nappendonly\r\n$2\r\nno\r\n\
-                    $11\r\nappendfsync\r\n$6\r\nalways\r\n";
-        assert_eq!(persistence(reply(odd)), Ok(Unknown));
+        let mut odd = b"*12\r\n$4\r\nsave\r\n:0\r\n".to_vec();
+        let others = settings_reply(&WRITES_NOTHING[1..]);
+        odd.extend_from_slice(others.strip_prefix(b"*10\r\n").unwrap());
+        assert_eq!(persistence(reply(&odd)), Ok(Unknown));
         // Every error reply is no answer and nothing worse: the ACL's
         // refusal, which fails any other command for good, among them.
         for refused in [
@@ -4631,6 +5365,77 @@ mod tests {
         for other in [&b"+OK\r\n"[..], b":0\r\n", b"$4\r\nsave\r\n", b"$-1\r\n"] {
             assert_eq!(persistence(reply(other)), Err(PROTOCOL), "{other:?}");
         }
+    }
+
+    /// The question for those settings, word for word as it goes to the
+    /// server: one command for all six.
+    #[test]
+    fn the_settings_of_a_servers_persistence_are_asked_for_in_one_command() {
+        let asked = [
+            "CONFIG",
+            "GET",
+            "save",
+            "appendonly",
+            "appendfsync",
+            "no-appendfsync-on-rewrite",
+            "shutdown-on-sigterm",
+            "shutdown-on-sigint",
+        ];
+        let mut wire = format!("*{}\r\n", asked.len()).into_bytes();
+        for word in asked {
+            wire.extend_from_slice(format!("${}\r\n{word}\r\n", word.len()).as_bytes());
+        }
+        assert_eq!(config_get().get_packed_command(), wire);
+    }
+
+    /// A server says of itself who it is in one line of many, and names
+    /// nobody where it has no such line. An error reply names nobody
+    /// either, and is no failure: not the refusal of the ACL, which fails
+    /// any command of a request for good.
+    #[test]
+    fn the_reply_to_info_server_is_read_for_the_run_id_and_for_nothing_else() {
+        let info = |lines: &str| {
+            let wire = format!("${}\r\n{lines}\r\n", lines.len());
+            run_id(reply(wire.as_bytes()))
+        };
+        let named = |id: &str| Ok(Some(id.as_bytes().to_vec()));
+        assert_eq!(run_id(reply(&info_server(FIRST_RUN))), named(FIRST_RUN));
+        assert_eq!(run_id(reply(&info_server(SECOND_RUN))), named(SECOND_RUN));
+        // Lines that end as Unix ends them are read as well.
+        assert_eq!(info("tcp_port:6379\nrun_id:abc\n"), named("abc"));
+        for nobody in [
+            "# Server\r\nredis_version:7.2.4\r\ntcp_port:6379\r\n",
+            "run_id:\r\n",
+            "run_id: \r\n",
+            "run_id_human:another\r\nmaster_run_id:abc\r\n",
+            "",
+        ] {
+            assert_eq!(info(nobody), Ok(None), "{nobody:?}");
+        }
+        for refused in [
+            &b"-NOPERM User the-user has no permissions to run the 'info' command\r\n"[..],
+            b"-LOADING no\r\n",
+            b"-ERR unknown section\r\n",
+        ] {
+            assert_eq!(run_id(reply(refused)), Ok(None), "{refused:?}");
+        }
+        for other in [&b"+OK\r\n"[..], b":0\r\n", b"*0\r\n", b"$-1\r\n"] {
+            assert_eq!(run_id(reply(other)), Err(PROTOCOL), "{other:?}");
+        }
+    }
+
+    /// What is remembered for the first time has changed nothing, and from
+    /// then on only what is another thing than the one before it has.
+    #[test]
+    fn only_what_is_another_thing_than_the_one_remembered_is_new() {
+        let mut remembered = None;
+        assert!(!renewed(&mut remembered, "first"));
+        assert_eq!(remembered, Some("first"));
+        assert!(!renewed(&mut remembered, "first"));
+        assert!(renewed(&mut remembered, "second"));
+        assert_eq!(remembered, Some("second"));
+        assert!(!renewed(&mut remembered, "second"));
+        assert!(renewed(&mut remembered, "first"));
     }
 
     /// A refusal ends the start as an error of the settings. Whatever else
@@ -4686,8 +5491,16 @@ mod tests {
         save: &'static str,
         appendonly: &'static str,
         appendfsync: &'static str,
+        /// Its `no-appendfsync-on-rewrite`.
+        rewrite: &'static str,
+        /// Its `shutdown-on-sigterm` and its `shutdown-on-sigint`.
+        on_sigterm: &'static str,
+        on_sigint: &'static str,
         /// The commands that its ACL refuses the user.
         refused: &'static [&'static str],
+        /// The commands that it takes and does not answer. An `INFO` is
+        /// named here with the part that it asks for: `INFO replication`.
+        unanswered: &'static [&'static str],
         /// Whether it is out of memory.
         full: bool,
         /// How many `PING`s it answers by saying that it is loading.
@@ -4705,6 +5518,9 @@ mod tests {
         /// How many logins it answers by saying that it has no place left
         /// for another client, and by closing the connection.
         crowded: usize,
+        /// The run id that it says is its own. None at all is a server
+        /// that names none.
+        run_id: &'static str,
     }
 
     /// As the reference stack sets its server up.
@@ -4714,7 +5530,11 @@ mod tests {
         save: "",
         appendonly: "no",
         appendfsync: "everysec",
+        rewrite: "no",
+        on_sigterm: "default",
+        on_sigint: "default",
         refused: &[],
+        unanswered: &[],
         full: false,
         loading: 0,
         forgets: false,
@@ -4723,13 +5543,19 @@ mod tests {
         role: "master",
         replicas: "0",
         crowded: 0,
+        run_id: FIRST_RUN,
     };
 
     const PASSWORD: &str = "the-password";
 
-    /// What such a server holds, and what it was sent.
-    #[derive(Default)]
+    /// How such a server is set up at the moment, what it holds, and what
+    /// it was sent.
     struct Held {
+        setup: Setup,
+        /// How often it has lost every connection that it had: a
+        /// connection that it took before the last of those times is one
+        /// that it has no more.
+        losses: usize,
         /// The values by their keys, each a counter and a blob.
         items: std::collections::HashMap<Vec<u8>, Vec<u8>>,
         commands: Vec<Vec<String>>,
@@ -4763,20 +5589,36 @@ mod tests {
         async fn new(setup: Setup) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let held = Arc::new(Mutex::new(Held::default()));
+            let held = Arc::new(Mutex::new(Held {
+                setup,
+                losses: 0,
+                items: std::collections::HashMap::new(),
+                commands: Vec::new(),
+                pings: 0,
+                logins: 0,
+            }));
             let serving = tokio::spawn({
                 let held = Arc::clone(&held);
                 async move {
                     while let Ok((mut connection, _)) = listener.accept().await {
                         let held = Arc::clone(&held);
+                        let taken_after = held.lock().unwrap().losses;
                         tokio::spawn(async move {
                             let mut unread = Vec::new();
                             let mut chunk = vec![0; 64 * 1024];
                             loop {
                                 while let Some((command, len)) = Scripted::command(&unread) {
                                     unread.drain(..len);
-                                    let answer =
-                                        Self::answer(setup, &mut held.lock().unwrap(), &command);
+                                    let answer = {
+                                        let mut held = held.lock().unwrap();
+                                        // What is sent on a connection
+                                        // that the server has no more
+                                        // finds it closed.
+                                        if held.losses != taken_after {
+                                            return;
+                                        }
+                                        Self::answer(&mut held, &command)
+                                    };
                                     // A client that there is no place for
                                     // is told so, and then hung up on.
                                     let hang_up = answer == NO_PLACE;
@@ -4800,13 +5642,43 @@ mod tests {
             }
         }
 
-        fn answer(setup: Setup, held: &mut Held, command: &[Vec<u8>]) -> Vec<u8> {
+        /// Starts the server anew, set up as `setup`: it holds nothing any
+        /// more, and has none of the connections that it had.
+        fn restart(&self, setup: Setup) {
+            let mut held = self.held.lock().unwrap();
+            held.setup = setup;
+            held.losses += 1;
+            held.items.clear();
+        }
+
+        /// Loses every connection that the server has, as a network does
+        /// that fails for a moment. The server is as it was.
+        fn lose_its_connections(&self) {
+            self.held.lock().unwrap().losses += 1;
+        }
+
+        /// Sets the server up as `setup` while it runs, as its
+        /// administrator can: its connections stay, and so does what it
+        /// holds.
+        fn set_up(&self, setup: Setup) {
+            self.held.lock().unwrap().setup = setup;
+        }
+
+        fn answer(held: &mut Held, command: &[Vec<u8>]) -> Vec<u8> {
+            let setup = held.setup;
             let words: Vec<String> = command
                 .iter()
                 .map(|word| String::from_utf8_lossy(word).into_owned())
                 .collect();
             let name = words[0].to_ascii_uppercase();
+            let asked = match name.as_str() {
+                "INFO" => words.join(" "),
+                _ => name.clone(),
+            };
             held.commands.push(words);
+            if setup.unanswered.contains(&asked.as_str()) {
+                return Vec::new();
+            }
             if setup.refused.contains(&name.as_str()) {
                 let name = name.to_ascii_lowercase();
                 let refusal = format!(
@@ -4841,6 +5713,10 @@ mod tests {
                     )
                     .as_bytes(),
                 ),
+                "INFO" if command[1] == b"server" && setup.run_id.is_empty() => {
+                    bulk(b"# Server\r\nredis_version:7.2.4\r\ntcp_port:6379\r\n")
+                }
+                "INFO" if command[1] == b"server" => info_server(setup.run_id),
                 "INFO" => bulk(
                     format!(
                         "# Memory\r\nused_memory:1000000\r\nmaxmemory:{}\r\n\
@@ -4849,11 +5725,21 @@ mod tests {
                     )
                     .as_bytes(),
                 ),
-                "CONFIG" => settings_reply(&[
-                    ("appendfsync", setup.appendfsync),
-                    ("appendonly", setup.appendonly),
-                    ("save", setup.save),
-                ]),
+                // Each setting that it is asked for by name, in the order
+                // of their names, which is not the order of the question.
+                "CONFIG" => {
+                    let mut settings = vec![
+                        ("save", setup.save),
+                        ("appendonly", setup.appendonly),
+                        ("appendfsync", setup.appendfsync),
+                        ("no-appendfsync-on-rewrite", setup.rewrite),
+                        ("shutdown-on-sigterm", setup.on_sigterm),
+                        ("shutdown-on-sigint", setup.on_sigint),
+                    ];
+                    settings.retain(|(name, _)| command[2..].contains(&name.as_bytes().to_vec()));
+                    settings.sort_unstable();
+                    settings_reply(&settings)
+                }
                 "SET" if setup.full => {
                     b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
                 }
@@ -4909,13 +5795,15 @@ mod tests {
             self.store(PASSWORD).check().await
         }
 
-        /// The names of the commands that have arrived.
+        /// The names of the commands that have arrived. An `INFO` is named
+        /// with the part of what a server says of itself that it asks for.
         fn commands(&self) -> Vec<String> {
             let held = self.held.lock().unwrap();
-            held.commands
-                .iter()
-                .map(|command| command[0].clone())
-                .collect()
+            let name = |command: &Vec<String>| match command[0].as_str() {
+                "INFO" => command.join(" "),
+                _ => command[0].clone(),
+            };
+            held.commands.iter().map(name).collect()
         }
     }
 
@@ -4947,7 +5835,16 @@ mod tests {
                 words(&["EVAL", TAKE, "1", &key]),
                 words(&["SET", &key, &value(1), "NX", "PX", "300000"]),
                 words(&["DEL", &key]),
-                words(&["CONFIG", "GET", "save", "appendonly", "appendfsync"]),
+                words(&[
+                    "CONFIG",
+                    "GET",
+                    "save",
+                    "appendonly",
+                    "appendfsync",
+                    "no-appendfsync-on-rewrite",
+                    "shutdown-on-sigterm",
+                    "shutdown-on-sigint",
+                ]),
                 words(&["INFO", "replication"]),
             ]
         );
@@ -5126,7 +6023,7 @@ mod tests {
                     ..REFERENCE
                 },
                 denied(Step::Limit),
-                &["PING", "INFO"],
+                &["PING", "INFO memory"],
             ),
             (
                 Setup {
@@ -5134,7 +6031,7 @@ mod tests {
                     ..REFERENCE
                 },
                 Unfit::Refused(Refusal::NoLimit),
-                &["PING", "INFO"],
+                &["PING", "INFO memory"],
             ),
             (
                 Setup {
@@ -5142,7 +6039,7 @@ mod tests {
                     ..REFERENCE
                 },
                 Unfit::Refused(Refusal::Evicts),
-                &["PING", "INFO"],
+                &["PING", "INFO memory"],
             ),
             (
                 Setup {
@@ -5150,7 +6047,7 @@ mod tests {
                     ..REFERENCE
                 },
                 Unfit::Refused(Refusal::Evicts),
-                &["PING", "INFO"],
+                &["PING", "INFO memory"],
             ),
             // Without a limit nothing is ever evicted, and the service is
             // still told the first of the two that it finds.
@@ -5161,7 +6058,7 @@ mod tests {
                     ..REFERENCE
                 },
                 Unfit::Refused(Refusal::NoLimit),
-                &["PING", "INFO"],
+                &["PING", "INFO memory"],
             ),
             (
                 Setup {
@@ -5169,7 +6066,7 @@ mod tests {
                     ..REFERENCE
                 },
                 Unfit::Refused(Refusal::LimitUnknown),
-                &["PING", "INFO"],
+                &["PING", "INFO memory"],
             ),
             (
                 Setup {
@@ -5177,7 +6074,7 @@ mod tests {
                     ..REFERENCE
                 },
                 denied(Step::Put),
-                &["INFO", "SET"],
+                &["INFO memory", "SET"],
             ),
             (
                 Setup {
@@ -5280,13 +6177,59 @@ mod tests {
     #[tokio::test]
     async fn what_an_operator_should_know_of_a_server_is_a_warning_and_no_refusal() {
         use StoreWarning::{Full, PersistenceCanRestore, PersistenceUnknown, Replication};
-        let cases: [(Setup, &[StoreWarning]); 12] = [
+        let cases: [(Setup, &[StoreWarning]); 17] = [
             (
                 Setup {
                     save: "3600 1 300 100 60 10000",
                     ..REFERENCE
                 },
                 &[PersistenceCanRestore],
+            ),
+            // A log that is synced with every command is not synced while
+            // it is rewritten, where the server is set so.
+            (
+                Setup {
+                    appendonly: "yes",
+                    appendfsync: "always",
+                    rewrite: "yes",
+                    ..REFERENCE
+                },
+                &[PersistenceCanRestore],
+            ),
+            // A snapshot when the server is told to stop, by either signal.
+            (
+                Setup {
+                    on_sigterm: "save",
+                    ..REFERENCE
+                },
+                &[PersistenceCanRestore],
+            ),
+            (
+                Setup {
+                    appendonly: "yes",
+                    appendfsync: "always",
+                    on_sigint: "save now",
+                    ..REFERENCE
+                },
+                &[PersistenceCanRestore],
+            ),
+            // And none where it is set to take none then.
+            (
+                Setup {
+                    on_sigterm: "nosave",
+                    on_sigint: "nosave now force",
+                    ..REFERENCE
+                },
+                &[],
+            ),
+            // A server that names no run id is one to start with like any
+            // other: the checks do not ask for it.
+            (
+                Setup {
+                    run_id: "",
+                    ..REFERENCE
+                },
+                &[],
             ),
             (
                 Setup {
@@ -5386,7 +6329,14 @@ mod tests {
             assert_eq!(
                 commands[3..],
                 [
-                    "SET", "EVAL", "EVAL", "EVAL", "SET", "DEL", "CONFIG", "INFO"
+                    "SET",
+                    "EVAL",
+                    "EVAL",
+                    "EVAL",
+                    "SET",
+                    "DEL",
+                    "CONFIG",
+                    "INFO replication"
                 ],
                 "{warnings:?}"
             );
@@ -5450,6 +6400,73 @@ mod tests {
         let running = tokio::time::timeout(Duration::from_millis(300), store.monitor()).await;
         assert!(running.is_err(), "the monitor has ended");
         store.ping().await.unwrap();
+    }
+
+    /// A question of the checks that gets no answer at all is never a
+    /// reason not to start, and it is a warning: of settings that are not
+    /// known, and of a replica, which a server that does not say that it
+    /// stands alone counts as having. What the checks so made of the
+    /// server is also what they hand on to the monitor, which holds the
+    /// server's next answers against it.
+    ///
+    /// Here the server answers again when the monitor asks, and has
+    /// nothing to warn of: that is no news.
+    ///
+    /// This test takes the second that its store has for an answer, once
+    /// for each of the two questions.
+    #[tokio::test]
+    async fn a_question_of_the_checks_that_gets_no_answer_is_a_warning_and_no_failure() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let cases: [(&'static [&'static str], StoreWarning, Persistence, bool); 2] = [
+            (
+                &["CONFIG"],
+                StoreWarning::PersistenceUnknown,
+                Persistence::Unknown,
+                true,
+            ),
+            (
+                &["INFO replication"],
+                StoreWarning::Replication,
+                Persistence::Sound,
+                false,
+            ),
+        ];
+        for (unanswered, warning, persistence, alone) in cases {
+            let server = Server::new(Setup {
+                unanswered,
+                ..REFERENCE
+            })
+            .await;
+            let url = format!("redis://the-user:{PASSWORD}@{}", server.address);
+            let store = RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), LIMIT).unwrap();
+            let started = Instant::now();
+            assert_eq!(store.check().await, Ok(vec![warning]), "{unanswered:?}");
+            // The answer was waited for, for as long as the store waits.
+            assert!(started.elapsed() >= LIMIT, "{unanswered:?}");
+            let handed_on = {
+                let told = store.told();
+                (told.persistence, told.alone)
+            };
+            assert_eq!(handed_on, (Some(persistence), Some(alone)));
+
+            server.set_up(REFERENCE);
+            let log = Log::default();
+            let _capturing =
+                tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+            let mut watch = Watch::default();
+            assert!(store.ping_and_ask(&mut watch).await.is_continue());
+            // Every question of the round was asked, and answered.
+            let round = words(&[
+                "PING",
+                "INFO memory",
+                "INFO server",
+                "CONFIG",
+                "INFO replication",
+            ]);
+            assert!(server.commands().ends_with(&round), "{unanswered:?}");
+            assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+            assert!(store.is_up());
+        }
     }
 
     /// Whether a connection leaves this host is told by the address in the
@@ -5584,6 +6601,693 @@ mod tests {
         let config = Config::load(None, [("ST_REDIS_URL", "redis://0.0.0.0:6379")]).unwrap();
         let unusable = Unfit::Refused(Refusal::Settings(Unusable::Url));
         assert_eq!(Store::open(&config).await.err(), Some(unusable));
+    }
+
+    // ----- what the monitor says of a server that has changed -----
+
+    /// The reasons of the warnings that were logged, in their order.
+    fn warned(log: &Log) -> Vec<String> {
+        let lines = log.lines();
+        let warnings = lines.iter().filter(|line| line["event"] == "store_warning");
+        let reason = |line: &serde_json::Value| {
+            assert_eq!(line["level"], "WARN");
+            // The time, the level, the target, the event and the reason.
+            assert_eq!(line.as_object().unwrap().len(), 5, "{line}");
+            line["reason"].as_str().unwrap().to_owned()
+        };
+        warnings.map(reason).collect()
+    }
+
+    /// A server that was started anew has lost every secret that was
+    /// waiting, unless it keeps them on disk. All that the store sees of it
+    /// is a connection that was lost, as one is lost when a network fails
+    /// for a moment. So the monitor asks the server behind every new
+    /// connection who it is, and says once that it is another one than
+    /// before. The first server that it meets is news to nobody, and
+    /// neither is the same server behind another connection.
+    ///
+    /// What a server calls itself is in no line.
+    #[tokio::test]
+    async fn a_server_that_was_started_anew_is_said_once_behind_its_new_connection() {
+        static RUN: Mutex<&str> = Mutex::new(FIRST_RUN);
+        fn started_anew(command: &[Vec<u8>]) -> Then {
+            match (command[0].as_slice(), command.get(1).map(Vec::as_slice)) {
+                (b"INFO", Some(b"server")) => Then::Reply(info_server(&RUN.lock().unwrap())),
+                // The connection is lost with the next operation, as it is
+                // when a server is started anew.
+                (b"DEL", _) => Then::HangUp,
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(started_anew).await;
+        let store = server.store("the-user:the-password@", "");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let lose_the_connection =
+            async || assert_eq!(store.delete(&fresh_key()).await, Err(CUT_OFF));
+
+        // The first server that the store meets.
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        // The same one behind another connection: nothing but the
+        // connection was lost.
+        lose_the_connection().await;
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+
+        // Started anew.
+        *RUN.lock().unwrap() = SECOND_RUN;
+        lose_the_connection().await;
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(warned(&log), ["server_restarted"]);
+        // Said once: not again by the next ping on that connection, and
+        // not again behind the next connection to that server.
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        lose_the_connection().await;
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(warned(&log), ["server_restarted"]);
+
+        // And said again when it is started once more, whatever it calls
+        // itself then: it is held against the one before it.
+        *RUN.lock().unwrap() = FIRST_RUN;
+        lose_the_connection().await;
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(warned(&log), ["server_restarted", "server_restarted"]);
+
+        // Each time the server was asked behind the question for its
+        // limit, in a command of its own, and before the other questions.
+        let behind_a_new_connection = [
+            "AUTH",
+            "PING",
+            "INFO memory",
+            "INFO server",
+            "CONFIG",
+            "INFO replication",
+        ];
+        assert!(server.names().ends_with(&words(&behind_a_new_connection)));
+        let asked_who = server
+            .names()
+            .into_iter()
+            .filter(|name| name == "INFO server");
+        assert_eq!(asked_who.count(), 5);
+        // Nothing else was said, nothing failed, and neither name is in
+        // the log.
+        let lines = log.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(store.is_up());
+        let text: String = lines.iter().map(serde_json::Value::to_string).collect();
+        assert!(!text.contains(FIRST_RUN) && !text.contains(SECOND_RUN));
+    }
+
+    /// A server that does not say who it is has not said that it is another
+    /// one. A reply without a run id, an error reply, a reply that is none
+    /// to the question and no reply at all leave everything as it was:
+    /// nothing is written, nothing has failed, and the id that was
+    /// remembered is the one that the next answer is held against.
+    ///
+    /// This test takes the two seconds that an answer of the server has.
+    #[tokio::test]
+    async fn a_server_that_does_not_say_who_it_is_is_not_taken_for_another_one() {
+        static SAYS: AtomicUsize = AtomicUsize::new(0);
+        fn reticent(command: &[Vec<u8>]) -> Then {
+            let asked = (command[0].as_slice(), command.get(1).map(Vec::as_slice));
+            match (asked, SAYS.load(Relaxed)) {
+                ((b"DEL", _), _) => Then::HangUp,
+                ((b"INFO", Some(b"server")), 0) => Then::Reply(info_server(FIRST_RUN)),
+                // No line that names it.
+                ((b"INFO", Some(b"server")), 1) => Then::Reply(bulk(
+                    b"# Server\r\nredis_version:7.2.4\r\ntcp_port:6379\r\n",
+                )),
+                // What fails a command of a request for good.
+                ((b"INFO", Some(b"server")), 2) => Then::Say(
+                    b"-NOPERM User the-user has no permissions to run the 'info' command\r\n",
+                ),
+                // What is no reply to the question.
+                ((b"INFO", Some(b"server")), 3) => Then::Say(b"+OK\r\n"),
+                // Nothing at all.
+                ((b"INFO", Some(b"server")), 4) => {
+                    Then::After(Duration::from_secs(3600), b"+OK\r\n")
+                }
+                ((b"INFO", Some(b"server")), _) => Then::Reply(info_server(SECOND_RUN)),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(reticent).await;
+        let store = server.store("the-user:the-password@", "");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let lose_the_connection =
+            async || assert_eq!(store.delete(&fresh_key()).await, Err(CUT_OFF));
+        let nothing_is_said_and_nothing_has_failed = || {
+            assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+            assert!(store.is_up());
+            assert_eq!(*store.health.failed_pings(), 0);
+            assert!(!*store.failed_for_good.borrow());
+        };
+        let rest_of_the_round = words(&["INFO server", "CONFIG", "INFO replication"]);
+
+        // It says who it is.
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        // A reply that names nobody, and a refusal: the monitor goes on to
+        // its other questions.
+        for says in [1, 2] {
+            SAYS.store(says, Relaxed);
+            lose_the_connection().await;
+            assert!(store.ping_and_ask(&mut watch).await.is_continue());
+            assert!(server.names().ends_with(&rest_of_the_round), "{says}");
+            nothing_is_said_and_nothing_has_failed();
+        }
+        // What is no reply to the question, and no reply at all: the
+        // connection is given up, as after any command that ends so, and
+        // nothing more is asked on it.
+        SAYS.store(3, Relaxed);
+        lose_the_connection().await;
+        for says in [3, 4] {
+            SAYS.store(says, Relaxed);
+            let connections = server.connections.load(Relaxed);
+            let started = Instant::now();
+            assert!(store.ping_and_ask(&mut watch).await.is_continue());
+            assert_eq!(server.names().last().unwrap(), "INFO server", "{says}");
+            // The ping had a connection of its own, because the one before
+            // it was given up.
+            assert_eq!(server.connections.load(Relaxed), connections + 1);
+            // No reply at all is waited for as long as the reply to a ping.
+            assert!(says == 3 || started.elapsed() >= PING_TIMEOUT);
+            nothing_is_said_and_nothing_has_failed();
+        }
+
+        // Another server: it is held against the one that said who it was,
+        // which none of the answers in between has taken the place of.
+        SAYS.store(5, Relaxed);
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(warned(&log), ["server_restarted"]);
+        assert_eq!(log.lines().len(), 1);
+    }
+
+    /// A question of the monitor whose turn does not come in all the time
+    /// that an operation waits for one is never sent, and nothing is said
+    /// of that. It is asked behind the next ping: of the server behind this
+    /// connection, not everything has been asked yet.
+    ///
+    /// Here an operation has five seconds. The server takes half a second
+    /// for its answer to the question for the limit and three seconds for
+    /// every delete, and two deletes are asked for while that question is
+    /// on its way. The question behind it, for the server's run id, would
+    /// have its turn after six seconds, and gives up after five.
+    ///
+    /// This test takes the seven seconds of the two deletes and the two
+    /// answers.
+    #[tokio::test]
+    async fn a_question_of_the_monitor_whose_turn_does_not_come_is_asked_behind_the_next_ping() {
+        fn slow(command: &[Vec<u8>]) -> Then {
+            match (command[0].as_slice(), command.get(1).map(Vec::as_slice)) {
+                (b"INFO", Some(b"memory")) => {
+                    Then::After(Duration::from_millis(500), KEEPS_EVERYTHING)
+                }
+                (b"DEL", _) => Then::After(Duration::from_secs(3), b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(slow).await;
+        let store = server.store_with("the-user:the-password@", "", Duration::from_secs(5));
+        let key = fresh_key();
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        // Both deletes ask for their turn while the question for the limit
+        // has the connection: they have it next, one after the other.
+        let deletes = async {
+            until_sent(&server, "INFO memory").await;
+            tokio::join!(store.delete(&key), store.delete(&key))
+        };
+        let (round, deleted) = tokio::join!(store.ping_and_ask(&mut watch), deletes);
+        assert!(round.is_continue());
+        assert_eq!(deleted, (Ok(false), Ok(false)));
+        let so_far = ["AUTH", "PING", "INFO memory", "DEL", "DEL"];
+        assert_eq!(server.names(), so_far);
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        let then = [
+            "PING",
+            "INFO memory",
+            "INFO server",
+            "CONFIG",
+            "INFO replication",
+        ];
+        assert_eq!(server.names(), [&so_far[..], &then[..]].concat());
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+    }
+
+    /// A question of the monitor that the server refuses is answered: the
+    /// server does not say. For the settings of its persistence that is the
+    /// warning that they are not known, as it is at the start, and for its
+    /// replicas the warning that it may have one. It is not the refusal for
+    /// good that it is to a command of a request: the monitor goes on, and
+    /// the store has not failed.
+    #[tokio::test]
+    async fn a_question_of_the_monitor_that_the_server_refuses_fails_nothing() {
+        static REFUSES: AtomicBool = AtomicBool::new(false);
+        fn refuses_to_say(command: &[Vec<u8>]) -> Then {
+            let refuses = REFUSES.load(Relaxed);
+            match (command[0].as_slice(), command.get(1).map(Vec::as_slice)) {
+                (b"DEL", _) => Then::HangUp,
+                (b"INFO", Some(b"memory")) => obliging(command),
+                (b"INFO" | b"CONFIG", _) if refuses => {
+                    Then::Say(b"-NOPERM User the-user has no permissions to run this command\r\n")
+                }
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(refuses_to_say).await;
+        let store = server.store("the-user:the-password@", "");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        // It says everything, and there is nothing to warn of.
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+
+        REFUSES.store(true, Relaxed);
+        assert_eq!(store.delete(&fresh_key()).await, Err(CUT_OFF));
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        // Every question was asked, each refusal notwithstanding.
+        let round = words(&[
+            "AUTH",
+            "PING",
+            "INFO memory",
+            "INFO server",
+            "CONFIG",
+            "INFO replication",
+        ]);
+        assert!(server.names().ends_with(&round));
+        assert_eq!(warned(&log), ["persistence_unknown", "replication"]);
+        assert_eq!(log.lines().len(), 2);
+        assert!(store.is_up());
+        assert!(!*store.failed_for_good.borrow());
+
+        // What it refuses to say again is nothing new.
+        for _ in 0..CHECK_EVERY {
+            assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        }
+        assert!(
+            server
+                .names()
+                .ends_with(&words(&["CONFIG", "INFO replication"]))
+        );
+        assert_eq!(log.lines().len(), 2);
+        // The monitor goes on: nothing can be waited for here but the end
+        // that must not come.
+        let running = tokio::time::timeout(Duration::from_millis(300), store.monitor()).await;
+        assert!(running.is_err(), "the monitor has ended");
+    }
+
+    /// The one way in which a question of the monitor ends it is no doing
+    /// of the question: it needs a connection, and the server refuses the
+    /// login of that connection for good, as it would refuse it to whoever
+    /// came next. The monitor says so, because nobody else can.
+    ///
+    /// Here the server takes a second for its answer to the question for
+    /// the limit, and a take is asked for meanwhile. The server hangs up on
+    /// the take, and from then on it refuses the user.
+    #[tokio::test]
+    async fn a_question_of_the_monitor_whose_connection_is_refused_for_good_ends_it() {
+        static REFUSES: AtomicBool = AtomicBool::new(false);
+        fn turns_the_user_away(command: &[Vec<u8>]) -> Then {
+            match (command[0].as_slice(), command.get(1).map(Vec::as_slice)) {
+                (b"AUTH", _) if REFUSES.load(Relaxed) => {
+                    Then::Say(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+                }
+                (b"INFO", Some(b"memory")) => Then::After(Duration::from_secs(1), KEEPS_EVERYTHING),
+                (b"EVAL", _) => Then::HangUp,
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(turns_the_user_away).await;
+        let store = server.store("the-user:the-password@", "");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let taking = async {
+            until_sent(&server, "INFO memory").await;
+            REFUSES.store(true, Relaxed);
+            store.take(&fresh_key(), always).await.err()
+        };
+        let (round, taken) = tokio::join!(store.ping_and_ask(&mut watch), taking);
+        assert_eq!(taken, Some(CUT_OFF));
+        assert!(round.is_break());
+        // The login of the connection that the question needed, and no
+        // question behind it.
+        assert_eq!(
+            server.names(),
+            ["AUTH", "PING", "INFO memory", "EVAL", "AUTH"]
+        );
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "store_error");
+        assert_eq!(lines[0]["op"], "check");
+        assert_eq!(lines[0]["kind"], "auth");
+        tokio::time::timeout(PATIENCE, store.monitor())
+            .await
+            .expect("the monitor of a store that failed for good should return");
+    }
+
+    /// What the checks at the start found of the server's persistence and
+    /// of its replicas is what the monitor holds the server's next answers
+    /// against, and each answer after that is held against the one before
+    /// it. A warning that an answer gives and the one before it did not
+    /// give is written, once: settings can be changed and a replica
+    /// attached while a server runs, and nothing on the connection says so.
+    /// The server is asked once a minute, which is behind every twelfth
+    /// ping.
+    ///
+    /// The pings of the monitor are five seconds apart. Here they are sent
+    /// one after the other, without the wait in between.
+    #[tokio::test]
+    async fn what_a_server_has_come_to_be_since_it_was_last_asked_is_said_once() {
+        let server = Server::new(REFERENCE).await;
+        let store = server.store(PASSWORD);
+        assert_eq!(store.check().await, Ok(Vec::new()));
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let questions = || {
+            let commands = server.commands();
+            commands.iter().filter(|name| *name == "CONFIG").count()
+        };
+        let mut ping = async || assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        // The first ping of the monitor finds the connection of the checks,
+        // and asks what the checks asked: the answers are the same.
+        ping().await;
+        assert_eq!(questions(), 2);
+
+        // The server is given a rule for snapshots while it runs. Nobody
+        // asks before the minute is over.
+        let snapshots = Setup {
+            save: "900 1",
+            ..REFERENCE
+        };
+        server.set_up(snapshots);
+        for _ in 1..CHECK_EVERY {
+            ping().await;
+        }
+        assert_eq!(questions(), 2);
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+        ping().await;
+        assert_eq!(questions(), 3);
+        assert_eq!(warned(&log), ["persistence_can_restore"]);
+        // Said once: a minute later the answer is the same.
+        for _ in 0..CHECK_EVERY {
+            ping().await;
+        }
+        assert_eq!(questions(), 4);
+        assert_eq!(warned(&log), ["persistence_can_restore"]);
+
+        // What was asked for, word for word as at the start, and the
+        // replicas behind it.
+        let commands = server.held.lock().unwrap().commands.clone();
+        let asked: Vec<&Vec<String>> = commands.iter().rev().take(2).collect();
+        assert_eq!(*asked[0], words(&["INFO", "replication"]));
+        assert_eq!(asked[1][..3], words(&["CONFIG", "GET", "save"]));
+        assert_eq!(asked[1].len(), 8);
+
+        // What the server is set up as from one minute to the next, and
+        // what is new in each.
+        let mut expected = vec!["persistence_can_restore"];
+        let steps: [(Setup, &[&str]); 6] = [
+            // A replica is attached, and the snapshots stay as they are.
+            (
+                Setup {
+                    replicas: "1",
+                    ..snapshots
+                },
+                &["replication"],
+            ),
+            // Put right again: there is nothing to say.
+            (REFERENCE, &[]),
+            // Wrong again, in another way: said again.
+            (
+                Setup {
+                    appendonly: "yes",
+                    ..REFERENCE
+                },
+                &["persistence_can_restore"],
+            ),
+            // Another reason for the same warning is no other warning.
+            (
+                Setup {
+                    on_sigterm: "save",
+                    ..REFERENCE
+                },
+                &[],
+            ),
+            // The user may no longer ask, and the server is a replica now.
+            (
+                Setup {
+                    refused: &["CONFIG"],
+                    role: "slave",
+                    ..REFERENCE
+                },
+                &["persistence_unknown", "replication"],
+            ),
+            // It may ask again, and what the server answers is no better.
+            (
+                Setup {
+                    save: "60 1",
+                    role: "slave",
+                    ..REFERENCE
+                },
+                &["persistence_can_restore"],
+            ),
+        ];
+        for (setup, new) in steps {
+            server.set_up(setup);
+            for _ in 0..CHECK_EVERY {
+                ping().await;
+            }
+            expected.extend(new);
+            assert_eq!(warned(&log), expected);
+        }
+        // Nothing else was said, and nothing of it was a failure.
+        assert_eq!(log.lines().len(), expected.len());
+        assert!(store.is_up());
+        assert!(!*store.failed_for_good.borrow());
+        // One connection all along: none of this was said on it.
+        let logins = server
+            .commands()
+            .iter()
+            .filter(|name| *name == "AUTH")
+            .count();
+        assert_eq!(logins, 1);
+    }
+
+    /// What the checks at the start found is what the monitor's first
+    /// answers are held against. A server that is given a rule for
+    /// snapshots and a replica between its checks and the monitor's first
+    /// ping is said then, and is not taken for a server that has always
+    /// been so.
+    #[tokio::test]
+    async fn the_first_answers_to_the_monitor_are_held_against_those_to_the_checks() {
+        let server = Server::new(REFERENCE).await;
+        let store = server.store(PASSWORD);
+        assert_eq!(store.check().await, Ok(Vec::new()));
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        server.set_up(Setup {
+            save: "900 1",
+            replicas: "2",
+            ..REFERENCE
+        });
+        let mut watch = Watch::default();
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(warned(&log), ["persistence_can_restore", "replication"]);
+        // Who the server is, it says for the first time: that is no news.
+        assert_eq!(log.lines().len(), 2);
+    }
+
+    /// The server is asked the same behind every new connection, at once
+    /// and not a minute later: it may have come back from a restart set up
+    /// in another way. What the checks at the start have said already, of
+    /// its persistence and of its replicas, is not said again, and a
+    /// warning that the server gave reason for before its restart is not
+    /// said again for another reason.
+    ///
+    /// A ping that finds its connection lost says so, as it always has.
+    #[tokio::test]
+    async fn a_server_that_comes_back_set_up_otherwise_is_said_behind_its_new_connection() {
+        let server = Server::new(Setup {
+            save: "900 1",
+            replicas: "1",
+            ..REFERENCE
+        })
+        .await;
+        let store = server.store(PASSWORD);
+        let found = store.check().await;
+        let both = vec![
+            StoreWarning::PersistenceCanRestore,
+            StoreWarning::Replication,
+        ];
+        assert_eq!(found, Ok(both));
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let mut ping = async || assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        // What the monitor wrote, without the pings that found a
+        // connection lost.
+        let said = || {
+            let lines = log.lines();
+            let lost = lines
+                .iter()
+                .filter(|line| line["event"] == "store_error")
+                .inspect(|line| {
+                    assert_eq!(
+                        (&line["op"], &line["kind"]),
+                        (&"ping".into(), &"connection".into())
+                    )
+                })
+                .count();
+            assert_eq!(lines.len(), lost + warned(&log).len(), "{lines:?}");
+            warned(&log)
+        };
+
+        // The first ping asks what the checks asked, and is told the same,
+        // of the snapshots and of the replica: the checks have said both.
+        ping().await;
+        assert_eq!(said(), [] as [&str; 0]);
+        // The connection is lost and nothing else: the same server says
+        // the same behind the next one.
+        server.lose_its_connections();
+        ping().await;
+        ping().await;
+        assert_eq!(said(), [] as [&str; 0]);
+
+        // Started anew, with a log that is synced once a second in the
+        // place of the snapshots, and with its replica as before.
+        server.restart(Setup {
+            run_id: SECOND_RUN,
+            appendonly: "yes",
+            replicas: "1",
+            ..REFERENCE
+        });
+        ping().await;
+        ping().await;
+        assert_eq!(said(), ["server_restarted"]);
+
+        // Once more, as the reference stack sets its own up: it is another
+        // server again, and there is nothing else to say of it.
+        server.restart(REFERENCE);
+        ping().await;
+        ping().await;
+        assert_eq!(said(), ["server_restarted", "server_restarted"]);
+
+        // And once more, with a replica, and for a user who may not ask
+        // for the settings: both are news of a server that had neither.
+        server.restart(Setup {
+            run_id: SECOND_RUN,
+            refused: &["CONFIG"],
+            replicas: "1",
+            ..REFERENCE
+        });
+        ping().await;
+        ping().await;
+        assert_eq!(
+            said()[2..],
+            ["server_restarted", "persistence_unknown", "replication"]
+        );
+        // Behind each new connection the whole round, and at once.
+        let round = words(&[
+            "AUTH",
+            "PING",
+            "INFO memory",
+            "INFO server",
+            "CONFIG",
+            "INFO replication",
+        ]);
+        assert!(server.commands().ends_with(&round));
+        assert!(store.is_up());
+        assert!(!*store.failed_for_good.borrow());
+    }
+
+    /// A question that got no answer at all changes nothing and writes
+    /// nothing: what the server did not say is not taken for something that
+    /// it said, and what was remembered is what its next answer is held
+    /// against. That holds for the question for its settings and for the
+    /// one for its replicas, which is the last of the round.
+    ///
+    /// Here the server gets a rule for snapshots, or a replica, and stops
+    /// answering the question that would say so. The warning comes when it
+    /// answers again.
+    ///
+    /// This test takes the two seconds that an answer of the server has,
+    /// once for each of the two questions.
+    #[tokio::test]
+    async fn a_question_of_the_monitor_that_gets_no_answer_changes_nothing() {
+        let snapshots = Setup {
+            save: "900 1",
+            ..REFERENCE
+        };
+        let a_replica = Setup {
+            replicas: "1",
+            ..REFERENCE
+        };
+        let cases: [(Setup, &'static [&'static str], &str); 2] = [
+            (snapshots, &["CONFIG"], "persistence_can_restore"),
+            (a_replica, &["INFO replication"], "replication"),
+        ];
+        for (changed, unanswered, warning) in cases {
+            let question = unanswered[0];
+            let server = Server::new(REFERENCE).await;
+            let store = server.store(PASSWORD);
+            assert_eq!(store.check().await, Ok(Vec::new()));
+            let log = Log::default();
+            let _capturing =
+                tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+            let mut watch = Watch::default();
+            let mut ping = async || assert!(store.ping_and_ask(&mut watch).await.is_continue());
+            ping().await;
+
+            server.set_up(Setup {
+                unanswered,
+                ..changed
+            });
+            let started = Instant::now();
+            for _ in 0..CHECK_EVERY {
+                ping().await;
+            }
+            assert!(started.elapsed() >= PING_TIMEOUT, "{question}");
+            // Nothing was said, nothing is counted as a failure, nothing
+            // was asked behind the question that got no answer, and what
+            // the checks found is still what is remembered.
+            assert_eq!(log.lines(), Vec::<serde_json::Value>::new(), "{question}");
+            assert_eq!(server.commands().last().unwrap(), question);
+            assert!(store.is_up());
+            assert_eq!(*store.health.failed_pings(), 0);
+            assert!(store.told().persistence == Some(Persistence::Sound));
+            assert!(store.told().alone == Some(true));
+
+            // The connection that owed the answer was given up, so the
+            // next ping has a new one, and behind a new connection the
+            // server is asked everything. Now it answers.
+            server.set_up(changed);
+            ping().await;
+            assert_eq!(warned(&log), [warning]);
+            assert_eq!(log.lines().len(), 1);
+            let logins = server
+                .commands()
+                .iter()
+                .filter(|name| *name == "AUTH")
+                .count();
+            assert_eq!(logins, 2, "{question}");
+        }
     }
 
     // ----- the settings -----

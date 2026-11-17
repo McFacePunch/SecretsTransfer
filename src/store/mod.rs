@@ -39,6 +39,12 @@
 //!   take itself, and a connection that has to be made first is a part of
 //!   that wait. So an operation takes up to twice the time that it is
 //!   given, and one whose turn does not come in time was never sent.
+//! - Whoever asked for a put or a take may have gone by the time its turn
+//!   comes. So the Redis backend asks, at that moment, whether anybody
+//!   still waits for the result, and sends nothing for an operation that
+//!   nobody waits for ([`StoreError::Abandoned`]): a take that is sent then
+//!   uses up a read which nobody is handed. The memory backend makes
+//!   nothing wait, and asks nobody.
 //! - The memory backend counts a lifetime itself, on two clocks, and a
 //!   clock that is set back does not let an item live longer (see
 //!   [`Store::put`]). The Redis backend hands the lifetime to its server,
@@ -55,6 +61,9 @@
 //!   and says in the log when it is lost and when it is back. It also asks
 //!   the server again, while the service runs, whether it still has a limit
 //!   and evicts nothing, and ends the service with a server that does not.
+//!   And it says in the log when the server was started anew, and when the
+//!   settings of the server have come to be such that a secret which was
+//!   read could come back.
 //! - A memory store is there as soon as it is made. A server has to pass
 //!   the checks of [`Store::open`] first: a service does not start with one
 //!   that could drop a secret, or that it is not allowed to use as a store.
@@ -104,6 +113,11 @@ pub enum Store {
 pub enum Failure {
     /// With this error.
     Error(StoreError),
+    /// With this error where whoever asked for a put or a take still waits
+    /// for its result. Where nobody does, as an operation that was not
+    /// sent for that reason ([`StoreError::Abandoned`]): what a store does
+    /// whose operations wait for their turn.
+    IfAwaited(StoreError),
     /// Not at all: only the caller's timeout ends the wait.
     Hang,
     /// In a panic.
@@ -114,7 +128,7 @@ pub enum Failure {
 impl Failure {
     async fn end<T>(self) -> Result<T, StoreError> {
         match self {
-            Failure::Error(error) => Err(error),
+            Failure::Error(error) | Failure::IfAwaited(error) => Err(error),
             Failure::Hang => std::future::pending().await,
             Failure::Panic => panic!("the store was told to panic"),
         }
@@ -136,15 +150,19 @@ pub struct Failing {
 #[cfg(test)]
 impl Failing {
     /// A put, a take or a delete: counted, and then ended as chosen.
-    async fn call<T>(&self) -> Result<T, StoreError> {
+    /// `awaited` is asked only where the choice depends on it.
+    async fn call<T>(&self, awaited: impl FnOnce() -> bool) -> Result<T, StoreError> {
         self.calls.fetch_add(1, Relaxed);
+        if matches!(self.failure, Failure::IfAwaited(_)) && !awaited() {
+            return Err(StoreError::Abandoned);
+        }
         self.failure.end().await
     }
 
     /// A put: its buffer is kept, and then it is a call like any other.
-    async fn put(&self, blob: Bytes) -> Result<(), StoreError> {
+    async fn put(&self, blob: Bytes, awaited: impl FnOnce() -> bool) -> Result<(), StoreError> {
         *self.last_put.lock().unwrap() = Some(blob);
-        self.call().await
+        self.call(awaited).await
     }
 }
 
@@ -199,8 +217,9 @@ pub struct Taken {
     pub expires_in: Duration,
 }
 
-/// Why a store operation failed. It holds enums only, so there is no text
-/// that could repeat a key, a blob or a dependency's error message.
+/// Why a store operation did not do what was asked of it. It holds enums
+/// only, so there is no text that could repeat a key, a blob or a
+/// dependency's error message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The item does not fit, and nothing live is ever evicted to make room.
@@ -223,6 +242,13 @@ pub enum StoreError {
     /// returns), and the checks of the process that is started in its place
     /// say what is wrong.
     Fatal(StoreErrorKind),
+    /// This put or take was not sent to the store, because nobody waited
+    /// for its result any more when its turn came. Nothing has failed:
+    /// nothing was carried out, no read was used, and the store is as it
+    /// was. Whoever asked has gone, so there is nobody to tell, and nothing
+    /// for the log beyond the line of the request that was given up. Only
+    /// a store whose operations wait for their turn has this to say.
+    Abandoned,
 }
 
 impl Store {
@@ -271,19 +297,26 @@ impl Store {
     /// The Redis backend has the server count the lifetime, in whole
     /// milliseconds and rounded up. It copies `blob` into the command that
     /// it sends, and lets go of the buffer before that goes out.
+    ///
+    /// `awaited` says, when it is asked, whether whoever asked for this put
+    /// still waits for its result. A caller that waits here itself says
+    /// yes. One that works for somebody else, as the task of a request
+    /// does, says what is true of that somebody at the moment it is asked:
+    /// see [`Store::take`] for what a backend does with the answer.
     pub async fn put(
         &self,
         key: &StoreKey,
         blob: Bytes,
         reads: Reads,
         ttl: Duration,
+        awaited: impl FnOnce() -> bool,
     ) -> Result<(), StoreError> {
         let ttl = ttl.max(MIN_TTL);
         match self {
             Store::Memory(store) => store.put(key, blob, reads, ttl),
-            Store::Redis(store) => store.put(key, blob, reads, ttl).await,
+            Store::Redis(store) => store.put(key, blob, reads, ttl, awaited).await,
             #[cfg(test)]
-            Store::Failing(failing) => failing.put(blob).await,
+            Store::Failing(failing) => failing.put(blob, awaited).await,
         }
     }
 
@@ -299,22 +332,37 @@ impl Store {
     /// without the counter in its first byte: the blob is not copied, and
     /// lies in the buffer of the reply, which is at least that one byte
     /// longer.
-    pub async fn take(&self, key: &StoreKey) -> Result<Option<Taken>, StoreError> {
+    ///
+    /// `awaited` says, when it is asked, whether whoever asked for this
+    /// take still waits for its result. The Redis backend asks once, when
+    /// the turn of the take has come, immediately before its command is
+    /// sent. A take that nobody waits for is then not sent, and ends with
+    /// [`StoreError::Abandoned`]: sent, it would use up a read and hand the
+    /// blob to nobody. Once the command is sent, nobody is asked again: the
+    /// take goes to its end, and what it did is the caller's to put on
+    /// record. The memory backend answers on the spot and never asks.
+    pub async fn take(
+        &self,
+        key: &StoreKey,
+        awaited: impl FnOnce() -> bool,
+    ) -> Result<Option<Taken>, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.take(key)),
-            Store::Redis(store) => store.take(key).await,
+            Store::Redis(store) => store.take(key, awaited).await,
             #[cfg(test)]
-            Store::Failing(failing) => failing.call().await,
+            Store::Failing(failing) => failing.call(awaited).await,
         }
     }
 
-    /// Destroys the item. `true` only if a live item was removed by this call.
+    /// Destroys the item. `true` only if a live item was removed by this
+    /// call. A delete is sent whoever waits for it: an item that somebody
+    /// wanted gone is to be gone.
     pub async fn delete(&self, key: &StoreKey) -> Result<bool, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.delete(key)),
             Store::Redis(store) => store.delete(key).await,
             #[cfg(test)]
-            Store::Failing(failing) => failing.call().await,
+            Store::Failing(failing) => failing.call(|| true).await,
         }
     }
 

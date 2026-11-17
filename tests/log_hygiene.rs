@@ -8,42 +8,52 @@
 //! that names a secret.
 //!
 //! The service runs here as it does in production: the accept loop of
-//! `server::serve` over the router of `app::router`, on a loopback socket,
-//! spoken to in raw HTTP/1.1. Its log goes through the production formatter
-//! into a buffer. The subscriber is installed for the whole process and
-//! admits every target down to TRACE, which is more than production lets
-//! through: a line of a dependency would show up here as well.
+//! `server::serve_with_client_cap` over the router of `app::router`, on a
+//! loopback socket, spoken to in raw HTTP/1.1, with every client held to its
+//! share of the listener's connections. Its log goes through the production
+//! formatter into a buffer. The subscriber is installed for the whole
+//! process and admits every target down to TRACE, which is more than
+//! production lets through: a line of a dependency would show up here as
+//! well.
 //!
 //! The test puts a canary, a marker that occurs nowhere else, into every
 //! place of a request that a client controls, and into the settings. It then
 //! drives every route, and every refusal that a client can cause over a
-//! socket without waiting for a deadline. At the end the service runs with a
-//! certificate of its own, and what must stay out of the log then is the two
-//! files: where they are, what is in them, and what is in the damaged ones
-//! that the reloader is made to find. The log is held to three rules:
+//! socket without waiting for a deadline, and it holds connections that
+//! make no request until the listener lets go of them. At the end the
+//! service runs with a certificate of its own, and what must stay out of the
+//! log then is the two files: where they are, what is in them, and what is
+//! in the damaged ones that the reloader is made to find. The log is held to
+//! three rules:
 //!
 //! - every event that those requests must cause was logged, so the test
 //!   cannot pass because nothing was written;
 //! - every line is one flat JSON object with allow-listed field names;
 //! - no canary and no id of a stored secret is in any line: not as it is,
 //!   not in another letter case, not as hex, not as the decimal numbers of
-//!   its bytes, not as base64 in either alphabet at any alignment, not
+//!   its bytes, not as the one whole number that the bytes of an id are,
+//!   not as base64 in either alphabet at any alignment, not
 //!   percent-encoded, not broken up by punctuation, and not cut down to a
 //!   piece of it.
 //!
+//! The log is not all that a service gives out. Whoever can reach the
+//! listener of its metrics reads what it has counted, and that listener
+//! asks for no login. So the metrics of the run are held to the third rule
+//! as well, as they are rendered when all of it is over.
+//!
 //! A second run has a Redis or Valkey server for its store, the one that
-//! `TEST_REDIS_URL` names, and holds its log to the same three rules. What
-//! must stay out of it there is the URL of the server: the user name and the
-//! password above all, of the server as it is and of a login that the server
-//! refuses. That run has a process of its own, so that everything which the
-//! process writes to its standard error can be held to the third rule as
-//! well. Without the variable the run says in one line that it was skipped,
-//! and where `CI` is set that is a failure.
+//! `TEST_REDIS_URL` names, and holds its log and its metrics to the same
+//! rules. What must stay out of them there is the URL of the server: the
+//! user name and the password above all, of the server as it is and of a
+//! login that the server refuses. That run has a process of its own, so
+//! that everything which the process writes to its standard error can be
+//! held to the third rule as well. Without the variable the run says in one
+//! line that it was skipped, and where `CI` is set that is a failure.
 
 mod hidden;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write as _},
     net::SocketAddr,
     os::unix::fs::DirBuilderExt as _,
@@ -58,15 +68,15 @@ use std::{
 use aws_lc_rs::digest;
 use hidden::{
     Hidden, PIECE, STANDARD, URL_SAFE, base64, decimal, found_in, hex, pem_body, percent_encoded,
-    squeezed, unhex,
+    squeezed, unhex, whole_number,
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use secrets_transfer::{
     app::{AppState, router},
     assets,
     config::{Config, ConfigError, TlsFiles},
-    server::{Limits, TlsConfig, serve},
-    store::{RedisStore, Store, Unfit, memory::CHUNK_BYTES},
+    server::{ClientCap, Limits, TlsConfig, serve_with_client_cap},
+    store::{MemoryStore, RedisStore, Store, Unfit, memory::CHUNK_BYTES},
     telemetry::{self, LOG_KEYS, StoreWarning},
     tls::{self, Reloader},
 };
@@ -255,6 +265,101 @@ fn the_search_finds_a_hidden_value_in_every_form() {
     assert_eq!(decimal(&[0, 7, 42, 255]), "0742255");
     assert_eq!(squeezed("[De, AD]-%be:ef\n"), "deadbeef");
 
+    // Sixteen bytes are also one whole number to a program that holds them
+    // as that, read from the first byte on or from the last, and a number is
+    // written in decimal: here by the formatter of the language itself.
+    assert_eq!(whole_number([0x01, 0x00, 0xff].iter()), "65791");
+    let number = u128::from_str_radix(&id, 16).unwrap();
+    assert_eq!(
+        found(&line(&number.to_string())),
+        ["the bytes of an id (as one whole number)"]
+    );
+    assert_eq!(
+        found(&line(&number.swap_bytes().to_string())),
+        ["the bytes of an id (as one whole number, its last byte first)"]
+    );
+    // And so are eight. These values and their numbers are written out in
+    // the test of the other search as well (`tests/e2e.mjs`), which has to
+    // find the same, and to call it the same.
+    let sixteen = "fedcba98765432100123456789abcdef";
+    let eight = "8899aabbccddeeff";
+    let numbers = [
+        Hidden {
+            place: "sixteen bytes".to_owned(),
+            bytes: unhex(sixteen),
+        },
+        Hidden {
+            place: "eight bytes".to_owned(),
+            bytes: unhex(eight),
+        },
+    ];
+    let found = |text: &str| found_in(text, &numbers);
+    for (number, form) in [
+        (
+            "338770000845734292516042252062085074415",
+            "sixteen bytes (as one whole number)",
+        ),
+        (
+            "318753391026855559373308068574770420990",
+            "sixteen bytes (as one whole number, its last byte first)",
+        ),
+        ("9843086184167632639", "eight bytes (as one whole number)"),
+        (
+            "18441921395520346504",
+            "eight bytes (as one whole number, its last byte first)",
+        ),
+    ] {
+        assert_eq!(found(&line(number)), [form]);
+        // As a number stands in a line of JSON, and with its digits in
+        // groups of three.
+        assert_eq!(found(&format!(r#"{{"size":{number},"reads":1}}"#)), [form]);
+        let groups = number.as_bytes().chunks(3);
+        let groups: Vec<&str> = groups
+            .map(|group| std::str::from_utf8(group).unwrap())
+            .collect();
+        assert_eq!(found(&line(&groups.join(","))), [form]);
+        // By any twelve of its digits, and not by eleven.
+        assert_eq!(found(&line(&number[..12])), [form]);
+        assert_eq!(found(&line(&number[number.len() - 12..])), [form]);
+        assert_eq!(found(&line(&number[..11])), [] as [&str; 0]);
+    }
+    // Eight bytes are hidden for the number that they are. Their hex has a
+    // piece and is found, and so have the numbers of the single bytes
+    // here; their base64 has none, and is not looked for.
+    assert_eq!(found(&line(eight)), ["eight bytes (in hex)"]);
+    assert_eq!(
+        found(&line(&format!("{:?}", unhex(eight)))),
+        ["eight bytes (as decimal numbers)"]
+    );
+    assert_eq!(
+        found(&line(&base64(&unhex(eight), STANDARD))),
+        [] as [&str; 0]
+    );
+    assert_eq!(found(innocent), [] as [&str; 0]);
+    // Nor is their text, where eight bytes happen to be text: a name of
+    // eight letters is not hidden by this.
+    let letters = [Hidden {
+        place: "eight letters".to_owned(),
+        bytes: b"abcdefgh".to_vec(),
+    }];
+    assert_eq!(found_in(&line("abcdefgh"), &letters), [] as [&str; 0]);
+    assert_eq!(
+        found_in(&line(&hex(b"abcdefgh")), &letters),
+        ["eight letters (in hex)"]
+    );
+    // A number of fewer digits than a piece has is not looked for: such a
+    // number is in any line. Here it is 2164392959, the first byte first.
+    let small = [Hidden {
+        place: "a small number".to_owned(),
+        bytes: unhex("000000000000000000000000810203ff"),
+    }];
+    assert_eq!(whole_number(small[0].bytes.iter()), "2164392959");
+    assert_eq!(found_in(&line("2164392959"), &small), [] as [&str; 0]);
+    assert_eq!(
+        found_in(&line("338968766600981323716796789322147692544"), &small),
+        ["a small number (as one whole number, its last byte first)"]
+    );
+
     // What stands in a URL is percent-encoded there: a password with a
     // character in it that a URL has another use for, above all. It is
     // found as it is, and as a URL spells it, in either case of the hex.
@@ -394,6 +499,46 @@ impl Log {
 }
 
 // ---------------------------------------------------------------------------
+// The metrics
+// ---------------------------------------------------------------------------
+
+/// How many requests the metrics of `exposition` count under `route`,
+/// whatever became of them.
+fn requests_counted(exposition: &str, route: &str) -> u64 {
+    let series = format!("secrets_transfer_requests_total{{route=\"{route}\",");
+    let counts = exposition.lines().filter(|line| line.starts_with(&series));
+    counts
+        .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+        .sum()
+}
+
+/// The metrics of this process as they are rendered now, which is what the
+/// listener of `ST_METRICS_LISTEN` serves, held to the third rule: nothing
+/// of `hidden` is in them, in any form.
+///
+/// `lines` is the log of the run. The metrics are those of the same run,
+/// so the test cannot pass because nothing was counted: under each route
+/// they count every request that the log has a line of. A failure says
+/// which value was found and in which form, and shows nothing of the
+/// metrics: the run with a server searches them for more, which must not
+/// be printed on the way.
+#[track_caller]
+fn metrics_that_hold_none(lines: &[Line], hidden: &[Hidden]) -> String {
+    let metrics = telemetry::metrics().render();
+    let mut logged: BTreeMap<&str, u64> = BTreeMap::new();
+    for line in lines.iter().filter(|line| event_of(line) == "request") {
+        *logged.entry(line["route"].as_str().unwrap()).or_default() += 1;
+    }
+    assert!(!logged.is_empty());
+    for (route, requests) in logged {
+        assert!(requests_counted(&metrics, route) >= requests, "{route}");
+    }
+    let leaked = found_in(&metrics, hidden);
+    assert!(leaked.is_empty(), "the metrics hold {leaked:?}");
+    metrics
+}
+
+// ---------------------------------------------------------------------------
 // The service and its clients
 // ---------------------------------------------------------------------------
 
@@ -427,14 +572,37 @@ impl Instance {
     /// An instance with these settings and this store.
     async fn serving(config: Config, store: Store, tls: Option<TlsConfig>) -> Self {
         let limits = Limits::from_config(&config);
+        Self::serving_within(config, store, tls, limits).await
+    }
+
+    /// The same, with `limits` in the place of those that the settings
+    /// make: for the one step that has to see a time limit run out, and
+    /// cannot wait for as long as the service gives a client.
+    async fn serving_within(
+        config: Config,
+        store: Store,
+        tls: Option<TlsConfig>,
+        limits: Limits,
+    ) -> Self {
+        // What the service tells its listener of its clients.
+        let proxies = config.trusted_proxies.clone();
+        let logging = config.client_logging();
         let state = AppState::new(config, store);
+        let clients = ClientCap {
+            proxies,
+            connections: state.connections(),
+            logging,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let app = router(Arc::clone(&state));
-        let served = tokio::spawn(serve(listener, app, tls, limits, async move {
+        let stopped = async move {
             let _ = stopped.await;
-        }));
+        };
+        let served = tokio::spawn(serve_with_client_cap(
+            listener, app, tls, clients, limits, stopped,
+        ));
         Self {
             address,
             state,
@@ -650,7 +818,7 @@ fn blob(secrets: &mut Secrets, place: &str, len: usize) -> Vec<u8> {
 /// Every event that the run below has to cause, and no event besides them
 /// may be logged: a `panic`, a `store_error` or an `accept_error` would
 /// mean that something went wrong on the way.
-const EXPECTED_EVENTS: [&str; 13] = [
+const EXPECTED_EVENTS: [&str; 14] = [
     "startup",
     "config_error",
     "request",
@@ -659,6 +827,7 @@ const EXPECTED_EVENTS: [&str; 13] = [
     "reveal_miss",
     "secret_deleted",
     "rate_limited",
+    "connection_dropped",
     "store_full",
     "store_warning",
     "client_ip_unresolved",
@@ -693,6 +862,7 @@ async fn nothing_a_client_sends_and_no_id_reaches_the_log() {
     what_the_settings_put_into_a_line(&mut secrets);
     an_open_instance(&log, &carrier, &mut secrets).await;
     what_hyper_refuses_itself(&carrier, &mut secrets).await;
+    connections_without_a_request(&log, &carrier, &mut secrets).await;
     rate_limits(&carrier, &mut secrets).await;
     a_full_store(&carrier, &mut secrets).await;
     behind_a_proxy(&log, &carrier, &mut secrets).await;
@@ -750,6 +920,8 @@ async fn nothing_a_client_sends_and_no_id_reaches_the_log() {
     assert!(hidden.len() > 80);
     let leaked = found_in(&text, hidden);
     assert!(leaked.is_empty(), "the log holds {leaked:?}\n{text}");
+    // And none is in what the service has counted of all this.
+    metrics_that_hold_none(&lines, hidden);
 }
 
 /// The settings are the operator's, and some of them are credentials or
@@ -1124,6 +1296,78 @@ async fn what_hyper_refuses_itself(carrier: &Carrier, secrets: &mut Secrets) {
     };
     assert_eq!(counted("malformed"), 4);
     assert_eq!(counted("head_too_large"), 1);
+}
+
+/// Connections that never get as far as a request. A listener lets go of
+/// them, and each has a line in the log for it: one that is turned away
+/// because its client has as many as one client may have, and one whose
+/// request head does not come in time. The line says why and from where,
+/// and nothing of what the client had sent by then.
+async fn connections_without_a_request(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
+    let dropped = |log: &Log| log.events("connection_dropped");
+    assert!(dropped(log).is_empty());
+    // Sixteen connections at a time, of which one client may have two.
+    let settings = [("ST_MAX_CONNECTIONS", "16")];
+
+    // Two connections of this host that say nothing, and stay: the service
+    // gives a head ten seconds. The third is closed as soon as it is taken,
+    // without a byte.
+    let instance = Instance::start(&settings).await;
+    let held = [
+        TcpStream::connect(instance.address).await.unwrap(),
+        TcpStream::connect(instance.address).await.unwrap(),
+    ];
+    let mut third = TcpStream::connect(instance.address).await.unwrap();
+    let mut sent = Vec::new();
+    tokio::time::timeout(PATIENCE, third.read_to_end(&mut sent))
+        .await
+        .expect("a client at its cap is turned away")
+        .unwrap();
+    assert_eq!(sent, b"");
+    let turned_away = |log: &Log| dropped(log).len() == 1;
+    log.until("the connection that was turned away", turned_away)
+        .await;
+    drop(held);
+    instance.stop().await;
+
+    // A request that stops in the middle of its head, with a canary in
+    // every place of it that a client fills, and then nothing more. Here a
+    // head has a fifth of a second, so that the run need not wait for the
+    // ten of the service: the connection is cut when that time is over.
+    let config = Config::load(None, settings).unwrap();
+    let limits = Limits {
+        request_head: Duration::from_millis(200),
+        ..Limits::from_config(&config)
+    };
+    let store = Store::Memory(MemoryStore::new(config.memory_max_bytes));
+    let instance = Instance::serving_within(config, store, None, limits).await;
+    let path = secrets.canary("the path of a request whose head does not end");
+    let query = secrets.canary("the query of a request whose head does not end");
+    let name = secrets.canary("the name of a header that is cut off");
+    let mut head = carrier.get(&format!("/{path}?{query}"));
+    // Without the empty line that ends a head, and with the beginning of
+    // one more header.
+    head.truncate(head.len() - 2);
+    head.extend_from_slice(format!("X-{name}: ").as_bytes());
+    let mut halfway = TcpStream::connect(instance.address).await.unwrap();
+    halfway.write_all(&head).await.unwrap();
+    let mut sent = Vec::new();
+    // An error is a connection that the server has reset.
+    let _ = tokio::time::timeout(PATIENCE, halfway.read_to_end(&mut sent))
+        .await
+        .expect("a head that does not end is not waited for without an end");
+    assert_eq!(sent, b"");
+    let cut = |log: &Log| dropped(log).len() == 2;
+    log.until("the connection that was cut", cut).await;
+    instance.stop().await;
+
+    // Each line has the reason and the peer, and no other field.
+    let lines = dropped(log);
+    for (line, reason) in lines.iter().zip(["client_cap", "head_timeout"]) {
+        assert_eq!(line["reason"], reason);
+        assert_eq!(line["peer"], "127.0.0.1");
+        assert_eq!(line.len(), 6, "{line:?}");
+    }
 }
 
 /// One upload an hour and one reveal a minute: the second of each is
@@ -2121,6 +2365,9 @@ async fn with_a_server(server: &Login) {
     let leaked = found_in(&text, &secrets.0);
     assert!(leaked.is_empty(), "the log holds {leaked:?}");
     assert_names_no_server("the log", &text, server);
+    // And none of it is in what the service has counted of all this.
+    let metrics = metrics_that_hold_none(&lines, &secrets.0);
+    assert_names_no_server("the metrics", &metrics, server);
     // What the search is given is what it finds: here in a line as the
     // client library would have written it, had it been allowed to.
     let given_away = format!("redis://{}:{}@valkey:6379", refused.user, refused.password);

@@ -16,10 +16,13 @@
 //! - The tests read the source. Every place this module writes a line must
 //!   be a listed event whose inputs come from a closed list of types, and no
 //!   other module may name the tracing crates or the standard streams
-//!   (`main.rs` prints the command-line output).
+//!   (`main.rs` prints the command-line output). Nor may a module name the
+//!   file system or the starting of processes unless it is one of the few
+//!   that have a use for them, so that nothing is written past the log.
 //!
 //! Metrics are counted in the same functions, so a line that is suppressed or
-//! deliberately not written is still counted.
+//! deliberately not written is still counted. What is published of them is
+//! numbers under fixed names and fixed labels: see [`Metrics::render`].
 
 use std::{
     fmt::{self, Write as _},
@@ -54,10 +57,14 @@ const TARGET: &str = "secrets_transfer";
 /// are counted and reported by `log_suppressed`, so a flood can neither bury
 /// the audit trail nor fill a disk.
 ///
-/// `request`, `reveal_miss` and `rate_limited` share one budget. `store_full`
-/// and `store_error` share another: a client can cause them at request rate,
-/// so they need a bound too, but a flood of requests must not be able to hide
-/// a failing store.
+/// `request`, `reveal_miss`, `rate_limited` and `connection_dropped` share
+/// one budget. `store_full` and `store_error` share another: a client can
+/// cause them at request rate, so they need a bound too, but a flood of
+/// requests must not be able to hide a failing store.
+///
+/// The audit trail is the lines of what was done to a secret, which have no
+/// budget. Each of them says by itself who asked ([`Requester`]), because
+/// the `request` line that says so as well is one that a flood removes.
 pub const LOG_LINES_PER_SECOND: u32 = 100;
 
 const BUDGET_WINDOW: Duration = Duration::from_secs(1);
@@ -103,11 +110,13 @@ pub const LOG_KEYS: &[&str] = &[
     "hsts",
     "memory_ceiling_bytes",
     // config_error (`line` is shared with panic, `reason` with
-    // tls_reload_failed and store_warning)
+    // tls_reload_failed, store_warning and connection_dropped)
     "key",
     "line",
     "reason",
-    // request
+    // request (`request_id` and `client` are shared with secret_created,
+    // secret_revealed, secret_deleted and store_unanswered, and `client`
+    // with rate_limited)
     "request_id",
     "method",
     "route",
@@ -127,6 +136,8 @@ pub const LOG_KEYS: &[&str] = &[
     "delivered",
     // rate_limited
     "limit",
+    // connection_dropped (with `reason`)
+    "peer",
     // store_error, store_unanswered
     "op",
     "kind",
@@ -315,11 +326,14 @@ labelled! {
 }
 
 labelled! {
-    /// What the operator of a service should know of the store that it has
-    /// started with, and that does not keep it from starting: the `reason`
-    /// of `store_warning`. The memory backend always has the first. The
-    /// others are what the checks of a Redis or Valkey server can find when
-    /// the service starts (`store/redis.rs`).
+    /// What the operator of a service should know of its store, and that
+    /// does not keep the service from starting or from going on: the
+    /// `reason` of `store_warning`. The memory backend always has the
+    /// first. The others are what the Redis backend finds on its server
+    /// (`store/redis.rs`). The checks at the start find all of them but the
+    /// last. What watches over the server while the service runs finds the
+    /// last, and those about persistence and replication where the server
+    /// has come to give reason for them since.
     pub enum StoreWarning {
         /// The secrets are kept in this process: every one that is still
         /// waiting is lost when the process ends.
@@ -342,6 +356,11 @@ labelled! {
         /// that takes its place may not have been told yet of a read, and
         /// hands the secret out once more.
         Replication => "replication",
+        /// The server behind a new connection is not the one that was
+        /// asked before: it was started anew, or another one has taken its
+        /// place. A server without persistence has lost every secret that
+        /// was waiting. Never said at the start of the service.
+        ServerRestarted => "server_restarted",
     }
 }
 
@@ -375,7 +394,8 @@ labelled! {
     /// and a connection can end before its request has reached the
     /// application. None of them has a `request` line. So every connection
     /// that ends in a failure is counted, under one of these kinds and
-    /// never by the text of an error.
+    /// never by the text of an error. Three of the kinds are written to the
+    /// log as well: see [`ConnectionFailure::logged_as`].
     pub enum ConnectionFailure {
         /// The TLS handshake failed: the client spoke no TLS or none that
         /// is served here, it did not accept the certificate, or it went
@@ -400,6 +420,52 @@ labelled! {
         /// Anything else: as a rule an I/O error, such as a connection that
         /// was reset while its response was written.
         Other => "other",
+    }
+}
+
+labelled! {
+    /// Why a listener let go of a connection that held one of its places
+    /// and made no use of it: the `reason` of `connection_dropped`.
+    ///
+    /// A listener has a fixed number of places, and these are the four
+    /// ways in which a client is seen to sit on them. The counters say how
+    /// often each happens, and only a line can say from where.
+    pub enum ConnectionDrop {
+        /// The client had as many connections open as one client may have,
+        /// and this one was closed as soon as it was accepted.
+        ClientCap => "client_cap",
+        /// The TLS handshake was not done in the time that it may take.
+        TlsHandshakeTimeout => "tls_handshake_timeout",
+        /// The request head did not arrive in time.
+        HeadTimeout => "head_timeout",
+        /// The connection reached its total deadline and was cut.
+        Deadline => "deadline",
+    }
+}
+
+impl ConnectionFailure {
+    /// The reason under which a connection that ended in this failure is
+    /// written to the log, if it is: `None` for a failure that is counted
+    /// and nothing else.
+    ///
+    /// Written are the three that are a time limit running out, each under
+    /// the word that it is counted under. A connection that ends so has
+    /// held its place for as long as it could. Not written is what anyone
+    /// who passes by does to an open port, and what a network does to a
+    /// connection: a handshake that fails, a request that is no HTTP, a
+    /// client that goes away, a reset. A line for each of those would be
+    /// noise that says nothing about the listener's places.
+    pub const fn logged_as(self) -> Option<ConnectionDrop> {
+        match self {
+            ConnectionFailure::TlsHandshakeTimeout => Some(ConnectionDrop::TlsHandshakeTimeout),
+            ConnectionFailure::HeadTimeout => Some(ConnectionDrop::HeadTimeout),
+            ConnectionFailure::Deadline => Some(ConnectionDrop::Deadline),
+            ConnectionFailure::TlsHandshake
+            | ConnectionFailure::Malformed
+            | ConnectionFailure::HeadTooLarge
+            | ConnectionFailure::Incomplete
+            | ConnectionFailure::Other => None,
+        }
     }
 }
 
@@ -492,6 +558,22 @@ pub struct RequestLog {
     pub client: LoggableClient,
 }
 
+/// Who asked for what a line reports: the request, by the id that its
+/// answer carries in `X-Request-Id` and its `request` line in `request_id`,
+/// and the client of that request, as a log line may name it.
+///
+/// The lines of what was done to a secret carry both. The `request` line
+/// has them too, but that line is under a budget: a burst of refused
+/// requests, from anybody, removes it for every create, reveal and delete
+/// of the same second. The lines of the secrets are never suppressed, so
+/// with these two fields the log always says who created, opened or
+/// destroyed an item.
+#[derive(Clone, Copy, Debug)]
+pub struct Requester {
+    pub request_id: RequestId,
+    pub client: LoggableClient,
+}
+
 /// The effective settings, reduced to values that are safe in a log line:
 /// numbers, flags, socket addresses and fixed words. Paths, the Redis
 /// endpoint, the public origin and the contact text are deliberately absent
@@ -540,7 +622,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Which budget a high-volume line is charged to.
 #[derive(Clone, Copy)]
 enum Volume {
-    /// `request`, `reveal_miss`, `rate_limited`.
+    /// `request`, `reveal_miss`, `rate_limited`, `connection_dropped`.
     Traffic,
     /// `store_full`, `store_error`.
     Store,
@@ -815,7 +897,15 @@ pub fn request(request: &RequestLog) {
 
 /// An item was stored. `delivered` is false when the client had gone before
 /// the id could be returned. `reads` is the stored byte: 255 means unlimited.
-pub fn secret_created(item: ItemTag, size: u64, ttl_secs: u64, reads: Reads, delivered: bool) {
+/// `by` is who asked for it, also when that client has gone.
+pub fn secret_created(
+    item: ItemTag,
+    size: u64,
+    ttl_secs: u64,
+    reads: Reads,
+    delivered: bool,
+    by: Requester,
+) {
     METRICS.secrets_created.fetch_add(1, Relaxed);
     emit!(
         INFO,
@@ -825,14 +915,23 @@ pub fn secret_created(item: ItemTag, size: u64, ttl_secs: u64, reads: Reads, del
         ttl_secs = ttl_secs,
         reads = reads.to_byte(),
         delivered = delivered,
+        request_id = field::display(by.request_id),
+        client = by.client.address().map(field::display),
     );
 }
 
 /// A read was consumed. `remaining` is `None` when that was the last one and
 /// the item is gone; it is logged as the stored byte (0 gone, 255 unlimited).
 /// `delivered` is false when the client had gone before the blob could be
-/// returned: the read is spent either way, and this line is its trace.
-pub fn secret_revealed(item: ItemTag, size: u64, remaining: Option<Reads>, delivered: bool) {
+/// returned: the read is spent either way, and this line is its trace. `by`
+/// is who asked for it, also when that client has gone.
+pub fn secret_revealed(
+    item: ItemTag,
+    size: u64,
+    remaining: Option<Reads>,
+    delivered: bool,
+    by: Requester,
+) {
     METRICS.secrets_revealed.fetch_add(1, Relaxed);
     emit!(
         INFO,
@@ -841,6 +940,8 @@ pub fn secret_revealed(item: ItemTag, size: u64, remaining: Option<Reads>, deliv
         size = size,
         remaining = remaining.map_or(0, Reads::to_byte),
         delivered = delivered,
+        request_id = field::display(by.request_id),
+        client = by.client.address().map(field::display),
     );
 }
 
@@ -853,10 +954,17 @@ pub fn reveal_miss(item: Option<ItemTag>) {
     });
 }
 
-/// An item was destroyed on request. Not called when nothing existed.
-pub fn secret_deleted(item: ItemTag) {
+/// An item was destroyed on request. Not called when nothing existed. `by`
+/// is who asked for it, also when that client has gone.
+pub fn secret_deleted(item: ItemTag, by: Requester) {
     METRICS.secrets_deleted.fetch_add(1, Relaxed);
-    emit!(INFO, "secret_deleted", item = field::display(item));
+    emit!(
+        INFO,
+        "secret_deleted",
+        item = field::display(item),
+        request_id = field::display(by.request_id),
+        client = by.client.address().map(field::display),
+    );
 }
 
 /// A request was refused with 429.
@@ -868,6 +976,28 @@ pub fn rate_limited(limit: Flow, client: LoggableClient) {
             "rate_limited",
             limit = limit.label(),
             client = client.address().map(field::display)
+        );
+    });
+}
+
+/// A listener let go of a connection that held one of its places and made
+/// no use of it: it was turned away at the cap for one client, or cut
+/// because its TLS handshake or its request head did not come in time, or
+/// at its deadline. `peer` is the address at the other end of the
+/// connection: the client's, or that of the proxy in front of this service.
+///
+/// The accept loop calls this where it counts such a connection. The count
+/// says that a listener's places are being held, and this line from where.
+/// A client can cause it at will, so it shares the budget of the `request`
+/// line. Every other way in which a connection fails is counted and not
+/// written: see [`ConnectionFailure::logged_as`].
+pub fn connection_dropped(reason: ConnectionDrop, peer: LoggableClient) {
+    budgeted(Volume::Traffic, || {
+        emit!(
+            INFO,
+            "connection_dropped",
+            reason = reason.label(),
+            peer = peer.address().map(field::display),
         );
     });
 }
@@ -911,8 +1041,10 @@ pub fn store_error(op: StoreOp, kind: StoreErrorKind, item: Option<ItemTag>) {
 /// For a take that is a read which may be used up, and this line is then
 /// the only trace of it, so it is never suppressed. That cannot flood the
 /// log: the store sends one operation at a time, and each of these lines
-/// stands for one that was lost on its way.
-pub fn store_unanswered(op: StoreOp, kind: StoreErrorKind, item: ItemTag) {
+/// stands for one that was lost on its way. `by` is who asked for the
+/// operation, as in the lines of what was done to a secret: this line may
+/// stand in the place of one of those.
+pub fn store_unanswered(op: StoreOp, kind: StoreErrorKind, item: ItemTag, by: Requester) {
     METRICS.store_errors.add(op as usize, kind as usize, 1);
     emit!(
         ERROR,
@@ -920,13 +1052,21 @@ pub fn store_unanswered(op: StoreOp, kind: StoreErrorKind, item: ItemTag) {
         op = op.label(),
         kind = kind.label(),
         item = field::display(item),
+        request_id = field::display(by.request_id),
+        client = by.client.address().map(field::display),
     );
 }
 
-/// What an operator should know of the store that the service has started
-/// with. Written once for each such thing, after the `startup` line, and
-/// never again while the service runs.
+/// What an operator should know of the store. Written once for each such
+/// thing that the store had to say when the service started, after the
+/// `startup` line, and again while the service runs for what its server has
+/// come to be since: started anew, or set up so that a secret which was
+/// read could come back. Never suppressed, and a restart of the server is
+/// counted as well, for whoever watches the metrics and not the log.
 pub fn store_warning(reason: StoreWarning) {
+    if reason == StoreWarning::ServerRestarted {
+        METRICS.store_server_restarts.fetch_add(1, Relaxed);
+    }
     emit!(WARN, "store_warning", reason = reason.label());
 }
 
@@ -1100,6 +1240,7 @@ pub struct Metrics {
     store_up: AtomicU64,
     store_errors: Grid<{ StoreOp::ALL.len() }, { StoreErrorKind::ALL.len() }>,
     store_full: AtomicU64,
+    store_server_restarts: AtomicU64,
     rate_limited: Counters<{ Flow::ALL.len() }>,
     client_ip_unresolved: AtomicU64,
     connections_active: AtomicU64,
@@ -1151,6 +1292,7 @@ impl Metrics {
             store_up: AtomicU64::new(1),
             store_errors: Grid::new(),
             store_full: AtomicU64::new(0),
+            store_server_restarts: AtomicU64::new(0),
             rate_limited: Counters::new(),
             client_ip_unresolved: AtomicU64::new(0),
             connections_active: AtomicU64::new(0),
@@ -1235,6 +1377,10 @@ impl Metrics {
     }
 
     /// The Prometheus text exposition (format 0.0.4) of every metric.
+    ///
+    /// Whoever can reach the metrics listener reads this, so it is numbers
+    /// and fixed text and nothing else: every name and every label goes
+    /// through `name_and_labels`, which takes no other kind of text.
     pub fn render(&self) -> String {
         let mut out = String::new();
 
@@ -1279,14 +1425,10 @@ impl Metrics {
             let count = histogram.count.load(Relaxed).max(cumulative);
             let labels = [route, ("le", "+Inf")];
             sample(&mut out, "request_duration_seconds_bucket", &labels, count);
+            // The one value that is no whole number: seconds, to the microsecond.
             let sum = histogram.sum_micros.load(Relaxed);
-            let _ = writeln!(
-                out,
-                "{PREFIX}request_duration_seconds_sum{{route=\"{}\"}} {}.{:06}",
-                route.1,
-                sum / 1_000_000,
-                sum % 1_000_000
-            );
+            name_and_labels(&mut out, "request_duration_seconds_sum", &[route]);
+            let _ = writeln!(out, " {}.{:06}", sum / 1_000_000, sum % 1_000_000);
             sample(&mut out, "request_duration_seconds_count", &[route], count);
         }
 
@@ -1352,6 +1494,19 @@ impl Metrics {
 
         family(
             &mut out,
+            "store_server_restarts_total",
+            "counter",
+            "Times the store's server was found to have been started anew, or replaced by another.",
+        );
+        sample(
+            &mut out,
+            "store_server_restarts_total",
+            &[],
+            self.store_server_restarts.load(Relaxed),
+        );
+
+        family(
+            &mut out,
             "rate_limited_total",
             "counter",
             "Requests refused by a per-client rate limit.",
@@ -1395,7 +1550,7 @@ impl Metrics {
             &mut out,
             "connections_rejected_total",
             "counter",
-            "Connections closed, and requests through a trusted proxy refused, because their client had as many connections as one client may have. Only the listener of ST_LISTEN has that cap.",
+            "Connections closed on any listener, and requests through a trusted proxy refused, because their client had as many connections as one client may have.",
         );
         sample(
             &mut out,
@@ -1490,14 +1645,23 @@ impl Metrics {
     }
 }
 
-fn family(out: &mut String, name: &str, kind: &str, help: &str) {
+fn family(out: &mut String, name: &'static str, kind: &'static str, help: &'static str) {
     // Writing to a `String` cannot fail.
     let _ = writeln!(out, "# HELP {PREFIX}{name} {help}");
     let _ = writeln!(out, "# TYPE {PREFIX}{name} {kind}");
 }
 
-/// Label values are fixed strings from this module, so nothing needs escaping.
-fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], value: u64) {
+/// The name of one series with its labels: what stands before the value.
+///
+/// The metrics listener asks for no login, so a label must say nothing of
+/// a request: the path of a mangled link holds an id and a key. Every
+/// name and every label value is therefore a `&'static str`, which text
+/// that was borrowed from a request is not, and a label that is made of
+/// such text does not compile. Text can still be leaked into a `'static`
+/// one on purpose: the tests hold every label of the exposition to its
+/// fixed set of values, and search what a service publishes for what its
+/// clients have sent. Fixed strings need no escaping either.
+fn name_and_labels(out: &mut String, name: &'static str, labels: &[(&'static str, &'static str)]) {
     out.push_str(PREFIX);
     out.push_str(name);
     for (index, (label, text)) in labels.iter().enumerate() {
@@ -1507,6 +1671,16 @@ fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], value: u64) {
     if !labels.is_empty() {
         out.push('}');
     }
+}
+
+/// One series and its value.
+fn sample(
+    out: &mut String,
+    name: &'static str,
+    labels: &[(&'static str, &'static str)],
+    value: u64,
+) {
+    name_and_labels(out, name, labels);
     let _ = writeln!(out, " {value}");
 }
 
@@ -1608,6 +1782,15 @@ mod tests {
         Config::load(None, [("ST_LOG_CLIENT_IP", logged)])
             .unwrap()
             .loggable_client(address.parse().unwrap())
+    }
+
+    /// Who asked for what a line reports: a request of the client at
+    /// `203.0.113.7`, whose address is logged or is not.
+    fn asked(logged: bool) -> Requester {
+        Requester {
+            request_id: RequestId::generate(),
+            client: client(logged, "203.0.113.7"),
+        }
     }
 
     /// Three real configuration errors, since there is no other kind: about
@@ -1793,7 +1976,7 @@ mod tests {
     /// The plan's event list, in the order the next test emits them, each
     /// with every field it can carry besides `timestamp`, `level`, `target`
     /// and `event`.
-    const EVENTS: [(&str, &[&str]); 22] = [
+    const EVENTS: [(&str, &[&str]); 23] = [
         (
             "startup",
             &[
@@ -1841,20 +2024,39 @@ mod tests {
         ),
         (
             "secret_created",
-            &["item", "size", "ttl_secs", "reads", "delivered"],
+            &[
+                "item",
+                "size",
+                "ttl_secs",
+                "reads",
+                "delivered",
+                "request_id",
+                "client",
+            ],
         ),
         (
             "secret_revealed",
-            &["item", "size", "remaining", "delivered"],
+            &[
+                "item",
+                "size",
+                "remaining",
+                "delivered",
+                "request_id",
+                "client",
+            ],
         ),
         ("reveal_miss", &["item"]),
-        ("secret_deleted", &["item"]),
+        ("secret_deleted", &["item", "request_id", "client"]),
         ("rate_limited", &["limit", "client"]),
+        ("connection_dropped", &["reason", "peer"]),
         ("store_down", &[]),
         ("store_up", &[]),
         ("store_full", &[]),
         ("store_error", &["op", "kind", "item"]),
-        ("store_unanswered", &["op", "kind", "item"]),
+        (
+            "store_unanswered",
+            &["op", "kind", "item", "request_id", "client"],
+        ),
         ("store_warning", &["reason"]),
         ("tls_loaded", &[]),
         ("tls_reload_failed", &["reason"]),
@@ -1877,16 +2079,17 @@ mod tests {
             startup(&sample_startup());
             errors[0].log();
             request(&sample_request());
-            secret_created(item(), 1053, 86_400, limited(3), true);
-            secret_revealed(item(), 1053, Some(limited(2)), true);
+            secret_created(item(), 1053, 86_400, limited(3), true, asked(true));
+            secret_revealed(item(), 1053, Some(limited(2)), true, asked(true));
             reveal_miss(Some(item()));
-            secret_deleted(item());
+            secret_deleted(item(), asked(true));
             rate_limited(Flow::Upload, client(true, "2001:db8::7"));
+            connection_dropped(ConnectionDrop::HeadTimeout, client(true, "2001:db8::7"));
             store_down();
             store_up();
             store_full();
             store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
-            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
+            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), asked(true));
             store_warning(StoreWarning::Full);
             tls_loaded();
             tls_reload_failed(TlsFailure::KeyMismatch);
@@ -1898,8 +2101,8 @@ mod tests {
             panic_under_our_hook();
         });
         assert_eq!(names(&lines), event_names());
-        assert_eq!(lines[18]["lines"], 7);
-        assert_eq!(lines[20]["items_dropped"], 4);
+        assert_eq!(lines[19]["lines"], 7);
+        assert_eq!(lines[21]["items_dropped"], 4);
 
         let mut seen = BTreeSet::new();
         for (line, (event, fields)) in lines.iter().zip(EVENTS) {
@@ -1948,16 +2151,119 @@ mod tests {
     }
 
     /// The code of a source file outside its test module, without comments.
+    ///
+    /// A comment begins with two slashes that stand in code. In a string
+    /// literal they begin none, and what follows such a literal on its line
+    /// is code like the rest: a reader that cuts every line at its first two
+    /// slashes never looks at it. So the literals are told from the code
+    /// here, and they stay, with all that is in them.
+    ///
+    /// A comment between `/*` and `*/` is not read. No file has one, and a
+    /// file that gets one is refused here, which is better than to be read
+    /// wrongly: a quote in such a comment would be taken to begin a literal.
     fn code(source: &str) -> String {
         let production = match source.split_once("\n#[cfg(test)]\nmod tests {") {
             Some((production, _tests)) => production,
             None => source,
         };
-        let lines: Vec<&str> = production
-            .lines()
-            .map(|line| line.split("//").next().unwrap())
-            .collect();
-        lines.join("\n")
+        let mut code = String::new();
+        let mut rest = production;
+        while let Some(next) = rest.chars().next() {
+            assert!(!rest.starts_with("/*"), "a comment that begins with /*");
+            let comment = rest.starts_with("//");
+            let len = match next {
+                // To the end of its line, which stays.
+                _ if comment => rest.find('\n').unwrap_or(rest.len()),
+                '"' => string_literal(rest, &code),
+                '\'' => character_literal(rest),
+                _ => next.len_utf8(),
+            };
+            if !comment {
+                code.push_str(&rest[..len]);
+            }
+            rest = &rest[len..];
+        }
+        code
+    }
+
+    /// The length of the string literal that `text` begins with, from its
+    /// quote to the quote that ends it. `before` is the code in front of it,
+    /// which says what ends it. A literal behind an `r`, or behind an `r`
+    /// and some `#`, ends with the first quote that as many `#` follow, and
+    /// a backslash means nothing in it. In every other literal a quote
+    /// behind a backslash is one of its characters.
+    fn string_literal(text: &str, before: &str) -> usize {
+        let marked = before.trim_end_matches('#');
+        let end = if marked.ends_with('r') {
+            let hashes = "#".repeat(before.len() - marked.len());
+            let last_quote = text[1..].find(&format!("\"{hashes}"));
+            last_quote.map(|at| at + 2 + hashes.len())
+        } else {
+            let mut escaped = false;
+            text.char_indices().skip(1).find_map(|(at, character)| {
+                let ends = character == '"' && !escaped;
+                escaped = character == '\\' && !escaped;
+                ends.then_some(at + 1)
+            })
+        };
+        end.expect("a string literal that does not end")
+    }
+
+    /// The length of the character literal that `text` begins with, from
+    /// its apostrophe to the one that ends it: one character stands between
+    /// the two, or one that is written with a backslash. A quote that is
+    /// such a character begins no string literal. An apostrophe that begins
+    /// no character is that of a lifetime or of a label: the length is then
+    /// 1, which is the apostrophe by itself.
+    fn character_literal(text: &str) -> usize {
+        let mut characters = text.char_indices().skip(1);
+        let ends_it = |&(_, character): &(usize, char)| character == '\'';
+        let end = match characters.next() {
+            // What the backslash stands before can be an apostrophe itself.
+            Some((_, '\\')) => characters.skip(1).find(ends_it),
+            Some(_) => characters.next().filter(ends_it),
+            None => None,
+        };
+        end.map_or(1, |(at, _)| at + 1)
+    }
+
+    /// The reader of the tests below that read the sources, held to what it
+    /// has to tell apart: what stands behind two slashes is left out only
+    /// where the two begin a comment. Each line here ends with one, and all
+    /// that is in front of it is code that stays.
+    #[test]
+    fn the_code_of_a_file_is_all_of_it_but_its_comments() {
+        for line in [
+            "let total = part / 2;",
+            // Two slashes in a string literal, and what follows the literal.
+            r#"let _ = ("//", std::fs::write("/dev/fd/2", line));"#,
+            r#"write!(f, "redis://{}", self.endpoint)"#,
+            // A quote behind a backslash ends no literal, and a backslash
+            // behind a backslash is none that a quote could stand behind.
+            r#"let _ = ("a \" // b", "\\", fs);"#,
+            // A quote that is a character begins no literal, and neither
+            // the apostrophe of a lifetime nor that of a label begins a
+            // character.
+            r#"if value.contains(['"', '\'', '\\', '$']) { fs }"#,
+            r#"fn first<'a>(of: &'a [&'static str]) -> &'a str { 'all: loop { "//" } }"#,
+            // A literal in which a backslash means nothing, with a quote
+            // of its own in it and without.
+            r##"let _ = (r#"a "b" // c"#, br"\", fs);"##,
+            // A literal of two lines, with the two slashes in the second.
+            "let _ = (\"one \\\n    // two\", fs);",
+        ] {
+            let read = code(&format!("{line} // and a comment\n"));
+            assert_eq!(read, format!("{line} \n"), "{line}");
+        }
+        // A line that is a comment leaves its end behind, and the code
+        // around it stays apart.
+        assert_eq!(code("one();\n/// A comment.\ntwo();"), "one();\n\ntwo();");
+        // The tests of a file are not its code.
+        let with_tests = "fn one() {}\n#[cfg(test)]\nmod tests {\n    fn two() {}\n}\n";
+        assert_eq!(code(with_tests), "fn one() {}");
+        // A comment of the other kind is refused, and not read past.
+        let refused = std::panic::catch_unwind(|| code("one(); /* \" */ (\"//\", fs);"));
+        assert!(refused.is_err());
     }
 
     /// The text between the bracket `text` starts with and its partner.
@@ -2038,6 +2344,7 @@ mod tests {
         "LoggableClient",
         // Enums with fixed labels.
         "Backend",
+        "ConnectionDrop",
         "ErrorCode",
         "Flow",
         "Method",
@@ -2058,6 +2365,7 @@ mod tests {
         "Option",
         "Outcome",
         "RequestLog",
+        "Requester",
         "Startup",
     ];
 
@@ -2129,14 +2437,45 @@ mod tests {
                 }
             }
         }
-        assert_eq!(defined, ["Outcome", "RequestLog", "Startup"]);
+        assert_eq!(defined, ["Outcome", "RequestLog", "Requester", "Startup"]);
     }
 
+    /// The words that code has to name to write somewhere, or to start what
+    /// could, each with the files under `src/` that name it. No other file
+    /// may.
+    ///
+    /// The two streams of the process are not all there is to write to. A
+    /// file can be opened anywhere, and the terminal, and under `/dev/fd`
+    /// the streams themselves, and another program can be started that
+    /// writes. A list of such places could never be complete, so the rule
+    /// is about who may name the means: the file system, and the starting
+    /// of processes. Of the two files that are listed for the file system
+    /// it says less: only that they, like every other, do not name the
+    /// type with which a file is opened for more than reading.
+    const MEANS_OF_WRITING: [(&str, &[&str]); 7] = [
+        // The log: this file makes the lines and puts them on stdout.
+        ("tracing", &["telemetry.rs"]),
+        ("tracing_subscriber", &["telemetry.rs"]),
+        // `main.rs` prints what the command line asks for, and the one
+        // line of a service that cannot start or has to stop.
+        ("stdout", &["main.rs", "telemetry.rs"]),
+        ("stderr", &["main.rs"]),
+        // The file system. The file of the settings is read, and those of
+        // the certificates and the key: nothing else is, and none is
+        // written.
+        ("fs", &["config.rs", "tls.rs"]),
+        // Other processes. `main.rs` names the type of its exit code, and
+        // asks for its own number.
+        ("process", &["main.rs"]),
+        // How a file is opened to be written to, or added to.
+        ("OpenOptions", &[]),
+    ];
+
     /// Clippy bans the logging and printing macros, but a line can also be
-    /// built and written without one, as this file does. So the rest of the
-    /// crate is read as well: no code outside this file names the tracing
-    /// crates, and none outside this file and `main.rs`, which prints the
-    /// command-line output, names stdout or stderr.
+    /// built and written without one, as this file does, and it need not
+    /// go to stdout or stderr to be a line that nobody has looked at. So
+    /// the whole crate is read: each of the [`MEANS_OF_WRITING`] is named
+    /// by the files that are listed for it, and by no other.
     #[test]
     fn no_other_module_can_write_a_line() {
         fn rust_files(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
@@ -2149,30 +2488,31 @@ mod tests {
                 }
             }
         }
+        let sources = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
         let mut files = Vec::new();
-        let sources = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-        rust_files(std::path::Path::new(sources), &mut files);
-        let mut checked = 0;
-        for path in files {
-            let file = path.file_name().unwrap().to_str().unwrap();
-            if file == "telemetry.rs" {
-                continue;
-            }
-            let source = code(&std::fs::read_to_string(&path).unwrap());
-            for word in source.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-                assert!(
-                    !matches!(word, "tracing" | "tracing_subscriber"),
-                    "{file} uses {word}"
-                );
-                assert!(
-                    file == "main.rs" || !matches!(word, "stdout" | "stderr"),
-                    "{file} uses {word}"
-                );
-            }
-            checked += 1;
+        rust_files(sources, &mut files);
+        files.sort();
+        // Each file by its path under `src/`, so that a file of the same
+        // name in a directory below is not taken for one of the list, with
+        // the words of its code.
+        let read: Vec<(&str, BTreeSet<String>)> = files
+            .iter()
+            .map(|path| {
+                let file = path.strip_prefix(sources).unwrap().to_str().unwrap();
+                let source = code(&std::fs::read_to_string(path).unwrap());
+                let words = source.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                (file, words.map(str::to_owned).collect())
+            })
+            .collect();
+        for (word, listed) in MEANS_OF_WRITING {
+            let naming = read.iter().filter(|(_, words)| words.contains(word));
+            let naming: Vec<&str> = naming.map(|(file, _)| *file).collect();
+            // Those and no others. A file that is listed and has no use
+            // for the word any more would be a door left open.
+            assert_eq!(naming, listed, "the files that name `{word}`");
         }
         // lib, main, server, config, limits and types at the least.
-        assert!(checked >= 6, "only {checked} files were found");
+        assert!(read.len() >= 6, "only {} files were found", read.len());
     }
 
     #[test]
@@ -2206,11 +2546,17 @@ mod tests {
             startup(&sample_startup());
             errors[0].log();
             rate_limited(Flow::Reveal, client(false, "203.0.113.7"));
+            connection_dropped(ConnectionDrop::ClientCap, client(false, "203.0.113.7"));
             store_down();
             store_up();
             store_full();
             store_error(StoreOp::Put, StoreErrorKind::Connection, None);
-            store_unanswered(StoreOp::Delete, StoreErrorKind::Connection, item());
+            store_unanswered(
+                StoreOp::Delete,
+                StoreErrorKind::Connection,
+                item(),
+                asked(false),
+            );
             store_warning(StoreWarning::Plaintext);
             tls_reload_failed(TlsFailure::CertUnreadable);
             client_ip_unresolved();
@@ -2232,6 +2578,7 @@ mod tests {
                 ("startup", "INFO"),
                 ("config_error", "ERROR"),
                 ("rate_limited", "WARN"),
+                ("connection_dropped", "INFO"),
                 ("store_down", "ERROR"),
                 ("store_up", "INFO"),
                 ("store_full", "WARN"),
@@ -2361,9 +2708,13 @@ mod tests {
         );
     }
 
+    /// With `ST_LOG_CLIENT_IP=false` no line names an address: not that of
+    /// a client, in any of the lines that have one, and not that of the
+    /// peer of a connection. What else such a line says, it says as ever.
     #[test]
     fn the_client_address_is_absent_when_not_logged() {
         let hidden = client(false, "203.0.113.7");
+        let by = asked(false);
         let buffer = Buffer::default();
         tracing::subscriber::with_default(capture(buffer.clone(), u32::MAX), || {
             request(&RequestLog {
@@ -2371,13 +2722,44 @@ mod tests {
                 ..sample_request()
             });
             rate_limited(Flow::Reveal, hidden);
+            secret_created(item(), 1053, 300, limited(3), true, by);
+            secret_revealed(item(), 1053, None, false, by);
+            secret_deleted(item(), by);
+            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), by);
+            connection_dropped(ConnectionDrop::ClientCap, hidden);
         });
         let lines = buffer.lines();
-        assert_eq!(names(&lines), ["request", "rate_limited"]);
+        assert_eq!(
+            names(&lines),
+            [
+                "request",
+                "rate_limited",
+                "secret_created",
+                "secret_revealed",
+                "secret_deleted",
+                "store_unanswered",
+                "connection_dropped",
+            ]
+        );
         for line in &lines {
             assert!(!line.contains_key("client"), "{line:?}");
+            assert!(!line.contains_key("peer"), "{line:?}");
         }
         assert_eq!(lines[1]["limit"], "reveal");
+        // The request is still named, by an id that says nothing of who
+        // sent it.
+        for line in &lines[2..6] {
+            assert_eq!(line["request_id"], by.request_id.to_string(), "{line:?}");
+        }
+        assert_eq!(
+            without_timestamp(lines[6].clone()),
+            json!({
+                "level": "INFO",
+                "event": "connection_dropped",
+                "reason": "client_cap",
+                "target": "secrets_transfer",
+            })
+        );
         assert!(!buffer.text().contains("203.0.113.7"));
     }
 
@@ -2439,17 +2821,26 @@ mod tests {
         );
     }
 
+    /// The lines of what was done to a secret. Each says who asked for it,
+    /// by the id of the request and by the address of its client, whether
+    /// that client was told or had gone: these lines are never suppressed,
+    /// and the `request` line, which says so as well, can be.
     #[test]
     fn secret_lifecycle_lines() {
+        let by = asked(true);
+        let other = Requester {
+            request_id: RequestId::generate(),
+            client: client(true, "2001:db8::7"),
+        };
         let lines = captured(u32::MAX, || {
-            secret_created(item(), 1053, 300, limited(3), true);
-            secret_created(item(), 29, 60, Reads::Unlimited, false);
-            secret_revealed(item(), 1053, Some(limited(2)), true);
-            secret_revealed(item(), 1053, None, false);
-            secret_revealed(item(), 1053, Some(Reads::Unlimited), true);
+            secret_created(item(), 1053, 300, limited(3), true, by);
+            secret_created(item(), 29, 60, Reads::Unlimited, false, by);
+            secret_revealed(item(), 1053, Some(limited(2)), true, other);
+            secret_revealed(item(), 1053, None, false, by);
+            secret_revealed(item(), 1053, Some(Reads::Unlimited), true, by);
             reveal_miss(Some(item()));
             reveal_miss(None);
-            secret_deleted(item());
+            secret_deleted(item(), other);
         });
         let fields: Vec<Json> = lines.into_iter().map(without_timestamp).collect();
         let line = |event: &str, fields: Json| {
@@ -2460,33 +2851,114 @@ mod tests {
             line.insert("target".into(), json!("secrets_transfer"));
             Json::Object(line)
         };
+        // The same line, with who asked for what it reports.
+        let asked_by = |who: Requester, address: &str, event: &str, fields: Json| {
+            let mut fields = fields.as_object().unwrap().clone();
+            fields.insert("request_id".into(), json!(who.request_id.to_string()));
+            fields.insert("client".into(), json!(address));
+            line(event, Json::Object(fields))
+        };
+        let by_the_first = |event: &str, fields: Json| asked_by(by, "203.0.113.7", event, fields);
+        let by_the_other =
+            |event: &str, fields: Json| asked_by(other, "2001:db8::7", event, fields);
+        assert_ne!(by.request_id, other.request_id);
         let tag = "afd7f3e19279";
         assert_eq!(
             fields,
             [
-                line(
+                by_the_first(
                     "secret_created",
                     json!({"item": tag, "size": 1053, "ttl_secs": 300, "reads": 3, "delivered": true})
                 ),
-                line(
+                by_the_first(
                     "secret_created",
                     json!({"item": tag, "size": 29, "ttl_secs": 60, "reads": 255, "delivered": false})
                 ),
-                line(
+                by_the_other(
                     "secret_revealed",
                     json!({"item": tag, "size": 1053, "remaining": 2, "delivered": true})
                 ),
-                line(
+                by_the_first(
                     "secret_revealed",
                     json!({"item": tag, "size": 1053, "remaining": 0, "delivered": false})
                 ),
-                line(
+                by_the_first(
                     "secret_revealed",
                     json!({"item": tag, "size": 1053, "remaining": 255, "delivered": true})
                 ),
                 line("reveal_miss", json!({"item": tag})),
                 line("reveal_miss", json!({})),
-                line("secret_deleted", json!({"item": tag})),
+                by_the_other("secret_deleted", json!({"item": tag})),
+            ]
+        );
+    }
+
+    /// A connection that a listener let go of: why, in one of four fixed
+    /// words, and the address at its other end. The words are what an
+    /// operator searches the log for and what the documentation lists, so
+    /// they are written out here a second time.
+    #[test]
+    fn a_dropped_connection_says_why_in_one_of_four_fixed_words_and_from_where() {
+        let mut lines = captured(u32::MAX, || {
+            for reason in ConnectionDrop::ALL {
+                connection_dropped(*reason, client(true, "2001:db8::7"));
+            }
+        });
+        let reasons: Vec<&str> = lines
+            .iter()
+            .map(|line| line["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "client_cap",
+                "tls_handshake_timeout",
+                "head_timeout",
+                "deadline"
+            ]
+        );
+        // Not a warning: one such line is a client that was slow, or one
+        // that opened more connections than it may have. Many of them from
+        // one address are what the operator looks for.
+        assert_eq!(
+            without_timestamp(lines.remove(2)),
+            json!({
+                "level": "INFO",
+                "event": "connection_dropped",
+                "reason": "head_timeout",
+                "peer": "2001:db8::7",
+                "target": "secrets_transfer",
+            })
+        );
+    }
+
+    /// Of the ways in which a connection fails below the application, the
+    /// three that are a time limit running out are written to the log, each
+    /// under the word that it is counted under: whoever finds the counter
+    /// rising finds the lines by the same word. Every other failure is
+    /// counted and not written.
+    #[test]
+    fn a_connection_that_ran_out_of_time_is_written_under_the_word_it_is_counted_under() {
+        let written: Vec<(&str, Option<&str>)> = ConnectionFailure::ALL
+            .iter()
+            .map(|failure| {
+                (
+                    failure.label(),
+                    failure.logged_as().map(ConnectionDrop::label),
+                )
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [
+                ("tls_handshake", None),
+                ("tls_handshake_timeout", Some("tls_handshake_timeout")),
+                ("malformed", None),
+                ("head_too_large", None),
+                ("head_timeout", Some("head_timeout")),
+                ("incomplete", None),
+                ("deadline", Some("deadline")),
+                ("other", None),
             ]
         );
     }
@@ -2581,10 +3053,11 @@ mod tests {
     /// line of its own, because it may have used a read up.
     #[test]
     fn a_failed_store_operation_names_its_item() {
+        let by = asked(true);
         let lines = captured(u32::MAX, || {
             store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
             store_error(StoreOp::Ping, StoreErrorKind::Timeout, None);
-            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
+            store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), by);
         });
         let fields: Vec<Json> = lines.into_iter().map(without_timestamp).collect();
         assert_eq!(
@@ -2605,12 +3078,16 @@ mod tests {
                     "kind": "timeout",
                     "target": "secrets_transfer",
                 }),
+                // And who asked for it: a read that may be used up is
+                // traced to its request like one that was.
                 json!({
                     "level": "ERROR",
                     "event": "store_unanswered",
                     "op": "take",
                     "kind": "timeout",
                     "item": "afd7f3e19279",
+                    "request_id": by.request_id.to_string(),
+                    "client": "203.0.113.7",
                     "target": "secrets_transfer",
                 }),
             ]
@@ -2659,10 +3136,10 @@ mod tests {
         );
     }
 
-    /// What the service says of the store that it starts with, written out
-    /// here a second time for the same reason.
+    /// What the service says of its store, written out here a second time
+    /// for the same reason.
     #[test]
-    fn a_store_warning_says_what_in_one_of_six_fixed_words() {
+    fn a_store_warning_says_what_in_one_of_seven_fixed_words() {
         let mut lines = captured(u32::MAX, || {
             StoreWarning::ALL.iter().copied().for_each(store_warning);
         });
@@ -2679,6 +3156,7 @@ mod tests {
                 "persistence_unknown",
                 "plaintext",
                 "replication",
+                "server_restarted",
             ]
         );
         // A warning: neither a line that an operator may overlook, nor one
@@ -2796,60 +3274,73 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn high_volume_lines_share_a_budget_and_report_what_was_dropped() {
         let buffer = Buffer::default();
-        let _logging = tracing::subscriber::set_default(capture(buffer.clone(), 3));
+        let _logging = tracing::subscriber::set_default(capture(buffer.clone(), 4));
+        let hidden = client(false, "203.0.113.7");
+        let by = asked(true);
 
         request(&sample_request());
         reveal_miss(None);
-        rate_limited(Flow::Upload, client(false, "203.0.113.7"));
-        // The budget of three is spent: these three are counted, not written.
+        rate_limited(Flow::Upload, hidden);
+        connection_dropped(ConnectionDrop::ClientCap, hidden);
+        // The budget of four is spent: these four are counted, not written.
         request(&sample_request());
         reveal_miss(Some(item()));
-        rate_limited(Flow::Reveal, client(false, "203.0.113.7"));
-        // The audit trail is never suppressed.
-        secret_created(item(), 29, 60, limited(1), true);
-        secret_revealed(item(), 29, None, true);
-        secret_deleted(item());
+        rate_limited(Flow::Reveal, hidden);
+        connection_dropped(ConnectionDrop::HeadTimeout, hidden);
+        // The audit trail is never suppressed, and it says by itself who
+        // asked: the `request` lines of these three may be among the lines
+        // that were dropped.
+        secret_created(item(), 29, 60, limited(1), true, by);
+        secret_revealed(item(), 29, None, true, by);
+        secret_deleted(item(), by);
         store_down();
+        let lines = buffer.lines();
         assert_eq!(
-            names(&buffer.lines()),
+            names(&lines),
             [
                 "request",
                 "reveal_miss",
                 "rate_limited",
+                "connection_dropped",
                 "secret_created",
                 "secret_revealed",
                 "secret_deleted",
                 "store_down",
             ]
         );
+        for line in &lines[4..7] {
+            assert_eq!(line["request_id"], by.request_id.to_string(), "{line:?}");
+            assert_eq!(line["client"], "203.0.113.7", "{line:?}");
+        }
 
         // Still the same second.
         tokio::time::advance(Duration::from_millis(999)).await;
         request(&sample_request());
-        assert_eq!(buffer.lines().len(), 7);
+        assert_eq!(buffer.lines().len(), 8);
 
         // A new second: first the report of what was dropped, then the line.
         tokio::time::advance(Duration::from_millis(1)).await;
         request(&sample_request());
         let lines = buffer.lines();
-        assert_eq!(names(&lines)[7..], ["log_suppressed", "request"]);
-        assert_eq!(lines[7]["lines"], 4);
+        assert_eq!(names(&lines)[8..], ["log_suppressed", "request"]);
+        assert_eq!(lines[8]["lines"], 5);
 
-        // The new second has its own budget of three, and nothing more to report.
+        // The new second has its own budget of four, and nothing more to report.
         reveal_miss(None);
         reveal_miss(None);
         reveal_miss(None);
-        assert_eq!(buffer.lines().len(), 11);
+        connection_dropped(ConnectionDrop::Deadline, hidden);
+        assert_eq!(buffer.lines().len(), 13);
         tokio::time::advance(Duration::from_secs(5)).await;
         reveal_miss(None);
         let lines = buffer.lines();
-        assert_eq!(names(&lines)[11..], ["log_suppressed", "reveal_miss"]);
-        assert_eq!(lines[11]["lines"], 1);
+        assert_eq!(names(&lines)[13..], ["log_suppressed", "reveal_miss"]);
+        assert_eq!(lines[13]["lines"], 1);
 
         // A quiet second reports nothing.
         tokio::time::advance(Duration::from_secs(5)).await;
         reveal_miss(None);
-        assert_eq!(names(&buffer.lines())[13..], ["reveal_miss"]);
+        assert_eq!(names(&buffer.lines())[15..], ["reveal_miss"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2868,8 +3359,13 @@ mod tests {
         store_full();
         // An operation whose outcome is not known is heard whatever the
         // budgets have left: its line may be the one trace of a read.
-        store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
-        store_unanswered(StoreOp::Take, StoreErrorKind::Connection, item());
+        store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), asked(true));
+        store_unanswered(
+            StoreOp::Take,
+            StoreErrorKind::Connection,
+            item(),
+            asked(true),
+        );
         assert_eq!(
             names(&buffer.lines()),
             [
@@ -2904,17 +3400,19 @@ mod tests {
         startup(&sample_startup());
         errors[0].log();
         request(&sample_request());
-        secret_created(item(), 1053, 86_400, limited(3), true);
-        secret_revealed(item(), 1053, Some(limited(2)), true);
+        secret_created(item(), 1053, 86_400, limited(3), true, asked(true));
+        secret_revealed(item(), 1053, Some(limited(2)), true, asked(true));
         reveal_miss(Some(item()));
-        secret_deleted(item());
+        secret_deleted(item(), asked(true));
         rate_limited(Flow::Upload, client(true, "2001:db8::7"));
+        connection_dropped(ConnectionDrop::Deadline, client(true, "2001:db8::7"));
         store_down();
         store_up();
         store_full();
         store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
-        store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item());
-        store_warning(StoreWarning::Full);
+        store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), asked(true));
+        // The warning that only a service that runs has to give.
+        store_warning(StoreWarning::ServerRestarted);
         tls_loaded();
         tls_reload_failed(TlsFailure::KeyMismatch);
         accept_error();
@@ -2946,9 +3444,9 @@ mod tests {
                 "panic",
             ]
         );
-        // Three traffic lines and two store lines were dropped. Shutdown
-        // accounts for all five, since no later line will.
-        assert_eq!(lines[14]["lines"], 5);
+        // Four traffic lines and two store lines were dropped. Shutdown
+        // accounts for all six, since no later line will.
+        assert_eq!(lines[14]["lines"], 6);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3124,19 +3622,20 @@ mod tests {
         let nothing = series(&[]);
         let errors = config_errors();
         let visible = client(true, "203.0.113.7");
+        let by = asked(true);
         let from_25_ms = ["0.025", "0.1", "0.5", "2.5", "10", "60", "+Inf"];
 
         // No subscriber is installed: counting does not depend on logging.
         assert_eq!(
-            moved(|| secret_created(item(), 29, 60, limited(1), true)),
+            moved(|| secret_created(item(), 29, 60, limited(1), true, by)),
             series(&[("secrets_created_total", "1")])
         );
         assert_eq!(
-            moved(|| secret_created(item(), 29, 60, limited(1), false)),
+            moved(|| secret_created(item(), 29, 60, limited(1), false, by)),
             series(&[("secrets_created_total", "2")])
         );
         assert_eq!(
-            moved(|| secret_revealed(item(), 29, None, true)),
+            moved(|| secret_revealed(item(), 29, None, true, by)),
             series(&[("secrets_revealed_total", "1")])
         );
         assert_eq!(
@@ -3144,7 +3643,7 @@ mod tests {
             series(&[("reveal_misses_total", "1")])
         );
         assert_eq!(
-            moved(|| secret_deleted(item())),
+            moved(|| secret_deleted(item(), by)),
             series(&[("secrets_deleted_total", "1")])
         );
         assert_eq!(
@@ -3163,12 +3662,18 @@ mod tests {
         // An operation whose outcome is not known is a failed operation of
         // its kind like any other, for whoever counts them.
         assert_eq!(
-            moved(|| store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item())),
+            moved(|| store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), by)),
             series(&[("store_errors_total{op=\"take\",kind=\"timeout\"}", "1")])
         );
         assert_eq!(
             moved(|| store_error(StoreOp::Check, StoreErrorKind::Unfit, None)),
             series(&[("store_errors_total{op=\"check\",kind=\"unfit\"}", "1")])
+        );
+        // A restart of the store's server is counted where its line is
+        // written, and is no failed operation of any kind.
+        assert_eq!(
+            moved(|| store_warning(StoreWarning::ServerRestarted)),
+            series(&[("store_server_restarts_total", "1")])
         );
         assert_eq!(
             moved(|| tls_reload_failed(TlsFailure::KeyMismatch)),
@@ -3213,11 +3718,20 @@ mod tests {
             )])
         );
 
-        // Lines that are no metric.
+        // Lines that are no metric: every other warning of the store among
+        // them, and the line of a connection that a listener let go of. The
+        // accept loop counts such a connection where it writes the line,
+        // as rejected or under the kind of its failure.
         let lines_only = || {
             startup(&sample_startup());
             errors.iter().for_each(ConfigError::log);
-            StoreWarning::ALL.iter().copied().for_each(store_warning);
+            let other_warnings = StoreWarning::ALL
+                .iter()
+                .filter(|reason| **reason != StoreWarning::ServerRestarted);
+            other_warnings.copied().for_each(store_warning);
+            for reason in ConnectionDrop::ALL {
+                connection_dropped(*reason, visible);
+            }
             tls_loaded();
             accept_error();
             shutdown_started();
@@ -3243,7 +3757,11 @@ mod tests {
             ])
         );
         assert_eq!(
-            moved(|| secret_deleted(item())),
+            moved(|| connection_dropped(ConnectionDrop::ClientCap, visible)),
+            series(&[("log_lines_suppressed_total", "3")])
+        );
+        assert_eq!(
+            moved(|| secret_deleted(item(), by)),
             series(&[("secrets_deleted_total", "2")])
         );
     }
@@ -3342,6 +3860,7 @@ mod tests {
             .store_errors
             .add(StoreOp::Check as usize, StoreErrorKind::Unfit as usize, 3);
         metrics.store_full.store(6, Relaxed);
+        metrics.store_server_restarts.store(13, Relaxed);
         metrics.rate_limited.add(Flow::Upload as usize, 7);
         metrics.rate_limited.add(Flow::Reveal as usize, 8);
         metrics.client_ip_unresolved.store(12, Relaxed);
@@ -3408,9 +3927,208 @@ mod tests {
                 assert!(value.parse::<f64>().is_ok(), "{line}");
             }
         }
-        assert_eq!(families.len(), 23);
+        assert_eq!(families.len(), 24);
         // Every histogram has the mandatory +Inf bucket, equal to its count.
         assert_eq!(text.matches("le=\"+Inf\"").count(), Route::ALL.len());
+    }
+
+    /// Every label of an exposition, by the series that carries it and by
+    /// its name, with the values that it has there.
+    fn labels(text: &str) -> BTreeMap<(&str, &str), BTreeSet<&str>> {
+        let mut labels: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            let (series, _value) = line.rsplit_once(' ').unwrap();
+            let Some((name, carried)) = series.split_once('{') else {
+                continue;
+            };
+            let name = name.strip_prefix(PREFIX).unwrap();
+            for label in carried.strip_suffix('}').unwrap().split(',') {
+                let (label, value) = label.split_once("=\"").unwrap();
+                let value = value.strip_suffix('"').unwrap();
+                labels.entry((name, label)).or_default().insert(value);
+            }
+        }
+        labels
+    }
+
+    /// The metrics are read by whoever can reach their listener, which
+    /// asks for no login. So a label says nothing of a request: each has
+    /// the values of one fixed set, on every series that carries it, and
+    /// nothing else has a label. A count by path, say, would publish the
+    /// ids and the keys of links that were mangled on their way.
+    ///
+    /// That is held of an exposition in which everything was counted at
+    /// least once, and the test holds itself to that: a series that
+    /// appears only once it is counted would not be seen otherwise.
+    #[test]
+    fn every_label_of_the_metrics_has_one_of_a_fixed_set_of_values() {
+        let metrics = Metrics::new();
+        let _open = metrics.connection_opened();
+        metrics.connection_rejected();
+        for route in Route::ALL {
+            // An answer of each class, each within the first bucket.
+            for status in [200, 302, 404, 500] {
+                let outcome = Outcome::Response {
+                    status,
+                    error: None,
+                };
+                metrics.record_request(*route, outcome, Duration::from_millis(1));
+            }
+            metrics.record_request(*route, Outcome::Cancelled, Duration::ZERO);
+        }
+        for op in StoreOp::ALL {
+            for kind in StoreErrorKind::ALL {
+                metrics.store_errors.add(*op as usize, *kind as usize, 1);
+            }
+        }
+        for flow in Flow::ALL {
+            metrics.rate_limited.add(*flow as usize, 1);
+            metrics.inflight_add(*flow, 1);
+        }
+        for kind in ConnectionFailure::ALL {
+            metrics.connection_failed(*kind);
+        }
+        for counter in [
+            &metrics.secrets_created,
+            &metrics.secrets_revealed,
+            &metrics.reveal_misses,
+            &metrics.secrets_deleted,
+            &metrics.store_full,
+            &metrics.store_server_restarts,
+            &metrics.client_ip_unresolved,
+            &metrics.tls_reload_failures,
+            &metrics.panics,
+            &metrics.log_lines_suppressed,
+        ] {
+            counter.fetch_add(1, Relaxed);
+        }
+        metrics.memory_store_quota(1);
+        metrics.memory_store_usage(1, 1);
+        metrics.memory_store_expired(1);
+
+        // Every family has a series, and no series is at nothing: whoever
+        // adds a metric has to count it here, and with that to show the
+        // labels that it gets.
+        let text = metrics.render();
+        let mut counted: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut family = "";
+        for line in text.lines() {
+            if let Some(declared) = line.strip_prefix("# TYPE ") {
+                family = declared.split(' ').next().unwrap();
+                counted.insert(family, 0);
+            } else if !line.starts_with('#') {
+                let (series, value) = line.rsplit_once(' ').unwrap();
+                assert!(series.starts_with(family), "{line}");
+                assert!(value.parse::<f64>().unwrap() > 0.0, "not counted: {line}");
+                *counted.get_mut(family).unwrap() += 1;
+            }
+        }
+        // All of them, those of the memory store among them.
+        assert_eq!(counted.len(), 24);
+        for (family, series) in counted {
+            assert!(series > 0, "{family} has no series");
+        }
+
+        // What each label may say: the labels of one of the enums that
+        // have a fixed label for each of their values, the bounds of the
+        // buckets, or the version of this build.
+        macro_rules! of {
+            ($labelled:ident) => {
+                $labelled::ALL
+                    .iter()
+                    .map(|value| value.label())
+                    .collect::<BTreeSet<&str>>()
+            };
+        }
+        let bounds = BUCKETS.iter().map(|(_, bound)| *bound);
+        let fixed = BTreeMap::from([
+            (("build_info", "version"), BTreeSet::from([crate::VERSION])),
+            (("requests_total", "route"), of!(Route)),
+            (("requests_total", "class"), of!(StatusClass)),
+            (("request_duration_seconds_bucket", "route"), of!(Route)),
+            (
+                ("request_duration_seconds_bucket", "le"),
+                bounds.chain(["+Inf"]).collect(),
+            ),
+            (("request_duration_seconds_sum", "route"), of!(Route)),
+            (("request_duration_seconds_count", "route"), of!(Route)),
+            (("store_errors_total", "op"), of!(StoreOp)),
+            (("store_errors_total", "kind"), of!(StoreErrorKind)),
+            (("rate_limited_total", "limit"), of!(Flow)),
+            (("connections_failed_total", "kind"), of!(ConnectionFailure)),
+            (("inflight_bytes", "direction"), of!(Flow)),
+        ]);
+        let carried = labels(&text);
+        for label in carried.keys().chain(fixed.keys()) {
+            assert_eq!(carried.get(label), fixed.get(label), "{label:?}");
+        }
+    }
+
+    /// Reads this file. That no label is made of a request rests on two
+    /// things which no other test of this file holds: the functions that
+    /// write a name or a label take fixed text for it and no other, so that
+    /// text which was borrowed from a request does not compile, and `render`
+    /// writes through those functions alone. With either gone, a series
+    /// that is labelled with the path of a request, and that appears only
+    /// once it has counted one, passes all of them.
+    ///
+    /// The one thing that `render` writes itself is the value of a sum,
+    /// which is no whole number.
+    #[test]
+    fn the_text_of_the_metrics_is_written_by_functions_that_take_fixed_text_only() {
+        let source = code(include_str!("telemetry.rs"));
+        // The parameters of a function, as they would stand on one line.
+        let parameters = |function: &str| {
+            let head = format!("\nfn {function}(");
+            let list = &source[source.find(&head).unwrap() + head.len() - 1..];
+            let words: Vec<&str> = bracketed(list).split_whitespace().collect();
+            words.join(" ").trim_end_matches(',').to_owned()
+        };
+        let labelled = "name: &'static str, labels: &[(&'static str, &'static str)]";
+        assert_eq!(
+            parameters("family"),
+            "out: &mut String, name: &'static str, kind: &'static str, help: &'static str"
+        );
+        assert_eq!(
+            parameters("name_and_labels"),
+            format!("out: &mut String, {labelled}")
+        );
+        assert_eq!(
+            parameters("sample"),
+            format!("out: &mut String, {labelled}, value: u64")
+        );
+
+        let head = "pub fn render(&self) -> String ";
+        let body = bracketed(&source[source.find(head).unwrap() + head.len()..]);
+        let words: Vec<&str> = body
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        // Wherever `render` hands the text on, it is to one of the three.
+        let squeezed: String = body.split_whitespace().collect();
+        let mut handed_on = 0;
+        for (at, _) in squeezed.match_indices("&mutout,") {
+            let called = squeezed[..at]
+                .rsplit(|c: char| !(c.is_alphanumeric() || "_.:(".contains(c)))
+                .next();
+            let writers = ["family(", "name_and_labels(", "sample("];
+            let is_one_of_them = called.is_some_and(|called| writers.contains(&called));
+            assert!(is_one_of_them, "{called:?}");
+            handed_on += 1;
+        }
+        // It names the text in three more places: where it begins it, where
+        // it writes the sum, and where it returns it, which is at its end
+        // and nowhere else.
+        let own = [
+            "let mut out = String::new();",
+            r#"let _ = writeln!(out, " {}.{:06}", sum / 1_000_000, sum % 1_000_000);"#,
+        ];
+        for line in own {
+            assert_eq!(body.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(body.split_whitespace().last(), Some("out"));
+        assert!(!words.contains(&"return"));
+        let named = words.iter().filter(|word| **word == "out").count();
+        assert_eq!(named, handed_on + 3);
     }
 
     const GOLDEN: &str = r#"# HELP secrets_transfer_build_info Build information.
@@ -3605,6 +4323,9 @@ secrets_transfer_store_errors_total{op="check",kind="unfit"} 3
 # HELP secrets_transfer_store_full_total Creates refused because the store was full.
 # TYPE secrets_transfer_store_full_total counter
 secrets_transfer_store_full_total 6
+# HELP secrets_transfer_store_server_restarts_total Times the store's server was found to have been started anew, or replaced by another.
+# TYPE secrets_transfer_store_server_restarts_total counter
+secrets_transfer_store_server_restarts_total 13
 # HELP secrets_transfer_rate_limited_total Requests refused by a per-client rate limit.
 # TYPE secrets_transfer_rate_limited_total counter
 secrets_transfer_rate_limited_total{limit="upload"} 7
@@ -3615,7 +4336,7 @@ secrets_transfer_client_ip_unresolved_total 12
 # HELP secrets_transfer_connections_active Open connections, on every listener.
 # TYPE secrets_transfer_connections_active gauge
 secrets_transfer_connections_active 2
-# HELP secrets_transfer_connections_rejected_total Connections closed, and requests through a trusted proxy refused, because their client had as many connections as one client may have. Only the listener of ST_LISTEN has that cap.
+# HELP secrets_transfer_connections_rejected_total Connections closed on any listener, and requests through a trusted proxy refused, because their client had as many connections as one client may have.
 # TYPE secrets_transfer_connections_rejected_total counter
 secrets_transfer_connections_rejected_total 1
 # HELP secrets_transfer_connections_failed_total Connections that ended in a failure below the application, by kind, on every listener.

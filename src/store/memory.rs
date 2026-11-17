@@ -1232,11 +1232,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lifetime_below_a_millisecond_is_a_millisecond() {
         let store = Store::Memory(isolated(ROOMY).0);
-        let expires_in = async |key: &StoreKey| store.take(key).await.unwrap().unwrap().expires_in;
+        let expires_in =
+            async |key: &StoreKey| store.take(key, || true).await.unwrap().unwrap().expires_in;
         for (number, ttl) in (1..).zip([Duration::ZERO, Duration::from_nanos(999_999)]) {
             let key = key(number);
             store
-                .put(&key, blob(10), Reads::Unlimited, ttl)
+                .put(&key, blob(10), Reads::Unlimited, ttl, || true)
                 .await
                 .unwrap();
             assert_eq!(expires_in(&key).await, MILLISECOND);
@@ -1244,7 +1245,7 @@ mod tests {
             tokio::time::advance(MILLISECOND - Duration::from_nanos(1)).await;
             assert_eq!(expires_in(&key).await, Duration::from_nanos(1));
             tokio::time::advance(Duration::from_nanos(1)).await;
-            assert!(store.take(&key).await.unwrap().is_none());
+            assert!(store.take(&key, || true).await.unwrap().is_none());
             assert!(!store.delete(&key).await.unwrap());
         }
 
@@ -1252,7 +1253,7 @@ mod tests {
         for (number, ttl) in (3..).zip([MILLISECOND, Duration::from_nanos(1_000_001), seconds(1)]) {
             let key = key(number);
             store
-                .put(&key, blob(10), Reads::Unlimited, ttl)
+                .put(&key, blob(10), Reads::Unlimited, ttl, || true)
                 .await
                 .unwrap();
             assert_eq!(expires_in(&key).await, ttl);
@@ -1266,9 +1267,10 @@ mod tests {
     async fn a_memory_store_is_up_whatever_it_holds() {
         let store = Store::Memory(isolated(charge(10)).0);
         assert!(store.is_up());
-        store.put(&key(1), blob(10), ONCE, HOUR).await.unwrap();
+        let stored = store.put(&key(1), blob(10), ONCE, HOUR, || true).await;
+        stored.unwrap();
         assert_eq!(
-            store.put(&key(2), blob(10), ONCE, HOUR).await,
+            store.put(&key(2), blob(10), ONCE, HOUR, || true).await,
             Err(StoreError::Full)
         );
         assert!(store.is_up());

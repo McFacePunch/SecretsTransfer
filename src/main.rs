@@ -24,6 +24,7 @@ use secrets_transfer::{
     app::{self, AppState},
     assets,
     config::{Config, ConfigError, Key, process_environment},
+    limits::ClientCounters,
     listeners,
     server::{self, ClientCap, Limits, TlsConfig},
     store::{
@@ -873,17 +874,25 @@ async fn serve_until_stopped(
     };
 
     let mut tasks = Tasks::default();
-    let clients = ClientCap {
+    // Every listener holds each client to a share of its places, and all
+    // of them take the same peers for proxies, whose connections are not
+    // counted: those of `ST_TRUSTED_PROXIES`.
+    let clients = |connections: Arc<ClientCounters>| ClientCap {
         proxies: config.trusted_proxies.clone(),
-        connections: state.connections(),
+        connections,
+        logging: config.client_logging(),
     };
+    // The count of a listener that shares it with nobody.
+    let own_count = |limits: &Limits| Arc::new(ClientCounters::connections(limits.max_connections));
     tasks.start(
         Task::Listener,
         server::serve_with_client_cap(
             listening.main,
             app::router(Arc::clone(state)),
             tls,
-            clients,
+            // The application counts the clients that a proxy names with
+            // this instance as well.
+            clients(state.connections()),
             Limits::from_config(config),
             closed(),
         ),
@@ -894,17 +903,19 @@ async fn serve_until_stopped(
     if let (Some(listener), Some(redirect)) = (listening.redirect, &config.redirect) {
         let router = listeners::redirect(&redirect.origin);
         let limits = Limits::redirect();
+        let clients = clients(own_count(&limits));
         tasks.start(
             Task::RedirectListener,
-            server::serve(listener, router, None, limits, closed()),
+            server::serve_with_client_cap(listener, router, None, clients, limits, closed()),
         );
     }
     if let Some(listener) = listening.metrics {
         let router = listeners::metrics();
         let limits = Limits::metrics();
+        let clients = clients(own_count(&limits));
         tasks.start(
             Task::MetricsListener,
-            server::serve(listener, router, None, limits, closed()),
+            server::serve_with_client_cap(listener, router, None, clients, limits, closed()),
         );
     }
     tasks.start(Task::Maintenance, background.maintenance);
@@ -948,7 +959,7 @@ mod tests {
     use bytes::Bytes;
     use rustls::pki_types::PrivateKeyDer;
     use secrets_transfer::{
-        limits::CONNECTIONS_PER_CLIENT,
+        limits::connections_per_client,
         store::{
             MemoryStore,
             redis::{Step, Unusable},
@@ -1418,7 +1429,7 @@ mod tests {
         let ten_seconds = Duration::from_secs(10);
         state
             .store()
-            .put(&key, blob, once, ten_seconds)
+            .put(&key, blob, once, ten_seconds, || true)
             .await
             .unwrap();
         // The items that the store holds, and those that it has dropped
@@ -1612,14 +1623,23 @@ mod tests {
     /// A client is held to one number of connections, whether it connects
     /// itself or a trusted proxy names it. So the accept loop and the
     /// application have to count with the same counters, and the service is
-    /// where the two are given them. Here a client has its 64 connections
+    /// where the two are given them. Here a client has its connections
     /// open, which the accept loop counted, and the application is then
     /// handed a request that a proxy passes on for that client.
+    ///
+    /// The number is an eighth of the places that the settings give the
+    /// listener: 5 of 40 here, where it would be 64 of the 512 of the
+    /// default settings. Both have to count to that number.
     #[tokio::test]
     async fn the_accept_loop_and_the_application_count_a_clients_connections_together() {
         // The proxy is elsewhere. This host, which connects below, is a
         // client like any other.
-        let (config, state) = instance(&[("ST_TRUSTED_PROXIES", "10.0.0.0/8")]);
+        let (config, state) = instance(&[
+            ("ST_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ("ST_MAX_CONNECTIONS", "40"),
+        ]);
+        let cap = connections_per_client(config.max_connections);
+        assert_eq!(cap, 5);
         let listening = Listeners::bind(&config).await.unwrap();
         let address = listening.main.local_addr().unwrap();
         let (ask, asked) = oneshot::channel::<()>();
@@ -1650,12 +1670,12 @@ mod tests {
             // As many connections as one client may have, which say nothing
             // and stay open.
             let mut held = Vec::new();
-            for _ in 0..CONNECTIONS_PER_CLIENT {
+            for _ in 0..cap {
                 held.push(TcpStream::connect(address).await.unwrap());
             }
             // One more is closed as soon as it is taken. Connections are
-            // taken in the order they arrive, so the 64 before it have been
-            // taken and counted by then.
+            // taken in the order they arrive, so the five before it have
+            // been taken and counted by then.
             let mut one_more = TcpStream::connect(address).await.unwrap();
             let mut sent = Vec::new();
             tokio::time::timeout(PATIENCE, one_more.read_to_end(&mut sent))

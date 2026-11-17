@@ -7,9 +7,10 @@
 //!   a reverse proxy's keep-alive.
 //! - Connections are capped by a semaphore taken *before* `accept`, so at the
 //!   cap the kernel backlog absorbs the burst instead of this process.
-//! - On the listener that clients reach, one client may have 64 connections
-//!   open. One more is closed as soon as it is accepted, before anything is
-//!   read from it or written to it.
+//! - On every listener one client may hold an eighth of the places, which is
+//!   64 connections with the default settings of the application's listener
+//!   (`limits::connections_per_client`). One more is closed as soon as it is
+//!   accepted, before anything is read from it or written to it.
 //! - A TLS handshake has a time limit of its own, and the time that a
 //!   connection may take begins when its handshake is done.
 //! - The first read of a connection waits for what the system says of the
@@ -25,6 +26,12 @@
 //!   bytes is small and is counted (`config::CONNECTION_MEMORY_BYTES`).
 //! - A connection that ends badly below the application is counted by kind
 //!   (`telemetry::ConnectionFailure`). No text of an error is ever looked at.
+//! - A connection that held a place and made no use of it has a line in the
+//!   log as well, with the address of its peer: one that is turned away at
+//!   its client's cap, and one that is cut because its handshake or its
+//!   request head did not come in time, or at its deadline
+//!   (`telemetry::connection_dropped`). Without the line, a listener whose
+//!   places are all held that way would show no sign of who holds them.
 //! - At shutdown a connection that has sent nothing is closed at once, and
 //!   one that has begun a request is given the time to finish it.
 
@@ -57,9 +64,12 @@ use tokio_rustls::TlsAcceptor;
 use tower_service::Service as _;
 
 use crate::{
-    config::{Config, METRICS_CONNECTIONS, REDIRECT_CONNECTIONS, REQUEST_HEAD_TIMEOUT},
+    config::{
+        ClientLogging, Config, LoggableClient, METRICS_CONNECTIONS, REDIRECT_CONNECTIONS,
+        REQUEST_HEAD_TIMEOUT,
+    },
     limits::{ClientCounters, CounterGuard, TrustedProxies},
-    telemetry::{self, ConnectionFailure},
+    telemetry::{self, ConnectionDrop, ConnectionFailure},
 };
 
 /// How long a TLS handshake may take.
@@ -174,19 +184,28 @@ impl Limits {
 /// The current TLS configuration; replaced atomically on certificate reload.
 pub type TlsConfig = watch::Receiver<Arc<ServerConfig>>;
 
-/// The cap on the connections that one client may have open at once, for
-/// the listener that clients reach ([`serve_with_client_cap`]).
+/// The cap on the connections that one client may have open at once on a
+/// listener ([`serve_with_client_cap`]), and what the listener may say of a
+/// connection that it let go of.
 pub struct ClientCap {
     /// Whose connections are not a client's own. A proxy carries the
     /// requests of many clients, so its connections are not counted against
     /// it here: the application counts the clients that it names, request
     /// by request (`app.rs`). With `none` nobody can be told apart, and
-    /// nobody is counted.
+    /// nobody is counted. Every listener of a service is given the
+    /// `ST_TRUSTED_PROXIES` of its settings here.
     pub proxies: TrustedProxies,
-    /// How many connections each client has open. The application counts
-    /// with the same instance, so that a client is held to one number
-    /// however its requests arrive.
+    /// How many connections each client has open, and how many it may
+    /// have: a share of the listener's places
+    /// (`limits::connections_per_client`). The listener of the application
+    /// is given the instance that the application counts with, so that a
+    /// client is held to one number however its requests arrive. Every
+    /// other listener has an instance of its own: what a client has open
+    /// on one listener is not held against it on another.
     pub connections: Arc<ClientCounters>,
+    /// Whether a line of the log may carry the address of a peer
+    /// (`ST_LOG_CLIENT_IP`).
+    pub logging: ClientLogging,
 }
 
 impl ClientCap {
@@ -195,6 +214,15 @@ impl ClientCap {
     /// gets a slot that holds nothing.
     fn admit(&self, peer: IpAddr) -> Option<CounterGuard> {
         self.connections.try_acquire(self.proxies.peer_client(peer))
+    }
+
+    /// The address at the other end of a connection, as a line of the log
+    /// may carry it: the client's, or that of the proxy that a client came
+    /// through. It is written in canonical form, as the client of a
+    /// `request` line is, so that a peer has one spelling in the log
+    /// whatever kind of address the listener has.
+    fn named(&self, peer: IpAddr) -> LoggableClient {
+        self.logging.loggable(peer.to_canonical())
     }
 }
 
@@ -383,47 +411,25 @@ where
     exchange(http, TokioIo::new(stream), application, closing, limits).await
 }
 
-/// Serve `app` on `listener` until `shutdown` resolves, then drain: the
-/// listener is closed, and the requests in progress get `limits.drain` to
-/// finish.
+/// The accept loop of one listener: serves `app` on `listener` until
+/// `shutdown` resolves, then drains. The listener is closed, and the
+/// requests in progress get `limits.drain` to finish.
 ///
-/// `tls` is `None` for plain HTTP (behind a TLS-terminating proxy, or
-/// loopback). With TLS, every connection is served with the configuration
-/// that is current when it is accepted.
+/// `tls` is `None` for plain HTTP (behind a TLS-terminating proxy, on
+/// loopback, and on the two listeners that speak nothing else). With TLS,
+/// every connection is served with the configuration that is current when
+/// it is accepted.
 ///
-/// This is the form for a listener that does not cap its clients one by
-/// one: `limits.max_connections` is its only bound on connections.
-pub async fn serve(
-    listener: TcpListener,
-    app: Router,
-    tls: Option<TlsConfig>,
-    limits: Limits,
-    shutdown: impl Future<Output = ()>,
-) {
-    accept(listener, app, tls, None, limits, shutdown).await;
-}
-
-/// [`serve`] for the listener that clients reach: on top of `limits`, no
-/// client has more connections open than one client may have. A connection
-/// beyond that is closed as soon as it is accepted, with nothing written to
-/// it, and counted as rejected.
+/// On top of `limits`, no client has more connections open than `clients`
+/// lets one client have. A connection beyond that is closed as soon as it
+/// is accepted, with nothing written to it, counted as rejected, and
+/// logged. Every listener of the service is served so: a listener without
+/// this cap is one whose places a single address can hold.
 pub async fn serve_with_client_cap(
     listener: TcpListener,
     app: Router,
     tls: Option<TlsConfig>,
     clients: ClientCap,
-    limits: Limits,
-    shutdown: impl Future<Output = ()>,
-) {
-    accept(listener, app, tls, Some(clients), limits, shutdown).await;
-}
-
-/// The accept loop of one listener.
-async fn accept(
-    listener: TcpListener,
-    app: Router,
-    tls: Option<TlsConfig>,
-    clients: Option<ClientCap>,
     limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -456,22 +462,18 @@ async fn accept(
             },
         };
         let _ = tcp.set_nodelay(true);
+        let from = clients.named(peer.ip());
 
-        // `None` on a listener without the cap.
-        let slot = match &clients {
-            None => None,
-            Some(cap) => {
-                let Some(slot) = cap.admit(peer.ip()) else {
-                    // The client has as many connections as one client may
-                    // have. This one ends here: the socket is dropped, which
-                    // closes it, and the permit goes back with it. Nothing
-                    // was read and nothing is written, so turning a client
-                    // away costs next to nothing, however often it comes.
-                    telemetry::metrics().connection_rejected();
-                    continue;
-                };
-                Some(slot)
-            }
+        let Some(slot) = clients.admit(peer.ip()) else {
+            // The client has as many connections as one client may have.
+            // This one ends here: the socket is dropped, which closes it,
+            // and the permit goes back with it. Nothing was read and
+            // nothing is written, so turning a client away costs next to
+            // nothing, however often it comes: a count, and a line of the
+            // log for as long as the budget of such lines lasts.
+            telemetry::metrics().connection_rejected();
+            telemetry::connection_dropped(ConnectionDrop::ClientCap, from);
+            continue;
         };
 
         // The runtime takes a socket that it has just accepted to be
@@ -515,6 +517,11 @@ async fn accept(
             let ended = connection(tcp, tls_config, &http, application, closing, &limits);
             if let Some(failure) = ended.await {
                 telemetry::metrics().connection_failed(failure);
+                // A connection that was cut for want of time held its
+                // place to the last: the log says from where.
+                if let Some(reason) = failure.logged_as() {
+                    telemetry::connection_dropped(reason, from);
+                }
             }
         });
     }
@@ -603,8 +610,8 @@ mod tests {
     }
 
     /// The connection gauge and the failure counters belong to the process.
-    /// The tests that open connections through [`serve`] compare them
-    /// exactly, so they take turns.
+    /// The tests that open connections to a listener compare them exactly,
+    /// so they take turns.
     static SERVING: Mutex<()> = Mutex::new(());
 
     /// Runs `test` when it is its turn, on a runtime of one thread.
@@ -643,37 +650,30 @@ mod tests {
         }
     }
 
+    /// A listener for `app` as the service runs one where clients connect
+    /// themselves: each peer is a client, and may hold its share of the
+    /// places that `limits` gives the listener.
     async fn listen(app: Router, limits: Limits) -> Listening {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let limits = without_giving_up(limits);
-        let serving = tokio::spawn(serve(listener, app, None, limits, async move {
-            let _ = stopped.await;
-        }));
-        Listening {
-            address,
-            stop,
-            serving,
-        }
+        listen_to(app, limits, TrustedProxies::Unset).await
     }
 
-    /// The same, for the listener that clients reach: its peers are capped
-    /// one by one, unless `proxies` says that they are no clients.
-    async fn listen_to_clients(limits: Limits, proxies: TrustedProxies) -> Listening {
+    /// The same, with `proxies` to say which peers are no clients: those
+    /// are not counted.
+    async fn listen_to(app: Router, limits: Limits, proxies: TrustedProxies) -> Listening {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let clients = ClientCap {
             proxies,
-            connections: Arc::new(ClientCounters::connections()),
+            connections: Arc::new(ClientCounters::connections(limits.max_connections)),
+            logging: settings(&[]).client_logging(),
         };
         let stopped = async move {
             let _ = stopped.await;
         };
         let serving = tokio::spawn(serve_with_client_cap(
             listener,
-            application(),
+            app,
             None,
             clients,
             without_giving_up(limits),
@@ -1872,74 +1872,112 @@ mod tests {
         });
     }
 
-    /// One client may have 64 connections open on the listener that it
-    /// reaches. One more is closed as soon as it is accepted, with nothing
-    /// sent on it, and is served as soon as another has gone.
+    /// One client may hold an eighth of a listener's places. One more
+    /// connection is closed as soon as it is accepted, with nothing sent on
+    /// it, and is served as soon as another has gone. Here that is 64 of the
+    /// 512 places that the listener of the application has by default, and
+    /// 2 of 16: on a listener of so few places a cap of 64 would let one
+    /// client have them all.
     #[test]
     fn a_client_at_its_cap_is_turned_away_as_soon_as_it_connects() {
         in_turn(async {
-            const CAP: u64 = 64;
-            // Nothing but the cap closes a connection here for want of a
-            // request.
-            let limits = Limits {
-                request_head: NEVER,
-                ..default_limits()
-            };
-            let idle = open_connections();
-            let rejected = scraped("connections_rejected_total");
-            let listening = listen_to_clients(limits, TrustedProxies::Unset).await;
-            let address = listening.address;
+            for (places, cap) in [(512, 64), (16, 2)] {
+                // Nothing but the cap closes a connection here for want of
+                // a request.
+                let limits = Limits {
+                    max_connections: places,
+                    request_head: NEVER,
+                    ..default_limits()
+                };
+                let idle = open_connections();
+                let rejected = scraped("connections_rejected_total");
+                let listening = listen(application(), limits).await;
+                let address = listening.address;
 
-            // As many connections as one client may have. They send nothing,
-            // and stay open.
-            let mut held = Vec::new();
-            for _ in 0..CAP {
-                held.push(TcpStream::connect(address).await.unwrap());
+                // As many connections as one client may have. They send
+                // nothing, and stay open.
+                let mut held = Vec::new();
+                for _ in 0..cap {
+                    held.push(TcpStream::connect(address).await.unwrap());
+                }
+                until("the connections are accepted", || {
+                    open_connections() == idle + cap
+                })
+                .await;
+
+                // One more: accepted and closed, without a byte and without
+                // a place among the open ones. It sends nothing itself, so
+                // that it is closed in good order and not reset.
+                for _ in 0..3 {
+                    let mut refused = TcpStream::connect(address).await.unwrap();
+                    assert_eq!(read_to_close(&mut refused).await, b"");
+                }
+                // Other tests of this process may count at the same time,
+                // so this is a lower bound.
+                assert!(scraped("connections_rejected_total") >= rejected + 3);
+                // The client has its share and no more: every other place
+                // of the listener is free for somebody else.
+                assert_eq!(open_connections(), idle + cap);
+                assert!(cap * 8 <= u64::try_from(places).unwrap());
+
+                // One of them goes, and the next connection is served.
+                drop(held.pop());
+                until("the connection that left is gone", || {
+                    open_connections() == idle + cap - 1
+                })
+                .await;
+                let mut probe = TcpStream::connect(address).await.unwrap();
+                probe.write_all(HEALTH_CHECK).await.unwrap();
+                let answer = read_to_close(&mut probe).await;
+                assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+                drop(held);
+                listening.stop.send(()).unwrap();
+                tokio::time::timeout(PATIENCE, listening.serving)
+                    .await
+                    .expect("the loop ends")
+                    .unwrap();
+                assert_eq!(open_connections(), idle);
             }
-            until("the connections are accepted", || {
-                open_connections() == idle + CAP
-            })
-            .await;
-
-            // One more: accepted and closed, without a byte and without a
-            // place among the open ones. It sends nothing itself, so that it is
-            // closed in good order and not reset.
-            for _ in 0..3 {
-                let mut refused = TcpStream::connect(address).await.unwrap();
-                assert_eq!(read_to_close(&mut refused).await, b"");
-            }
-            // Other tests of this process may count at the same time, so this
-            // is a lower bound.
-            assert!(scraped("connections_rejected_total") >= rejected + 3);
-            assert_eq!(open_connections(), idle + CAP);
-
-            // One of them goes, and the next connection is served.
-            drop(held.pop());
-            until("the connection that left is gone", || {
-                open_connections() == idle + CAP - 1
-            })
-            .await;
-            let mut probe = TcpStream::connect(address).await.unwrap();
-            probe.write_all(HEALTH_CHECK).await.unwrap();
-            let answer = read_to_close(&mut probe).await;
-            assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
-
-            drop(held);
-            listening.stop.send(()).unwrap();
-            tokio::time::timeout(PATIENCE, listening.serving)
-                .await
-                .expect("the loop ends")
-                .unwrap();
-            assert_eq!(open_connections(), idle);
         });
+    }
+
+    /// The peer of a connection is named in the log by its canonical
+    /// address, as the client of a request is: an IPv4 client of a listener
+    /// on an IPv6 address has one spelling there, and not two. Where the
+    /// operator has chosen not to record addresses, it is not named at all.
+    #[test]
+    fn a_peer_is_named_by_its_canonical_address_where_addresses_are_logged() {
+        let cap = |of: &[(&str, &str)]| ClientCap {
+            proxies: TrustedProxies::Unset,
+            connections: Arc::new(ClientCounters::connections(512)),
+            logging: settings(of).client_logging(),
+        };
+        let named = |cap: &ClientCap, peer: &str| {
+            let name = cap.named(peer.parse().unwrap()).address();
+            name.map(|address| address.to_string())
+        };
+        let logged = cap(&[]);
+        for (peer, name) in [
+            ("203.0.113.7", "203.0.113.7"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+            ("2001:db8::7", "2001:db8::7"),
+            ("::1", "::1"),
+        ] {
+            assert_eq!(named(&logged, peer).as_deref(), Some(name));
+        }
+        let hidden = cap(&[("ST_LOG_CLIENT_IP", "false")]);
+        for peer in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8::7"] {
+            assert_eq!(named(&hidden, peer), None);
+        }
     }
 
     /// The connections of a proxy carry the requests of many clients, and
     /// behind a balancer that names nobody no client can be told from
-    /// another. Neither is capped when it connects, and neither is a
-    /// listener that has no such cap at all.
+    /// another. Neither is capped when it connects: only the places of the
+    /// listener bound them.
     #[test]
-    fn a_proxy_and_a_listener_without_the_cap_are_not_capped_per_client() {
+    fn a_proxy_and_the_peers_behind_a_balancer_are_not_capped_per_client() {
         in_turn(async {
             const MORE_THAN_THE_CAP: u64 = 66;
             let limits = Limits {
@@ -1947,12 +1985,8 @@ mod tests {
                 ..default_limits()
             };
             let this_host = TrustedProxies::List(vec![Cidr::parse("127.0.0.0/8").unwrap()]);
-            let listeners = [
-                listen_to_clients(limits, this_host).await,
-                listen_to_clients(limits, TrustedProxies::None).await,
-                listen(application(), limits).await,
-            ];
-            for listening in listeners {
+            for proxies in [this_host, TrustedProxies::None] {
+                let listening = listen_to(application(), limits, proxies).await;
                 let idle = open_connections();
                 let mut held = Vec::new();
                 for _ in 0..MORE_THAN_THE_CAP {

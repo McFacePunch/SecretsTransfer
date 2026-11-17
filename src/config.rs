@@ -746,14 +746,30 @@ impl Backend {
 /// `ST_LOG_CLIENT_IP` is false.
 ///
 /// The logging functions take this type and not an address. Its field is
-/// private and [`Config::loggable_client`] is the only way to make one, so
-/// no caller can log an address the operator chose not to record.
+/// private, and the settings are the only way to make one: through
+/// [`Config::loggable_client`], or through the [`ClientLogging`] that the
+/// settings hand out. So no caller can log an address the operator chose
+/// not to record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoggableClient(Option<IpAddr>);
 
 impl LoggableClient {
     pub fn address(self) -> Option<IpAddr> {
         self.0
+    }
+}
+
+/// `ST_LOG_CLIENT_IP`, for what has addresses to log and no settings at
+/// hand: an accept loop, which says whose connection it let go of. It is
+/// made by [`Config::client_logging`] and by nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientLogging(bool);
+
+impl ClientLogging {
+    /// `address` as a log line may carry it: absent when the operator chose
+    /// not to record addresses.
+    pub fn loggable(self, address: IpAddr) -> LoggableClient {
+        LoggableClient(self.0.then_some(address))
     }
 }
 
@@ -1431,7 +1447,13 @@ impl Config {
     /// The client address as a log line may carry it: absent when
     /// `ST_LOG_CLIENT_IP` is false.
     pub fn loggable_client(&self, address: IpAddr) -> LoggableClient {
-        LoggableClient(self.log_client_ip.then_some(address))
+        self.client_logging().loggable(address)
+    }
+
+    /// What decides that, for the accept loops: they are handed this, and
+    /// not the settings.
+    pub fn client_logging(&self) -> ClientLogging {
+        ClientLogging(self.log_client_ip)
     }
 
     /// False when clients cannot be told apart (`ST_TRUSTED_PROXIES=none`),
@@ -3918,13 +3940,20 @@ mod tests {
         assert!(!restricted.may_create(&unresolved));
     }
 
+    /// The setting hides an address wherever one is logged: that of a
+    /// request's client, and that of a connection's peer, which an accept
+    /// loop makes loggable with what the settings hand it.
     #[test]
     fn the_client_address_is_logged_only_when_configured() {
         let address: IpAddr = "203.0.113.7".parse().unwrap();
         let default = Config::load(None, NO_ENV).unwrap();
         assert_eq!(default.loggable_client(address).address(), Some(address));
+        let logging = default.client_logging();
+        assert_eq!(logging.loggable(address).address(), Some(address));
         let private = from_env(&[("ST_LOG_CLIENT_IP", "false")]).unwrap();
         assert_eq!(private.loggable_client(address).address(), None);
+        let logging = private.client_logging();
+        assert_eq!(logging.loggable(address).address(), None);
     }
 
     #[test]

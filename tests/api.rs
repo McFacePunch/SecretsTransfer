@@ -1778,7 +1778,13 @@ async fn create_step_9_keeps_no_piece_of_the_request_once_the_blob_is_stored() {
         // is as large as the blob and no larger.
         let id = reply.json()["id"].as_str().unwrap().to_owned();
         let key = SecretId::parse(&id).unwrap().store_key();
-        let stored = service.state.store().take(&key).await.unwrap().unwrap();
+        let stored = service
+            .state
+            .store()
+            .take(&key, || true)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(stored.blob == sent);
         let buffer = stored
             .blob
@@ -3509,11 +3515,13 @@ async fn without_client_addresses_only_the_global_bounds_apply() {
 // The connections of one client, behind a trusted proxy
 // ---------------------------------------------------------------------------
 //
-// One client may have 64 connections. Where clients connect themselves, the
-// accept loop counts them. A trusted proxy's connections are not counted
-// there, because they carry the requests of many clients, so the
-// application counts what arrives through them: one request is one
-// connection, and it is counted for the client that the proxy names.
+// One client may have an eighth of the connections that the listener serves
+// at a time: 64 with the default settings, which are those of these tests.
+// Where clients connect themselves, the accept loop counts them. A trusted
+// proxy's connections are not counted there, because they carry the
+// requests of many clients, so the application counts what arrives through
+// them: one request is one connection, and it is counted for the client
+// that the proxy names.
 
 /// An instance behind one proxy.
 const BEHIND_A_PROXY: [(&str, &str); 2] = [
@@ -3523,7 +3531,7 @@ const BEHIND_A_PROXY: [(&str, &str); 2] = [
 
 const PROXY: &str = "10.0.0.1";
 
-/// How many connections one client may have.
+/// How many connections one client may have, with the default settings.
 const CAP: usize = 64;
 
 /// What a request that is held in progress declares as its length.
@@ -3939,6 +3947,7 @@ async fn listen_with(service: &Service, limits: Limits) -> SocketAddr {
     let clients = ClientCap {
         proxies: service.config.trusted_proxies.clone(),
         connections: service.state.connections(),
+        logging: service.config.client_logging(),
     };
     // Never asked to stop: the loop ends with the runtime of its test.
     let stop = std::future::pending();

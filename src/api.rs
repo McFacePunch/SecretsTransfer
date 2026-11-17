@@ -7,8 +7,10 @@
 //!   the request head is checked before a byte of the body is read, and
 //!   every refusal that does not need the secret comes before the secret is
 //!   touched. A refused reveal therefore never uses up a read.
-//! - A store operation, once begun, is finished and logged whether or not
-//!   the client is still there (see [`in_task`]).
+//! - A store operation, once it is sent to the store, is finished and logged
+//!   whether or not the client is still there. One that still waits for its
+//!   turn at the store when its client has gone is not sent at all, unless
+//!   it is a delete (see [`in_task`]).
 //! - Nothing but fixed text reaches a client: no text of a dependency, of a
 //!   parser or of a panic. Bodies are parsed here by hand for that reason,
 //!   not by extractors that answer for themselves.
@@ -35,7 +37,7 @@ use crate::{
     config::{Config, MIN_SECRET_BYTES, MIN_TTL_SECS},
     limits::{CounterGuard, InflightPermit, RetryAfter, UploadReservation},
     store::StoreError,
-    telemetry::{self, ErrorCode, Flow, StoreErrorKind, StoreOp},
+    telemetry::{self, ErrorCode, Flow, Requester, StoreErrorKind, StoreOp},
     types::{ItemTag, Reads, SecretId, StoreKey, write_hex},
 };
 
@@ -467,7 +469,7 @@ pub(crate) async fn create(
     }
     let id = SecretId::generate().map_err(|_| ErrorCode::Internal)?;
     let expires_in = upload.ttl_secs;
-    let receipt = put(state, id.store_key(), blob, upload).await?;
+    let receipt = put(state, context.requester, id.store_key(), blob, upload).await?;
     // The one place an id leaves the server, and only now that it is stored.
     let id = id.expose_hex();
     let response = json(StatusCode::CREATED, &Created { id, expires_in })?;
@@ -588,7 +590,7 @@ pub(crate) async fn reveal(
         .ok_or(ErrorCode::Busy)?;
     let permit = state.inflight.try_reveal().ok_or(ErrorCode::Busy)?;
     // Only now is the secret touched: nothing above has used up a read.
-    let revealed = take(state, id.store_key(), slot, permit)
+    let revealed = take(state, context.requester, id.store_key(), slot, permit)
         .await?
         .ok_or(not_found)?;
 
@@ -622,7 +624,7 @@ pub(crate) async fn delete(
     if let Some(id) = requested_id(&state, context, &head.headers, body).await? {
         // An error here is passed on: `204` is a promise that the item is
         // gone, and without the store's word for it that cannot be said.
-        remove(state, id.store_key()).await?;
+        remove(state, context.requester, id.store_key()).await?;
     }
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;
@@ -644,9 +646,13 @@ pub(crate) async fn delete(
 /// made. Dropped unconfirmed, it says that nobody was told: by the store
 /// task, when nobody was left to send the answer to, or with the request,
 /// when that was dropped with the answer waiting for it.
+///
+/// Whoever was told or not, the line says who asked (`by`): it is the one
+/// line of a create or a reveal that no flood of other lines can remove.
 #[must_use = "a receipt that is dropped unconfirmed says that the client was not told"]
 struct Receipt {
     of: Done,
+    by: Requester,
     delivered: bool,
 }
 
@@ -666,9 +672,10 @@ enum Done {
 }
 
 impl Receipt {
-    fn of(of: Done) -> Self {
+    fn of(of: Done, by: Requester) -> Self {
         Self {
             of,
+            by,
             delivered: false,
         }
     }
@@ -687,12 +694,12 @@ impl Drop for Receipt {
                 size,
                 ttl_secs,
                 reads,
-            } => telemetry::secret_created(item, size, ttl_secs, reads, self.delivered),
+            } => telemetry::secret_created(item, size, ttl_secs, reads, self.delivered, self.by),
             Done::Revealed {
                 item,
                 size,
                 remaining,
-            } => telemetry::secret_revealed(item, size, remaining, self.delivered),
+            } => telemetry::secret_revealed(item, size, remaining, self.delivered, self.by),
         }
     }
 }
@@ -705,6 +712,18 @@ impl Drop for Receipt {
 /// its end all the same. What it did to a secret is on record whoever is
 /// left to hear of it: see [`Receipt`]. A read that the store has counted
 /// is therefore always logged, even when nobody received it.
+///
+/// That holds from the moment at which the operation is sent to the store.
+/// A store on a server makes an operation wait for its turn first, and a
+/// take that is sent when its turn comes, for a recipient who gave up
+/// meanwhile, uses up a read for nobody: the recipient's second attempt,
+/// which waits behind it, then finds nothing. So a put and a take give the
+/// store a way to ask, when their turn has come, whether their request
+/// still waits. It does for as long as the receiving end of the task's
+/// answer exists, which goes with the request. An operation that nobody
+/// waits for is not sent (`StoreError::Abandoned`), and the line of the
+/// request that was given up is all there is to say of it. A delete is sent
+/// whoever waits: what somebody wanted gone is to be gone.
 ///
 /// The one thing that could still cut the task short is the end of the
 /// process. So the task is counted for as long as it exists, and a service
@@ -720,6 +739,7 @@ async fn in_task<T, W, F>(
     state: Arc<AppState>,
     op: StoreOp,
     item: ItemTag,
+    by: Requester,
     work: W,
 ) -> Result<T, ApiError>
 where
@@ -739,7 +759,7 @@ where
         // that the work writes in the log: also that of a receipt which
         // found nobody left to take it, and that of work which was cut.
         let _counted = counted;
-        let unfinished = Unfinished { op, item };
+        let unfinished = Unfinished { op, item, by };
         work.await;
         std::mem::forget(unfinished);
     });
@@ -761,9 +781,14 @@ where
 /// end of a process has for its store operations was over. The store holds
 /// back by then whatever it had not sent (`AppState::refuse_store_tasks`),
 /// so an operation that is cut there is one that was on its way.
+///
+/// The line says who asked for the operation, like every line of what was
+/// done to a secret: the request is long gone by then, and this is where
+/// its id and its client are kept.
 struct Unfinished {
     op: StoreOp,
     item: ItemTag,
+    by: Requester,
 }
 
 impl Drop for Unfinished {
@@ -773,7 +798,7 @@ impl Drop for Unfinished {
         } else {
             StoreErrorKind::Timeout
         };
-        telemetry::store_unanswered(self.op, kind, self.item);
+        telemetry::store_unanswered(self.op, kind, self.item, self.by);
     }
 }
 
@@ -784,7 +809,8 @@ impl Drop for Unfinished {
 /// The line of a failure names the item. Where the operation was sent and
 /// nothing says what became of it, the line is one that is never suppressed
 /// (`store_unanswered`): a take may then have used up a read that nobody was
-/// handed, and this line is all that is ever known of it.
+/// handed, and this line is all that is ever known of it. So it says who
+/// asked as well (`by`).
 ///
 /// The call is given the time that an operation has in all: for its turn,
 /// and for itself (`Config::store_wait`). A store keeps to that by itself,
@@ -793,6 +819,7 @@ async fn call<T>(
     state: &AppState,
     op: StoreOp,
     item: ItemTag,
+    by: Requester,
     operation: impl Future<Output = Result<T, StoreError>>,
 ) -> Result<T, ApiError> {
     let code = match tokio::time::timeout(state.config.store_wait(), operation).await {
@@ -811,18 +838,41 @@ async fn call<T>(
             telemetry::store_error(op, kind, Some(item));
             ErrorCode::Unavailable
         }
+        // Not sent, because the request that asked for it had gone when
+        // its turn at the store came. Nothing failed and nothing was used,
+        // so there is no line and no count of an error: the line of the
+        // request that was given up is the record. The answer goes to
+        // nobody.
+        Ok(Err(StoreError::Abandoned)) => ErrorCode::Unavailable,
         Ok(Err(StoreError::Unanswered(kind))) => {
-            telemetry::store_unanswered(op, kind, item);
-            ErrorCode::Unavailable
+            telemetry::store_unanswered(op, kind, item, by);
+            return Err(outcome_unknown(op));
         }
         // Cut off in the middle: what the store had done by then is as
         // little known as when it says so itself.
         Err(_) => {
-            telemetry::store_unanswered(op, StoreErrorKind::Timeout, item);
-            ErrorCode::Unavailable
+            telemetry::store_unanswered(op, StoreErrorKind::Timeout, item, by);
+            return Err(outcome_unknown(op));
         }
     };
     Err(code.into())
+}
+
+/// The answer to a request whose store operation was sent, when nothing
+/// says what became of it: `503 unavailable`.
+///
+/// For a create and a delete that comes with `Retry-After`, as it does
+/// wherever the store was not reached at all: neither loses anything by
+/// being sent again. A reveal does. Its take may have been carried out, and
+/// a second one then uses up a second view, or finds nothing where the
+/// first took the last. So the answer to a reveal invites nobody to send it
+/// again, neither a client nor a proxy on the way: it has no `Retry-After`.
+fn outcome_unknown(op: StoreOp) -> ApiError {
+    let mut unavailable = ApiError::from(ErrorCode::Unavailable);
+    if op == StoreOp::Take {
+        unavailable.retry_after = None;
+    }
+    unavailable
 }
 
 /// Stores `blob`. The task owns everything the upload holds, and settles it
@@ -830,12 +880,13 @@ async fn call<T>(
 /// The answer of a secret that is stored is the receipt for it.
 async fn put(
     state: Arc<AppState>,
+    by: Requester,
     key: StoreKey,
     blob: Bytes,
     upload: Upload,
 ) -> Result<Receipt, ApiError> {
     let item = key.item_tag();
-    in_task(state, StoreOp::Put, item, |state, answer| async move {
+    in_task(state, StoreOp::Put, item, by, |state, answer| async move {
         let Upload {
             ttl_secs,
             reads,
@@ -845,8 +896,9 @@ async fn put(
         } = upload;
         let size = size(&blob);
         let ttl = Duration::from_secs(ttl_secs);
-        let storing = state.store.put(&key, blob, reads, ttl);
-        let stored = call(&state, StoreOp::Put, item, storing).await;
+        let awaited = || !answer.is_closed();
+        let storing = state.store.put(&key, blob, reads, ttl, awaited);
+        let stored = call(&state, StoreOp::Put, item, by, storing).await;
         match stored {
             // Only a secret that is stored counts against the hourly limit.
             Ok(()) => reservation.keep(),
@@ -855,12 +907,13 @@ async fn put(
         // The store has the blob now, or nobody has.
         drop((slot, permit));
         let created = stored.map(|()| {
-            Receipt::of(Done::Created {
+            let done = Done::Created {
                 item,
                 size,
                 ttl_secs,
                 reads,
-            })
+            };
+            Receipt::of(done, by)
         });
         // If nobody is left to take the answer, it comes back in the error
         // and is dropped here, and its receipt says that nobody was told.
@@ -873,17 +926,25 @@ async fn put(
 /// if there is one, and are given back here if there is none.
 async fn take(
     state: Arc<AppState>,
+    by: Requester,
     key: StoreKey,
     slot: CounterGuard,
     mut permit: InflightPermit,
 ) -> Result<Option<Revealed>, ApiError> {
     let item = key.item_tag();
-    in_task(state, StoreOp::Take, item, |state, answer| async move {
-        match call(&state, StoreOp::Take, item, state.store.take(&key)).await {
+    in_task(state, StoreOp::Take, item, by, |state, answer| async move {
+        let awaited = || !answer.is_closed();
+        let taking = state.store.take(&key, awaited);
+        match call(&state, StoreOp::Take, item, by, taking).await {
             Ok(Some(taken)) => {
                 let size = size(&taken.blob);
                 // The permit was taken for the largest blob there can be.
                 permit.trim(size);
+                let done = Done::Revealed {
+                    item,
+                    size,
+                    remaining: taken.remaining,
+                };
                 let revealed = Revealed {
                     body: Bytes::from_owner(Outbound {
                         blob: taken.blob,
@@ -892,11 +953,7 @@ async fn take(
                     }),
                     remaining: taken.remaining,
                     expires_in: taken.expires_in,
-                    receipt: Receipt::of(Done::Revealed {
-                        item,
-                        size,
-                        remaining: taken.remaining,
-                    }),
+                    receipt: Receipt::of(done, by),
                 };
                 // If nobody is left to receive it, the blob comes back in
                 // the error and is dropped here, with all that it holds,
@@ -918,13 +975,13 @@ async fn take(
 }
 
 /// Destroys the item, if there is one.
-async fn remove(state: Arc<AppState>, key: StoreKey) -> Result<(), ApiError> {
-    let item = key.item_tag();
-    in_task(state, StoreOp::Delete, item, |state, answer| async move {
-        let deleted = call(&state, StoreOp::Delete, item, state.store.delete(&key)).await;
+async fn remove(state: Arc<AppState>, by: Requester, key: StoreKey) -> Result<(), ApiError> {
+    let (op, item) = (StoreOp::Delete, key.item_tag());
+    in_task(state, op, item, by, |state, answer| async move {
+        let deleted = call(&state, op, item, by, state.store.delete(&key)).await;
         let _ = answer.send(deleted.map(|_| ()));
         if deleted == Ok(true) {
-            telemetry::secret_deleted(item);
+            telemetry::secret_deleted(item, by);
         }
     })
     .await
@@ -1082,6 +1139,8 @@ mod tests {
 
     struct Reply {
         status: u16,
+        /// What the answer says in `X-Request-Id`.
+        request_id: String,
         retry_after: Option<String>,
         reads_remaining: Option<String>,
         body: Vec<u8>,
@@ -1119,6 +1178,7 @@ mod tests {
         assert!(header("content-security-policy").is_some());
         Reply {
             status: response.status().as_u16(),
+            request_id: header("x-request-id").unwrap(),
             retry_after: header("retry-after"),
             reads_remaining: header("x-reads-remaining"),
             // A copy: the buffer of a blob holds its permit and its slot.
@@ -1383,27 +1443,39 @@ mod tests {
         let app = app(&[], None);
         let (log, _guard) = Log::capture();
 
-        let id = send(&app, create("?ttl=600&reads=2", 1053)).await.id();
+        let stored = send(&app, create("?ttl=600&reads=2", 1053)).await;
+        let id = stored.id();
         let created = log.events("secret_created");
         assert_eq!(created.len(), 1);
         let item = created[0]["item"].as_str().unwrap().to_owned();
+        // Besides what was done, the line says who asked for it: the
+        // request, by the id that its answer carries, and its client.
         assert_eq!(
             created[0],
             serde_json::json!({
                 "item": item, "size": 1053, "ttl_secs": 600, "reads": 2, "delivered": true,
+                "request_id": stored.request_id, "client": PEER,
             })
         );
         // The tag opens nothing: it is no part of the id, nor the id of it.
         assert!(item.len() == 12 && item.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert!(!id.contains(&item));
 
-        assert_eq!(send(&app, reveal(&id)).await.status, 200);
-        assert_eq!(send(&app, reveal(&id)).await.status, 200);
+        let first = send(&app, reveal(&id)).await;
+        let second = send(&app, reveal(&id)).await;
+        assert_eq!((first.status, second.status), (200, 200));
+        assert_ne!(first.request_id, second.request_id);
         assert_eq!(
             log.events("secret_revealed"),
             [
-                serde_json::json!({"item": item, "size": 1053, "remaining": 1, "delivered": true}),
-                serde_json::json!({"item": item, "size": 1053, "remaining": 0, "delivered": true}),
+                serde_json::json!({
+                    "item": item, "size": 1053, "remaining": 1, "delivered": true,
+                    "request_id": first.request_id, "client": PEER,
+                }),
+                serde_json::json!({
+                    "item": item, "size": 1053, "remaining": 0, "delivered": true,
+                    "request_id": second.request_id, "client": PEER,
+                }),
             ]
         );
         // A miss of an id that is one names the item it looked for; a miss
@@ -1421,7 +1493,8 @@ mod tests {
         // when it destroyed something.
         let other = send(&app, create("?reads=unlimited", 29)).await.id();
         assert_eq!(send(&app, reveal(&other)).await.status, 200);
-        assert_eq!(send(&app, delete(&other)).await.status, 204);
+        let destroyed = send(&app, delete(&other)).await;
+        assert_eq!(destroyed.status, 204);
         assert_eq!(send(&app, delete(&other)).await.status, 204);
         assert_eq!(send(&app, delete("no id")).await.status, 204);
         let created = log.events("secret_created");
@@ -1430,9 +1503,13 @@ mod tests {
         assert_eq!(created[1]["reads"], 255);
         assert_eq!(created[1]["ttl_secs"], 86_400);
         assert_eq!(log.events("secret_revealed")[2]["remaining"], 255);
+        // The line of the delete that destroyed the item names that
+        // request, and not one of the two that found nothing.
         assert_eq!(
             log.events("secret_deleted"),
-            [serde_json::json!({"item": other_item})]
+            [serde_json::json!({
+                "item": other_item, "request_id": destroyed.request_id, "client": PEER,
+            })]
         );
 
         assert_eq!(
@@ -1453,6 +1530,79 @@ mod tests {
         for id in [&id, &other] {
             assert!(!text.contains(&id[..16]) && !text.contains(&id[16..]));
         }
+        // And each of those lines is of the request whose own line has the
+        // same id: one `request` line, of the route that does such a thing.
+        let requests = log.events("request");
+        for (event, route) in [
+            ("secret_created", "/api/v1/secrets"),
+            ("secret_revealed", "/api/v1/secrets/reveal"),
+            ("secret_deleted", "/api/v1/secrets/delete"),
+        ] {
+            for line in log.events(event) {
+                let own: Vec<&Value> = requests
+                    .iter()
+                    .filter(|request| request["request_id"] == line["request_id"])
+                    .collect();
+                assert_eq!(own.len(), 1, "{event}");
+                assert_eq!(own[0]["route"], route);
+                assert_eq!(own[0]["client"], line["client"]);
+            }
+        }
+    }
+
+    /// What was done to a secret is on record with who asked for it,
+    /// whatever becomes of the `request` lines. Those are under a budget
+    /// that every refused request of anybody uses up, and here the log has
+    /// no budget at all: not one `request` line is written. The lines of
+    /// the create, the reveal and the delete are, and each names its
+    /// request, by the id that the client was given, and its client.
+    #[tokio::test(start_paused = true)]
+    async fn the_lines_of_a_secret_say_who_asked_when_no_request_line_is_written() {
+        // Behind a proxy the client is the one that the proxy names.
+        let behind_a_proxy = [
+            ("ST_LISTEN", "0.0.0.0:8080"),
+            ("ST_TRUSTED_PROXIES", "203.0.113.0/24"),
+        ];
+        let not_logged = [("ST_LOG_CLIENT_IP", "false")];
+        let named = "198.51.100.9";
+        let defaults: &[(&str, &str)] = &[];
+        for (settings, client) in [
+            (defaults, Some(PEER)),
+            (&behind_a_proxy[..], Some(named)),
+            (&not_logged[..], None),
+        ] {
+            let app = app(settings, None);
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = telemetry::capture(move || writer.clone(), 0);
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let through = |mut request: Request| {
+                let forwarded = HeaderValue::from_static("192.0.2.200, 198.51.100.9");
+                request.headers_mut().insert("x-forwarded-for", forwarded);
+                request
+            };
+
+            let stored = send(&app, through(create("?reads=unlimited", 64))).await;
+            let id = stored.id();
+            let opened = send(&app, through(reveal(&id))).await;
+            let destroyed = send(&app, through(delete(&id))).await;
+            assert_eq!((opened.status, destroyed.status), (200, 204));
+
+            assert_eq!(
+                log.names(),
+                ["secret_created", "secret_revealed", "secret_deleted"]
+            );
+            assert_eq!(log.events("request"), [] as [Value; 0]);
+            let lines = log.lines();
+            for (line, answer) in lines.iter().zip([&stored, &opened, &destroyed]) {
+                assert_eq!(line["request_id"], answer.request_id, "{line}");
+                assert_eq!(line.get("client"), client.map(Value::from).as_ref());
+            }
+            assert_eq!(log.text().contains(PEER), client == Some(PEER));
+            assert_eq!(log.text().contains(named), client == Some(named));
+            // What the client wrote into the header itself is nowhere.
+            assert!(!log.text().contains("192.0.2.200"));
+        }
     }
 
     // ----- a store that fails -----
@@ -1468,16 +1618,26 @@ mod tests {
     /// the item: for a reveal and a delete that is the item of the id that
     /// was asked for, and for a create it is that of an id which the
     /// service drew and told nobody.
+    ///
+    /// The line of an operation of which nothing is known says who asked
+    /// for it as well, like the lines of what was done to a secret: the
+    /// request, whose id `request_id` is, and its client. The line of one
+    /// that was not carried out does not, and nothing is lost with that:
+    /// no secret was touched.
     #[track_caller]
-    fn assert_names_its_item(log: &Log, event: &str, op: &str, kind: &str) {
+    fn assert_names_its_item(log: &Log, event: &str, op: &str, kind: &str, request_id: &str) {
         let lines = log.events(event);
         assert_eq!(lines.len(), 1, "{op} {kind}");
         let item = lines[0]["item"].as_str().unwrap();
         assert!(item.len() == 12 && item.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(
-            lines[0],
+        let expected = if event == "store_unanswered" {
+            serde_json::json!({
+                "op": op, "kind": kind, "item": item, "request_id": request_id, "client": PEER,
+            })
+        } else {
             serde_json::json!({"op": op, "kind": kind, "item": item})
-        );
+        };
+        assert_eq!(lines[0], expected, "{op} {kind}");
         if op != "put" {
             assert_eq!(item, the_item(), "{op} {kind}");
         }
@@ -1488,6 +1648,11 @@ mod tests {
     /// to a secret. The line names the item that the operation was about,
     /// and it is another line where the operation was sent and nothing says
     /// what became of it: a read may then be used up.
+    ///
+    /// `503 unavailable` comes with `Retry-After`, but for the one case in
+    /// which trying again can cost something: a reveal whose take was sent
+    /// and not answered. Sent again, it uses a second view, or finds
+    /// nothing where the first take has used the last.
     #[tokio::test]
     async fn a_failing_store_is_answered_by_the_kind_of_its_failure() {
         use StoreErrorKind::{Auth, Connection, Protocol, Server, Timeout};
@@ -1556,12 +1721,15 @@ mod tests {
                 let (log, _guard) = Log::capture();
                 let reply = send(&app, request).await;
                 reply.assert_error(status, code);
-                let retry_after = (code == "unavailable").then_some("5");
-                assert_eq!(reply.retry_after.as_deref(), retry_after);
+                let may_have_used_a_view =
+                    op == "take" && matches!(error, StoreError::Unanswered(_));
+                let invites = code == "unavailable" && !may_have_used_a_view;
+                let retry_after = invites.then_some("5");
+                assert_eq!(reply.retry_after.as_deref(), retry_after, "{error:?} {op}");
                 match line {
                     Some((event, kind)) => {
                         assert_eq!(log.names(), [event], "{error:?} {op}");
-                        assert_names_its_item(&log, event, op, kind);
+                        assert_names_its_item(&log, event, op, kind, &reply.request_id);
                     }
                     None => assert_eq!(log.names(), ["store_full"], "{error:?} {op}"),
                 }
@@ -1572,6 +1740,71 @@ mod tests {
                     (&status.into(), &code.into())
                 );
             }
+        }
+    }
+
+    /// A put or a take whose request has gone when the store comes to send
+    /// it is not sent, where the store is one that makes its operations
+    /// wait: nobody is left to hand the secret to, and a take would use a
+    /// view up for nobody. The store is told who waits by the answer of the
+    /// task, whose receiving end goes with the request.
+    ///
+    /// Nothing has failed then, and nothing was used. So no line of the
+    /// store is written, which is also every count of an error of the store:
+    /// they are counted where their lines are written. The line of the
+    /// request that was given up is the record. And whatever an upload held
+    /// is given back, as by every put that stored nothing.
+    #[tokio::test]
+    async fn a_put_or_a_take_whose_request_has_gone_is_not_sent_and_is_no_failure() {
+        let down = StoreError::Unavailable(StoreErrorKind::Connection);
+        let state = state(&TIGHT, Some(Failure::IfAwaited(down)));
+        let app = router(Arc::clone(&state));
+        // More often than there is room in flight, than one client has
+        // slots, and than the hour has uploads.
+        for round in 1..=6 {
+            let (log, _guard) = Log::capture();
+            poll_once_and_drop(app.clone().oneshot(create("", 1024))).await;
+            poll_once_and_drop(app.clone().oneshot(reveal(AN_ID))).await;
+            // The two store tasks run to their end.
+            tokio::task::yield_now().await;
+            assert_eq!(state.store().calls(), 2 * round);
+            assert_eq!(log.names(), [] as [&str; 0]);
+            let given_up = log.events("request");
+            assert_eq!(given_up.len(), 2);
+            for line in given_up {
+                assert_eq!(line["error"], "cancelled");
+            }
+        }
+
+        // The same store for a request that waits: its operation is sent,
+        // and what became of it is on record and in the answer. That
+        // either gets as far as the store shows that the six before it
+        // have given everything back.
+        for (op, request) in [("put", create("", 1024)), ("take", reveal(AN_ID))] {
+            let (log, _guard) = Log::capture();
+            let reply = send(&app, request).await;
+            reply.assert_error(503, "unavailable");
+            assert_eq!(reply.retry_after.as_deref(), Some("5"));
+            assert_eq!(log.names(), ["store_error"]);
+            assert_names_its_item(&log, "store_error", op, "connection", &reply.request_id);
+        }
+        assert_eq!(state.store().calls(), 14);
+    }
+
+    /// The answer of an operation that was not sent for want of anybody to
+    /// wait for it, should it ever reach somebody: the store was not
+    /// reached, so it is `503 unavailable` like every operation that was
+    /// not carried out, with the invitation to try again, and with no line
+    /// of a failure.
+    #[tokio::test]
+    async fn an_operation_that_was_not_sent_because_nobody_waited_is_no_error_of_the_store() {
+        let app = app(&[], Some(Failure::Error(StoreError::Abandoned)));
+        for (op, request) in operations() {
+            let (log, _guard) = Log::capture();
+            let reply = send(&app, request).await;
+            reply.assert_error(503, "unavailable");
+            assert_eq!(reply.retry_after.as_deref(), Some("5"), "{op}");
+            assert_eq!(log.names(), [] as [&str; 0], "{op}");
         }
     }
 
@@ -1591,16 +1824,22 @@ mod tests {
             // A log without any budget: whatever has one is dropped.
             let subscriber = telemetry::capture(move || writer.clone(), 0);
             let _guard = tracing::subscriber::set_default(subscriber);
+            let mut answered = Vec::new();
             for _ in 0..3 {
                 let reply = send(&app, reveal(AN_ID)).await;
                 reply.assert_error(503, "unavailable");
+                answered.push(reply.request_id);
             }
             let lines = log.lines();
             assert_eq!(lines.len(), written, "{error:?}");
-            for line in lines {
+            for (line, request_id) in lines.iter().zip(&answered) {
                 assert_eq!(line["event"], "store_unanswered");
                 assert_eq!(line["op"], "take");
                 assert_eq!(line["item"], the_item());
+                // No `request` line was written here, and this one says
+                // by itself who asked.
+                assert_eq!(line["request_id"], *request_id);
+                assert_eq!(line["client"], PEER);
             }
         }
     }
@@ -1608,7 +1847,9 @@ mod tests {
     /// A store keeps to its own time, and this is what becomes of one that
     /// does not: the call is given up when the time is over that an
     /// operation has in all, for its turn and for itself. Nothing is known
-    /// of the operation then, and the line says so.
+    /// of the operation then, and the line says so. For a reveal that is a
+    /// take which may have used a view, so its answer invites nobody to
+    /// send it again.
     #[tokio::test(start_paused = true)]
     async fn a_store_that_does_not_answer_is_given_up_after_the_time_of_an_operation() {
         let app = app(&[], Some(Failure::Hang));
@@ -1617,13 +1858,14 @@ mod tests {
             let started = Instant::now();
             let reply = send(&app, request).await;
             reply.assert_error(503, "unavailable");
-            assert_eq!(reply.retry_after.as_deref(), Some("5"));
+            let retry_after = (op != "take").then_some("5");
+            assert_eq!(reply.retry_after.as_deref(), retry_after, "{op}");
             // 5 s, and the largest blob at 4 MiB/s: 2.5 s for 10 MiB. And
             // as long again for a turn. That is before the request's own
             // deadline, so the client is told.
             assert_eq!(started.elapsed(), Duration::from_secs(15), "{op}");
             assert_eq!(log.names(), ["store_unanswered"]);
-            assert_names_its_item(&log, "store_unanswered", op, "timeout");
+            assert_names_its_item(&log, "store_unanswered", op, "timeout", &reply.request_id);
         }
     }
 
@@ -1638,7 +1880,7 @@ mod tests {
             // Whatever else is running in this process may have the panic
             // hook that logs a line of its own at this moment. How far the
             // operation had come when its task panicked is not known.
-            assert_names_its_item(&log, "store_unanswered", op, "internal");
+            assert_names_its_item(&log, "store_unanswered", op, "internal", &reply.request_id);
             let request = &log.events("request")[0];
             assert_eq!(request["error"], "internal");
             assert!(!log.text().contains("told to panic"));
@@ -1746,13 +1988,17 @@ mod tests {
         let created = log.events("secret_created");
         assert_eq!(created.len(), 1);
         let item = created[0]["item"].clone();
+        // The requester has gone, and the line still says who it was: the
+        // request whose own line says that it was given up, and its client.
+        let given_up = &log.events("request")[0];
+        assert_eq!(given_up["error"], "cancelled");
         assert_eq!(
             created[0],
             serde_json::json!({
                 "item": item, "size": 1024, "ttl_secs": 60, "reads": 3, "delivered": false,
+                "request_id": given_up["request_id"], "client": PEER,
             })
         );
-        assert_eq!(log.events("request")[0]["error"], "cancelled");
         drop(guard);
 
         // It is stored, so it is charged: the hour's one upload is used,
@@ -1778,7 +2024,11 @@ mod tests {
         assert_eq!(revealed[0]["delivered"], false);
         assert_eq!(revealed[0]["remaining"], 0);
         assert_eq!(revealed[0]["size"], 1024);
-        assert_eq!(log.events("request")[0]["error"], "cancelled");
+        // Who used the read up is on record, though nobody was handed it.
+        let given_up = &log.events("request")[0];
+        assert_eq!(given_up["error"], "cancelled");
+        assert_eq!(revealed[0]["request_id"], given_up["request_id"]);
+        assert_eq!(revealed[0]["client"], PEER);
         drop(guard);
         // The read is gone, and the blob that nobody took holds nothing:
         // the next reveal is a miss, not `busy`, however often it is tried.
@@ -1809,6 +2059,9 @@ mod tests {
         assert_eq!(log.names(), [] as [&str; 0]);
 
         drop(waiting);
+        assert_eq!(log.names(), ["secret_revealed"]);
+        let cancelled = log.events("request").pop().unwrap();
+        assert_eq!(cancelled["error"], "cancelled");
         assert_eq!(
             log.events("secret_revealed"),
             [serde_json::json!({
@@ -1816,11 +2069,10 @@ mod tests {
                 "size": 1024,
                 "remaining": 0,
                 "delivered": false,
+                "request_id": cancelled["request_id"],
+                "client": PEER,
             })]
         );
-        assert_eq!(log.names(), ["secret_revealed"]);
-        let cancelled = log.events("request").pop().unwrap();
-        assert_eq!(cancelled["error"], "cancelled");
         drop(guard);
         // The read is gone, and the blob that nobody took holds nothing:
         // the next reveal is a miss, not `busy`, however often it is tried.
@@ -1848,6 +2100,8 @@ mod tests {
         drop(waiting);
         let created = log.events("secret_created");
         assert_eq!(created.len(), 1);
+        let cancelled = &log.events("request")[0];
+        assert_eq!(cancelled["error"], "cancelled");
         assert_eq!(
             created[0],
             serde_json::json!({
@@ -1856,9 +2110,10 @@ mod tests {
                 "ttl_secs": 60,
                 "reads": 3,
                 "delivered": false,
+                "request_id": cancelled["request_id"],
+                "client": PEER,
             })
         );
-        assert_eq!(log.events("request")[0]["error"], "cancelled");
     }
 
     #[tokio::test]
@@ -1871,6 +2126,13 @@ mod tests {
         // The delete runs before the take that this reveal then waits for.
         assert_eq!(send(&app, reveal(&id)).await.status, 404);
         assert_eq!(log.names(), ["secret_deleted", "reveal_miss"]);
+        // Who destroyed the item is on record: the request that was given
+        // up, which is the first of the two that were logged.
+        let given_up = &log.events("request")[0];
+        assert_eq!(given_up["error"], "cancelled");
+        let deleted = &log.events("secret_deleted")[0];
+        assert_eq!(deleted["request_id"], given_up["request_id"]);
+        assert_eq!(deleted["client"], PEER);
     }
 
     // ----- what the end of the process waits for -----
@@ -1932,6 +2194,9 @@ mod tests {
             let started = Instant::now();
             let reply = send(&app, request).await;
             reply.assert_error(503, "unavailable");
+            // Nothing was sent, a take as little as the others: each may
+            // be tried again.
+            assert_eq!(reply.retry_after.as_deref(), Some("5"), "{op}");
             // At once, and without a word to the store.
             assert_eq!(started.elapsed(), Duration::ZERO, "{op}");
             assert_eq!(state.store().calls(), 1, "{op}");
@@ -1982,10 +2247,25 @@ mod tests {
         // In whatever order the runtime let go of the three.
         let mut lines = log.events("store_unanswered");
         lines.sort_by_key(|line| line["op"].as_str().map(str::to_owned));
-        for (line, op) in lines.iter().zip(["delete", "put", "take"]) {
+        // Each says who asked for it, though its request has long gone:
+        // the request of its route whose own line says that it was given
+        // up, and the client of that request.
+        let given_up = log.events("request");
+        assert_eq!(given_up.len(), 4);
+        let routes = [
+            "/api/v1/secrets/delete",
+            "/api/v1/secrets",
+            "/api/v1/secrets/reveal",
+        ];
+        for ((line, op), route) in lines.iter().zip(["delete", "put", "take"]).zip(routes) {
             assert_eq!(line["op"], op);
             assert_eq!(line["kind"], "timeout");
             assert_eq!(line["item"].as_str().map(str::len), Some(12));
+            // The first request of that route: the fourth request, whose
+            // task never ran, is a second reveal.
+            let request = given_up.iter().find(|request| request["route"] == route);
+            assert_eq!(line["request_id"], request.unwrap()["request_id"], "{op}");
+            assert_eq!(line["client"], PEER, "{op}");
         }
         assert_eq!(
             (&lines[0]["item"], &lines[2]["item"]),

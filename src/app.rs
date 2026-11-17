@@ -37,7 +37,7 @@ use crate::{
     config::Config,
     limits::{self, Client, ClientCounters, CounterGuard, Inflight, RateLimits, Resolved},
     store::Store,
-    telemetry::{self, ErrorCode, Outcome, RequestLog, Route},
+    telemetry::{self, ErrorCode, Outcome, RequestLog, Requester, Route},
     types::RequestId,
 };
 
@@ -75,7 +75,10 @@ pub struct AppState {
     /// this comment to the code.
     pub(crate) transfers: ClientCounters,
     pub(crate) inflight: Inflight,
-    /// Connections in progress, counted per client. One client may have 64.
+    /// Connections in progress, counted per client. One client may have an
+    /// eighth of the `ST_MAX_CONNECTIONS` that the listener of the
+    /// application serves at a time, which is 64 with the default settings
+    /// (`limits::connections_per_client`).
     ///
     /// Two places count with this one instance, so that the number is the
     /// same however a client's requests arrive. The accept loop counts the
@@ -130,7 +133,7 @@ impl AppState {
                 config.inflight_reveal_bytes(),
                 config.max_secret_bytes,
             ),
-            connections: Arc::new(ClientCounters::connections()),
+            connections: Arc::new(ClientCounters::connections(config.max_connections)),
             store_tasks: Arc::default(),
             draining: AtomicBool::new(false),
             config,
@@ -239,6 +242,11 @@ impl AppState {
 pub(crate) struct RequestContext {
     /// Whom the request comes from, as far as that can be known.
     pub(crate) client: Resolved,
+    /// The request and its client as the lines of the log name them: the
+    /// id that the answer carries in `X-Request-Id`, and the client of the
+    /// `request` line. What the request does to a secret is logged with
+    /// both.
+    pub(crate) requester: Requester,
     body_bytes_read: Arc<AtomicU64>,
 }
 
@@ -499,18 +507,24 @@ async fn context(State(state): State<Arc<AppState>>, mut request: Request, next:
         });
     // The body of a response to HEAD is cut off further out.
     let head = request.method() == Method::HEAD;
+    // One value for every line that names this request: its own, and those
+    // of what it does to a secret.
+    let requester = Requester {
+        request_id,
+        client: state
+            .config
+            .loggable_client(asking.map_or(NO_PEER, |(_, client)| client.address)),
+    };
     let mut access = AccessLine {
         line: RequestLog {
-            request_id,
+            request_id: requester.request_id,
             method: telemetry::Method::from(request.method()),
             route: label(&request),
             outcome: Outcome::Cancelled,
             duration: Duration::ZERO,
             bytes_in: 0,
             bytes_out: 0,
-            client: state
-                .config
-                .loggable_client(asking.map_or(NO_PEER, |(_, client)| client.address)),
+            client: requester.client,
         },
         started: Instant::now(),
         body_bytes_read: Arc::clone(&body_bytes_read),
@@ -524,6 +538,7 @@ async fn context(State(state): State<Arc<AppState>>, mut request: Request, next:
             Some(_slot) => {
                 request.extensions_mut().insert(RequestContext {
                     client,
+                    requester,
                     body_bytes_read,
                 });
                 next.run(request).await
@@ -1081,59 +1096,73 @@ mod tests {
     /// A request that is turned away because its client has as many
     /// requests in progress as it may have connections is logged like any
     /// other: it was a request, and its client is named.
+    ///
+    /// How many that is follows the places of the application's listener,
+    /// as it does for a client that connects itself: an eighth of
+    /// `ST_MAX_CONNECTIONS`, which is 64 with the default settings and 3
+    /// of 24.
     #[tokio::test(start_paused = true)]
     async fn a_request_beyond_its_clients_connections_is_answered_at_once_and_logged() {
-        let router = app(BEHIND_A_PROXY);
-        let client = "192.0.2.44";
-        // As many requests in progress as one client may have connections:
-        // uploads that are refused for their lifetime and then read away,
-        // while their bodies do not arrive. Each is polled once, which
-        // takes it as far as the wait for its body, and is then kept.
-        let mut held = Vec::new();
-        for _ in 0..limits::CONNECTIONS_PER_CLIENT {
-            let request = from(PROXY, "POST", "/api/v1/secrets?ttl=1")
+        for (places, cap) in [("512", 64), ("24", 3)] {
+            let mut settings = BEHIND_A_PROXY.to_vec();
+            settings.push(("ST_MAX_CONNECTIONS", places));
+            let router = app(&settings);
+            let client = "192.0.2.44";
+            // As many requests in progress as one client may have
+            // connections: uploads that are refused for their lifetime and
+            // then read away, while their bodies do not arrive. Each is
+            // polled once, which takes it as far as the wait for its body,
+            // and is then kept.
+            let mut held = Vec::new();
+            for _ in 0..cap {
+                let request = from(PROXY, "POST", "/api/v1/secrets?ttl=1")
+                    .header("x-forwarded-for", client)
+                    .header("content-type", "application/octet-stream")
+                    .header("content-length", 100)
+                    .body(Stalled(Some(Bytes::from_static(&[1; 10]))))
+                    .unwrap();
+                let mut pending = Box::pin(router.clone().oneshot(request));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending(), "{places}");
+                    Poll::Ready(())
+                })
+                .await;
+                held.push(pending);
+            }
+
+            let (log, guard) = Log::capture();
+            let started = Instant::now();
+            let request = from(PROXY, "POST", "/api/v1/secrets?ttl=60")
                 .header("x-forwarded-for", client)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", 100)
                 .body(Stalled(Some(Bytes::from_static(&[1; 10]))))
                 .unwrap();
-            let mut pending = Box::pin(router.clone().oneshot(request));
-            std::future::poll_fn(|cx| {
-                assert!(pending.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-            held.push(pending);
+            let reply = send(&router, request).await;
+            reply.assert_error(503, "busy");
+            assert_eq!(reply.header("retry-after"), "2");
+            // At once: its body would never have ended.
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            let line = log.request();
+            assert_eq!(line["status"], 503);
+            assert_eq!(line["error"], "busy");
+            assert_eq!(line["method"], "POST");
+            assert_eq!(line["route"], "/api/v1/secrets");
+            assert_eq!(line["client"], client);
+            assert_eq!(line["bytes_in"], 0);
+            assert_eq!(line["request_id"], reply.header("x-request-id"));
+            drop(guard);
+            // Another client that the same proxy names has a share of its
+            // own.
+            let reply = send(&router, through_proxy("GET", "/healthz", "192.0.2.45")).await;
+            assert_eq!(reply.status, 200, "{places}");
+
+            // The requests in progress are dropped, as they are when their
+            // connections go, and the client is served again.
+            drop(held);
+            let reply = send(&router, through_proxy("GET", "/healthz", client)).await;
+            assert_eq!(reply.status, 200, "{places}");
         }
-
-        let (log, guard) = Log::capture();
-        let started = Instant::now();
-        let request = from(PROXY, "POST", "/api/v1/secrets?ttl=60")
-            .header("x-forwarded-for", client)
-            .header("content-type", "application/octet-stream")
-            .header("content-length", 100)
-            .body(Stalled(Some(Bytes::from_static(&[1; 10]))))
-            .unwrap();
-        let reply = send(&router, request).await;
-        reply.assert_error(503, "busy");
-        assert_eq!(reply.header("retry-after"), "2");
-        // At once: its body would never have ended.
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        let line = log.request();
-        assert_eq!(line["status"], 503);
-        assert_eq!(line["error"], "busy");
-        assert_eq!(line["method"], "POST");
-        assert_eq!(line["route"], "/api/v1/secrets");
-        assert_eq!(line["client"], client);
-        assert_eq!(line["bytes_in"], 0);
-        assert_eq!(line["request_id"], reply.header("x-request-id"));
-        drop(guard);
-
-        // The requests in progress are dropped, as they are when their
-        // connections go, and the client is served again.
-        drop(held);
-        let reply = send(&router, through_proxy("GET", "/healthz", client)).await;
-        assert_eq!(reply.status, 200);
     }
 
     /// A request whose handler panics gives its place among its client's
@@ -1144,11 +1173,14 @@ mod tests {
             panic!("{PANIC_CANARY}");
         }
         let routes = Router::new().route("/panics", get(panics));
-        let router = layered(routes, state_with(BEHIND_A_PROXY, None));
+        let state = state_with(BEHIND_A_PROXY, None);
+        let cap = limits::connections_per_client(state.config.max_connections);
+        assert_eq!(cap, 64);
+        let router = layered(routes, state);
         let client = "192.0.2.44";
         // More of them than one client may have connections. Had any kept
         // its place, the last ones would be turned away with a 503.
-        for _ in 0..limits::CONNECTIONS_PER_CLIENT + 6 {
+        for _ in 0..cap + 6 {
             let reply = send(&router, through_proxy("GET", "/panics", client)).await;
             reply.assert_error(500, "internal");
         }
