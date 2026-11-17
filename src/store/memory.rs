@@ -1667,6 +1667,53 @@ mod tests {
         assert_eq!(count.now(), (3, 3));
     }
 
+    /// The buffer that a put brings is given back when the store has let go
+    /// of its lock, whether the blob was stored or refused. To give back
+    /// the buffer of a large upload takes a moment, and no other request is
+    /// to wait for that.
+    #[test]
+    fn the_buffer_of_a_put_is_given_back_when_the_lock_is_free() {
+        /// The buffer of an upload. When it is given back, it notes whether
+        /// the lock of the store was held at that moment.
+        struct Watched {
+            bytes: Bytes,
+            store: Arc<MemoryStore>,
+            under_the_lock: Arc<Mutex<Vec<bool>>>,
+        }
+
+        impl AsRef<[u8]> for Watched {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                let held = is_held(&self.store.inner);
+                self.under_the_lock.lock().unwrap().push(held);
+            }
+        }
+
+        let (store, _) = isolated(ROOMY);
+        let store = Arc::new(store);
+        let under_the_lock = Arc::new(Mutex::new(Vec::new()));
+        let buffer = |first: u8| {
+            Bytes::from_owner(Watched {
+                bytes: pattern(5000, first),
+                store: Arc::clone(&store),
+                under_the_lock: Arc::clone(&under_the_lock),
+            })
+        };
+
+        // A put that is stored, and one that is refused: its key is taken.
+        store.put(&key(1), buffer(1), ONCE, HOUR).unwrap();
+        let refused = store.put(&key(1), buffer(2), ONCE, HOUR);
+        assert_eq!(refused, Err(StoreError::Conflict));
+        assert_eq!(*under_the_lock.lock().unwrap(), [false, false]);
+        // The store has its own copy of the first.
+        assert!(store.take(&key(1)).unwrap().blob == pattern(5000, 1));
+    }
+
     /// The chunks of a list are dropped in a loop, and not each from within
     /// the drop of the one before it: a list of 20,000 goes on a stack of
     /// 64 KiB, which a call for each chunk would overflow many times over.

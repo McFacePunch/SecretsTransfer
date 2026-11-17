@@ -60,7 +60,7 @@ use rustls::ServerConfig;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tokio_rustls::TlsAcceptor;
@@ -81,6 +81,15 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest request head. This service sets no cookies and has no long
 /// paths, so what a browser sends it is a fraction of this.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+/// The most header lines that a request head may have, however short they
+/// are: to one more, hyper answers 431 by itself. It is hyper's own number,
+/// written out because the memory ceiling counts on it
+/// (`Config::worst_case_memory_bytes`: every header name that is no
+/// standard one is a block of its own). It is also the most that hyper
+/// parses without an allocation: for a larger number it allocates the table
+/// of the lines with every request.
+const MAX_HEADER_LINES: usize = 100;
 
 /// hyper refuses a read buffer that may not grow to this, with a panic.
 const MIN_READ_BUFFER_BYTES: usize = 8192;
@@ -229,6 +238,26 @@ impl ClientCap {
     }
 }
 
+/// What a connection holds until it ends, however it ends: its place among
+/// its client's connections, its count in the gauge, and its place among
+/// the listener's connections.
+///
+/// They are given back in the order in which they stand here, which is the
+/// order in which the fields of a value are dropped. The accept loop waits
+/// for a place of the listener and is woken in the moment in which one
+/// comes back, on whatever thread it runs. The client's slot is back by
+/// then. So a connection that had to wait for a place is never turned away
+/// for the connection that made room for it, and where a client's share is
+/// every place of the listener, nobody is turned away at the cap
+/// (`limits::connections_per_client`). The gauge stands between the two:
+/// when every place is back, the gauge is back as well, and when the gauge
+/// shows that a connection has gone, its client can have another.
+struct Held {
+    _slot: CounterGuard,
+    _open: telemetry::ConnectionGuard<'static>,
+    _permit: OwnedSemaphorePermit,
+}
+
 /// The application as one connection is served it: every request carries
 /// the address of the connection's peer.
 type Application = TowerToHyperService<AddExtension<Router, ConnectInfo<SocketAddr>>>;
@@ -289,6 +318,7 @@ fn protocol(limits: &Limits) -> http1::Builder {
     http.timer(TokioTimer::new())
         .header_read_timeout(limits.request_head)
         .max_header_size(limits.max_header_bytes)
+        .max_headers(MAX_HEADER_LINES)
         .max_buf_size(limits.read_buffer_bytes())
         .keep_alive(false)
         // hyper's default, written out because it is a choice. A client that
@@ -508,15 +538,14 @@ pub async fn serve_with_client_cap(
         let closing = closing.subscribe();
 
         tokio::spawn(async move {
-            // What a connection holds until it ends, however it ends: its
-            // place among the listener's connections, its count in the
-            // gauge, and its place among its client's. They are given back
-            // in the reverse of this order. So when every permit is back,
-            // the gauge is back as well, and when the gauge shows that a
-            // connection has gone, its client can have another.
-            let _permit = permit;
-            let _open = telemetry::metrics().connection_opened();
-            let _slot = slot;
+            // Kept until the task ends, however it ends, and then given
+            // back in the order that `Held` says: the client's slot before
+            // the place of the listener.
+            let _held = Held {
+                _slot: slot,
+                _open: telemetry::metrics().connection_opened(),
+                _permit: permit,
+            };
             let ended = connection(tcp, tls_config, &http, application, closing, &limits);
             if let Some(failure) = ended.await {
                 telemetry::metrics().connection_failed(failure);
@@ -564,7 +593,7 @@ mod tests {
     use crate::{
         app::{AppState, router},
         config::CONNECTION_MEMORY_BYTES,
-        limits::Cidr,
+        limits::{Cidr, Client},
         store::{MemoryStore, Store},
     };
 
@@ -831,6 +860,63 @@ mod tests {
         assert_eq!(CONNECTION_MEMORY_BYTES, 384 * 1024);
         assert!(a_body_arrives <= CONNECTION_MEMORY_BYTES);
         assert!(a_blob_is_sent <= CONNECTION_MEMORY_BYTES);
+    }
+
+    // ----- what a connection gives back -----
+
+    /// A connection gives its client's slot back before its place among the
+    /// listener's connections. The accept loop waits for that place, and the
+    /// semaphore wakes whoever waits for a permit from within the drop of
+    /// the permit that is given back. So the waker of this test is woken as
+    /// the loop is, and asks at that moment whether the client could have a
+    /// connection.
+    #[test]
+    fn a_connection_gives_its_clients_slot_back_before_its_place() {
+        use std::task::{Context, Wake, Waker};
+
+        /// Notes, whenever it is woken, whether the client's slot was free.
+        struct Probe {
+            counters: Arc<ClientCounters>,
+            client: Client,
+            slot_was_free: Mutex<Vec<bool>>,
+        }
+
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                let free = self.counters.try_acquire(self.client).is_some();
+                self.slot_was_free.lock().unwrap().push(free);
+            }
+        }
+
+        // The gauge that a connection is counted in belongs to the process.
+        let _turn = SERVING.lock().unwrap_or_else(PoisonError::into_inner);
+        // A listener of one place, which is also all that one client has.
+        let places = Arc::new(Semaphore::new(1));
+        let counters = Arc::new(ClientCounters::connections(1));
+        let client = TrustedProxies::Unset.peer_client("203.0.113.7".parse().unwrap());
+        let held = Held {
+            _slot: counters.try_acquire(client).unwrap(),
+            _open: telemetry::metrics().connection_opened(),
+            _permit: Arc::clone(&places).try_acquire_owned().unwrap(),
+        };
+        assert!(counters.try_acquire(client).is_none());
+
+        // The loop waits for the place.
+        let probe = Arc::new(Probe {
+            counters: Arc::clone(&counters),
+            client,
+            slot_was_free: Mutex::default(),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut context = Context::from_waker(&waker);
+        let mut place = pin!(Arc::clone(&places).acquire_owned());
+        assert!(place.as_mut().poll(&mut context).is_pending());
+
+        // The connection ends. The loop is woken once, for the place that
+        // it then has, and the client's slot was free by then.
+        drop(held);
+        assert_eq!(*probe.slot_was_free.lock().unwrap(), [true]);
+        assert!(place.as_mut().poll(&mut context).is_ready());
     }
 
     // ----- accept errors -----
@@ -1188,6 +1274,24 @@ mod tests {
         let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         let (status, failure) = piped(limits, preface).await.end().await;
         assert_eq!((status.as_str(), failure), ("", Some(Malformed)));
+
+        // A head of a hundred header lines is served, however short they
+        // are. One line more is a head that is too large, although it has
+        // less than a kilobyte.
+        let with_lines = |count: usize| {
+            let mut head = b"GET /healthz HTTP/1.1\r\nHost: test\r\n".to_vec();
+            for line in 1..count {
+                head.extend_from_slice(format!("X-{line}: a\r\n").as_bytes());
+            }
+            head.extend_from_slice(b"\r\n");
+            head
+        };
+        assert!(with_lines(101).len() < 1024);
+        let (status, failure) = piped(limits, &with_lines(100)).await.end().await;
+        assert_eq!((status.as_str(), failure), ("HTTP/1.1 200 OK", None));
+        let (status, failure) = piped(limits, &with_lines(101)).await.end().await;
+        assert_eq!(status, "HTTP/1.1 431 Request Header Fields Too Large");
+        assert_eq!(failure, Some(HeadTooLarge));
 
         // A head of the largest size that a head may have is served: the
         // read buffer, which is held to the same size, takes all of it.

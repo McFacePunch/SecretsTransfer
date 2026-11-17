@@ -788,13 +788,13 @@ async fn exchange_tls(client: &TlsConnector, address: SocketAddr, request: &[u8]
 // ---------------------------------------------------------------------------
 
 /// A request reaches the application as a complete head of HTTP/1.1, of no
-/// more than the size that a head may have, that arrived in time. Anything
-/// else ends below the application: without an answer, or with the bare
-/// answer of the HTTP library. Each is counted under what was wrong with
-/// it. For a request that is no HTTP, or too large, that count is the only
-/// trace there is. The head that did not come in time held a place of the
-/// listener for as long as it could, and has a line in the log that says
-/// from where.
+/// more than the size and the number of header lines that a head may have,
+/// that arrived in time. Anything else ends below the application: without
+/// an answer, or with the bare answer of the HTTP library. Each is counted
+/// under what was wrong with it. For a request that is no HTTP, or too
+/// large, that count is the only trace there is. The head that did not come
+/// in time held a place of the listener for as long as it could, and has a
+/// line in the log that says from where.
 #[test]
 fn a_head_that_is_late_too_large_or_no_http_never_reaches_the_application() {
     in_turn(async {
@@ -853,6 +853,28 @@ fn a_head_that_is_late_too_large_or_no_http_never_reaches_the_application() {
         })
         .await;
 
+        // A head may have a hundred header lines, however short they are.
+        // With a hundred it is served. With one more it gets the same bare
+        // answer and is counted in the same way, in under a kilobyte.
+        let with_lines = |count: usize| {
+            let mut head = b"GET /healthz HTTP/1.1\r\nHost: test\r\n".to_vec();
+            for line in 1..count {
+                head.extend_from_slice(format!("X-{line}: a\r\n").as_bytes());
+            }
+            head.extend_from_slice(b"\r\n");
+            head
+        };
+        assert!(with_lines(101).len() < 1024);
+        let served = exchange(listening.address, &with_lines(100)).await;
+        assert_eq!((served.status, &served.body[..]), (200, &b"ok\n"[..]));
+        exchange(listening.address, &with_lines(101))
+            .await
+            .assert_bare(431);
+        until("the head of too many lines is counted", || {
+            counted_as("head_too_large") == too_large + 2
+        })
+        .await;
+
         // A request line that is none.
         let garbled = exchange(listening.address, b"GARBAGE\r\n\r\n").await;
         garbled.assert_bare(400);
@@ -864,9 +886,10 @@ fn a_head_that_is_late_too_large_or_no_http_never_reaches_the_application() {
         listening.stop().await;
         assert_eq!(open_connections(), idle);
         assert_eq!(counted_as("head_timeout"), late + 1);
-        // None of the three reached the application, so none has the line of
-        // a request in the log, and the health check that was served is not
-        // written either. The one line is that of the head that was late.
+        assert_eq!(counted_as("head_too_large"), too_large + 2);
+        // None of the four reached the application, so none has the line of
+        // a request in the log, and the health checks that were served are
+        // not written either. The one line is that of the head that was late.
         assert_eq!(log.names(), ["connection_dropped"]);
         let late_head = ("head_timeout".to_owned(), Some("127.0.0.1".to_owned()));
         assert_eq!(log.dropped(), [late_head]);

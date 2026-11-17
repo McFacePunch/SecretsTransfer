@@ -1569,6 +1569,41 @@ fn the_service_ends_cleanly_on_sigint_as_well() {
     assert_eq!(log[3]["items_dropped"], 0);
 }
 
+/// The service gives its runtime the number of threads itself. A runtime
+/// that is given none takes the number from `TOKIO_WORKER_THREADS`, and
+/// panics at its start where the value there is no positive number: the
+/// process would end with exit code 101 before it had read a setting. That
+/// name is no setting of the service. With a word in it that is no number,
+/// the service starts, answers and ends as it does without, and `check`,
+/// which builds no runtime, prints what it prints without the name.
+#[test]
+fn the_service_takes_no_number_of_threads_from_the_environment() {
+    let no_number = ("TOKIO_WORKER_THREADS", "many");
+
+    let mut service = Service::start(&[], &[no_number]);
+    assert_eq!(service.get("/healthz").status, 200);
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(
+        events(&log),
+        [
+            "startup",
+            "store_warning",
+            "shutdown_started",
+            "shutdown_complete"
+        ]
+    );
+
+    let with_the_name = run(&["check"], &[no_number]);
+    let without = run(&["check"], &[]);
+    assert_eq!((without.code, without.stderr.as_str()), (Some(0), ""));
+    assert_eq!(with_the_name.code, Some(0));
+    assert_eq!(with_the_name.stderr, "");
+    assert_eq!(with_the_name.stdout, without.stdout);
+    assert_eq!(without.stdout_lines().len(), 25);
+}
+
 /// The store that the service builds has the quota of the settings: here
 /// room for one secret of the largest size, to the byte. That secret has
 /// 32 times the 2016 bytes that a chunk holds and 1024 more, so it takes 33
@@ -2990,14 +3025,12 @@ fn one_client_behind_a_proxy_has_64_requests_in_progress_and_no_more() {
 
     // On the two other listeners this host is the same proxy, and its
     // connections are not counted there either. Ten of them are open at
-    // once on the listener that redirects, where a client has eight, and
-    // four on the listener for the metrics, where a client has two. Each
-    // is taken before any of them has sent a word, and each is served: one
-    // that had been turned away would have no answer.
-    for (address, at_once, path, status) in
-        [(redirect, 10, "/s", 308), (metrics, 4, "/metrics", 200)]
-    {
-        let mut open: Vec<TcpStream> = (0..at_once).map(|_| connect(address)).collect();
+    // once on each, where a client has eight: on the listener that
+    // redirects, and on the listener for the metrics, whose 16 places have
+    // room for them. Each is taken before any of them has sent a word, and
+    // each is served: one that had been turned away would have no answer.
+    for (address, path, status) in [(redirect, "/s", 308), (metrics, "/metrics", 200)] {
+        let mut open: Vec<TcpStream> = (0..10).map(|_| connect(address)).collect();
         let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
         for connection in &mut open {
             connection.write_all(request.as_bytes()).unwrap();
@@ -4505,6 +4538,136 @@ fn the_acl_of_the_reference_stack_switches_the_default_user_off() {
     assert_eq!(values, r#""$user" "$hash" "$rules" >"$acl""#);
     assert_eq!(assigned("user"), ["st-app"]);
     assert_eq!(assigned("rules"), [format!("'{APPLICATION}'")]);
+}
+
+/// The lines of the section `[name]` of a file that is written in sections,
+/// as a unit of systemd and the manifest of this crate are: those between
+/// the line that names the section and the next line that begins one.
+fn section<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let heading = format!("[{name}]");
+    let below = text.lines().skip_while(|line| *line != heading).skip(1);
+    below.take_while(|line| !line.starts_with('[')).collect()
+}
+
+/// The unit of the reference deployment lets the service write no core dump
+/// and use no swap: either would put what the process holds on a disk. Each
+/// of the two lines stands in the section of the service, once, so that no
+/// second line of that name sets something else.
+///
+/// Like the three tests after it, this is a rule about the text of a file.
+/// It starts nothing: what systemd, Docker or Cargo makes of the lines is
+/// not shown here.
+#[test]
+fn the_unit_of_the_reference_deployment_allows_no_core_dump_and_no_swap() {
+    let unit = include_str!("../deploy/systemd/secrets-transfer.service");
+    let service = section(unit, "Service");
+    for (name, value) in [("LimitCORE", "0"), ("MemorySwapMax", "0")] {
+        let set = service
+            .iter()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+        assert_eq!(set.collect::<Vec<_>>(), [value], "{name}");
+    }
+}
+
+/// The Compose file of the reference stack, without its comments and its
+/// empty lines.
+fn compose_file() -> Vec<&'static str> {
+    let file = include_str!("../deploy/compose/compose.yaml");
+    let lines = file.lines().filter(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with('#')
+    });
+    lines.collect()
+}
+
+/// What stands under `key` in `lines` of the Compose file: the lines that
+/// follow the line `key:` and are indented by two spaces more, without
+/// those two spaces. So what is under a key can be asked for a key of its
+/// own in the same way.
+fn under<'a>(lines: &[&'a str], key: &str) -> Vec<&'a str> {
+    let heading = format!("{key}:");
+    let below = lines.iter().skip_while(|line| **line != heading).skip(1);
+    below.map_while(|line| line.strip_prefix("  ")).collect()
+}
+
+/// Every service of the reference stack has a limit for its memory and the
+/// same limit for memory and swap together, which leaves it no swap, and
+/// may write no core dump: neither a shortage of memory nor a crash puts
+/// what the stack holds on the host's disk.
+#[test]
+fn every_service_of_the_reference_stack_has_no_swap_and_no_core_dump() {
+    let services = under(&compose_file(), "services");
+    for name in ["caddy", "app", "valkey"] {
+        let service = under(&services, name);
+        // What the service sets `key` to, wherever it does.
+        let set = |key: &str| -> Vec<&str> {
+            let lines = service.iter();
+            let values = lines.filter_map(|line| line.strip_prefix(key)?.strip_prefix(": "));
+            values.collect()
+        };
+        let memory = set("mem_limit");
+        assert_eq!(memory.len(), 1, "{name}");
+        assert_eq!(set("memswap_limit"), memory, "{name}");
+        let limits = under(&service, "ulimits");
+        assert!(limits.contains(&"core: 0"), "{name}: {limits:?}");
+    }
+}
+
+/// In the reference stack nothing but the application reaches the store.
+/// The stack has three services: the proxy, the application and the store's
+/// server. The last two publish no port. The store's server is on the
+/// network of the store and on no other, and the proxy is on the two
+/// others. And neither of the two networks behind the proxy has a route to
+/// or from the outside, or lets the host have an address on it.
+#[test]
+fn nothing_but_the_application_reaches_the_store_of_the_reference_stack() {
+    let file = compose_file();
+    let services = under(&file, "services");
+    // What stands at the first level under a key: the names of the
+    // services, and of the networks that a service is on.
+    let names = |lines: &[&'static str]| -> Vec<&'static str> {
+        let first_level = lines.iter().filter(|line| !line.starts_with(' '));
+        first_level
+            .map(|line| line.split(':').next().unwrap_or_default())
+            .collect()
+    };
+    assert_eq!(names(&services), ["caddy", "app", "valkey"]);
+    for name in ["app", "valkey"] {
+        let service = under(&services, name);
+        let publishes = service.iter().any(|line| line.starts_with("ports:"));
+        assert!(!publishes, "{name} publishes a port");
+    }
+    let of_the_store = under(&under(&services, "valkey"), "networks");
+    assert_eq!(of_the_store, ["- store"]);
+    let of_the_proxy = under(&under(&services, "caddy"), "networks");
+    assert_eq!(names(&of_the_proxy), ["public", "edge"]);
+
+    let networks = under(&file, "networks");
+    for name in ["edge", "store"] {
+        let network = under(&networks, name);
+        assert!(network.contains(&"internal: true"), "{name}: {network:?}");
+        let options = under(&network, "driver_opts");
+        let host_kept_off = r#"com.docker.network.bridge.inhibit_ipv4: "true""#;
+        assert!(options.contains(&host_kept_off), "{name}: {options:?}");
+    }
+}
+
+/// A build for release keeps the checks for overflow. The memory store
+/// rests on that: a counter of its chunks that has drifted is then a panic
+/// in the released binary too, and not a number that wraps round
+/// (`src/store/memory.rs`). The tests are built in another profile, which
+/// has those checks whatever this one says, so nothing but this reading of
+/// the manifest would notice the line gone: it stands in the profile of a
+/// release, and no further section sets a part of that profile again.
+#[test]
+fn a_build_for_release_keeps_the_checks_for_overflow() {
+    let manifest = include_str!("../Cargo.toml");
+    let release = section(manifest, "profile.release");
+    assert!(release.contains(&"overflow-checks = true"), "{release:?}");
+    let set_again = manifest
+        .lines()
+        .any(|line| line.trim_start().starts_with("[profile.release."));
+    assert!(!set_again, "a second section for the profile of a release");
 }
 
 /// A user of one test's own on the tests' server, which is removed again

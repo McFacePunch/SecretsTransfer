@@ -20,7 +20,7 @@ use std::{fmt, future::Future, sync::Arc, time::Duration};
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version, header},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -179,6 +179,12 @@ fn has_media_type(headers: &HeaderMap, expected: &str) -> bool {
 /// `Content-Length`, if that is a plain number. The length cannot be slipped
 /// past this by sending `Transfer-Encoding` as well, because hyper removes
 /// `Content-Length` from such a request.
+///
+/// On a connection hyper judges the header before the application does.
+/// What reaches the application has no `Content-Length` or one: lines that
+/// give the same number are folded into one, and a request with any other
+/// form of the header is answered by hyper and never reaches it. The rule
+/// here is the application's own, and holds whatever it is handed.
 pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
     let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
@@ -190,11 +196,17 @@ pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
 /// Whether the client waits for `100 Continue` before it sends its body.
 /// hyper sends that when the body is first asked for, so a request that is
 /// refused without touching the body never has its body sent at all.
-fn expects_continue(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::EXPECT)
-        .iter()
-        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+///
+/// The head is read here as hyper reads it, because a body is held back
+/// only where hyper says so: for a request above HTTP/1.0 whose last
+/// `Expect` line is `100-continue`, the whole value, in any letter case.
+/// The body of every other request is on its way whatever its head says of
+/// waiting, and a refusal that left it unread would break the client's
+/// sending.
+fn expects_continue(version: Version, headers: &HeaderMap) -> bool {
+    let last = headers.get_all(header::EXPECT).iter().next_back();
+    version > Version::HTTP_10
+        && last.is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
 }
 
 fn size(bytes: &Bytes) -> u64 {
@@ -467,7 +479,7 @@ pub(crate) async fn create(
     let upload = match admit(&state, context, head.uri.query(), declared) {
         Ok(upload) => upload,
         Err(refusal) => {
-            if !expects_continue(&head.headers) {
+            if !expects_continue(head.version, &head.headers) {
                 discard(body, declared, context).await;
             }
             return Err(refusal);
@@ -1367,12 +1379,25 @@ mod tests {
             }
             headers
         };
-        assert!(expects_continue(&headers(&["100-continue"])));
+        let waits = |lines: &[&'static str]| expects_continue(Version::HTTP_11, &headers(lines));
+        assert!(waits(&["100-continue"]));
         // hyper compares the token without regard to case, and so does this.
-        assert!(expects_continue(&headers(&["100-Continue"])));
-        assert!(!expects_continue(&headers(&[])));
-        assert!(!expects_continue(&headers(&["100"])));
-        assert!(!expects_continue(&headers(&["200-ok"])));
+        assert!(waits(&["100-Continue"]));
+        assert!(!waits(&[]));
+        assert!(!waits(&["100"]));
+        assert!(!waits(&["200-ok"]));
+        // Of several lines hyper goes by the last, and it takes a line as
+        // one value: a list is no `100-continue`.
+        assert!(waits(&["200-ok", "100-continue"]));
+        assert!(!waits(&["100-continue", "200-ok"]));
+        assert!(!waits(&["100-continue, 200-ok"]));
+        assert!(!waits(&["200-ok, 100-continue"]));
+        // In HTTP/1.0 there is no interim answer, and hyper sends none:
+        // whatever such a request says, its body is on its way.
+        assert!(!expects_continue(
+            Version::HTTP_10,
+            &headers(&["100-continue"])
+        ));
     }
 
     /// A request body in the pieces that a test has cut it into.

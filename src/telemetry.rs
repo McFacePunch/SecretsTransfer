@@ -62,10 +62,12 @@ const TARGET: &str = "secrets_transfer";
 /// are counted and reported by `log_suppressed`, so a flood can neither bury
 /// the audit trail nor fill a disk.
 ///
-/// `request`, `reveal_miss`, `rate_limited` and `connection_dropped` share
-/// one budget. `store_full` and `store_error` share another: a client can
-/// cause them at request rate, so they need a bound too, but a flood of
-/// requests must not be able to hide a failing store.
+/// `request`, `reveal_miss`, `rate_limited`, `connection_dropped` and
+/// `store_full` share one budget: each is the line of something that a
+/// client can cause at will. `store_error` has another to itself. A store
+/// that fails does so at request rate, so its lines need a bound too, but
+/// no flood of requests may hide a failing store, and neither may the
+/// creates that a full store refuses.
 ///
 /// The audit trail is the lines of what was done to a secret, which have no
 /// budget. Each of them says by itself who asked ([`Requester`]), because
@@ -627,9 +629,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Which budget a high-volume line is charged to.
 #[derive(Clone, Copy)]
 enum Volume {
-    /// `request`, `reveal_miss`, `rate_limited`, `connection_dropped`.
+    /// `request`, `reveal_miss`, `rate_limited`, `connection_dropped`,
+    /// `store_full`.
     Traffic,
-    /// `store_full`, `store_error`.
+    /// `store_error`.
     Store,
 }
 
@@ -1147,9 +1150,15 @@ pub fn store_up() {
 }
 
 /// A create was refused because the store is full.
+///
+/// A create that is refused for that gives its allowance back, so a client
+/// can cause this line at will for as long as the store is full. It is
+/// under the budget of the `request` line, and not under that of
+/// `store_error`, whose lines it would drop. The line has no field, so its
+/// counter says all that the line says.
 pub fn store_full() {
     METRICS.store_full.fetch_add(1, Relaxed);
-    budgeted(Volume::Store, || emit!(WARN, "store_full"));
+    budgeted(Volume::Traffic, || emit!(WARN, "store_full"));
 }
 
 /// A store operation failed, and was not carried out. `item` is the secret
@@ -3704,8 +3713,11 @@ mod tests {
         assert_eq!(names(&buffer.lines())[15..], ["reveal_miss"]);
     }
 
+    /// The lines of a failing store have a budget to themselves. The line
+    /// of a full store is not one of them: it is the line of a refused
+    /// request, and a client can cause it at will.
     #[tokio::test(start_paused = true)]
-    async fn store_lines_have_a_budget_that_traffic_cannot_use_up() {
+    async fn store_errors_have_a_budget_that_no_flood_of_requests_can_use_up() {
         let buffer = Buffer::default();
         let _logging = tracing::subscriber::set_default(capture(buffer.clone(), 2));
 
@@ -3713,11 +3725,14 @@ mod tests {
         for _ in 0..50 {
             request(&sample_request());
         }
-        // The failing store is still heard, up to its own budget.
+        // A full store is not heard over it: its line is dropped with the
+        // lines of the requests, and takes nothing from the other budget.
+        store_full();
+        // The failing store is still heard, up to its own budget, which it
+        // has alone.
         store_error(StoreOp::Take, StoreErrorKind::Server, Some(item()));
-        store_full();
         store_error(StoreOp::Put, StoreErrorKind::Connection, Some(item()));
-        store_full();
+        store_error(StoreOp::Delete, StoreErrorKind::Timeout, Some(item()));
         // An operation whose outcome is not known is heard whatever the
         // budgets have left: its line may be the one trace of a read.
         store_unanswered(StoreOp::Take, StoreErrorKind::Timeout, item(), asked(true));
@@ -3727,29 +3742,52 @@ mod tests {
             item(),
             asked(true),
         );
+        let lines = buffer.lines();
         assert_eq!(
-            names(&buffer.lines()),
+            names(&lines),
             [
                 "request",
                 "request",
                 "store_error",
-                "store_full",
+                "store_error",
                 "store_unanswered",
                 "store_unanswered"
             ]
         );
+        assert_eq!(lines[2]["op"], "take");
+        assert_eq!(lines[3]["op"], "put");
 
-        // Each budget reports its own drops when its next line is written.
+        // The flood that one client can make of a full store, whose refused
+        // creates cost it nothing. It drops no line of a failing store: not
+        // the one that names an item which the store destroyed.
         tokio::time::advance(Duration::from_secs(1)).await;
-        store_full();
-        request(&sample_request());
+        for _ in 0..50 {
+            store_full();
+        }
+        store_error(StoreOp::Take, StoreErrorKind::Corrupt, Some(item()));
+        // Each budget reports its own drops when its next line is written:
+        // 48 requests and the line of the full store, and one store error.
         let lines = buffer.lines();
         assert_eq!(
             names(&lines)[6..],
-            ["log_suppressed", "store_full", "log_suppressed", "request"]
+            [
+                "log_suppressed",
+                "store_full",
+                "store_full",
+                "log_suppressed",
+                "store_error"
+            ]
         );
-        assert_eq!(lines[6]["lines"], 2);
-        assert_eq!(lines[8]["lines"], 48);
+        assert_eq!(lines[6]["lines"], 49);
+        assert_eq!(lines[9]["lines"], 1);
+        assert_eq!(lines[10]["kind"], "corrupt");
+
+        // What that flood lost is reported with the lines of the requests.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        request(&sample_request());
+        let lines = buffer.lines();
+        assert_eq!(names(&lines)[11..], ["log_suppressed", "request"]);
+        assert_eq!(lines[11]["lines"], 48);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3805,7 +3843,7 @@ mod tests {
                 "panic",
             ]
         );
-        // Four traffic lines and two store lines were dropped. Shutdown
+        // Five traffic lines and one store line were dropped. Shutdown
         // accounts for all six, since no later line will.
         assert_eq!(lines[14]["lines"], 6);
     }
@@ -4101,8 +4139,11 @@ mod tests {
         assert_eq!(moved(lines_only), nothing);
 
         // A line that the budget drops is counted as suppressed, once, next
-        // to what its event counts anyway. Other lines have no budget.
-        let _logging = tracing::subscriber::set_default(capture(Buffer::default(), 0));
+        // to what its event counts anyway: in a flood that count is all
+        // that is left of the event. Here the budget is nothing at all, so
+        // every line that has one is dropped.
+        let written = Buffer::default();
+        let _logging = tracing::subscriber::set_default(capture(written.clone(), 0));
         assert_eq!(
             moved(|| reveal_miss(None)),
             series(&[
@@ -4121,10 +4162,48 @@ mod tests {
             moved(|| connection_dropped(ConnectionDrop::ClientCap, visible)),
             series(&[("log_lines_suppressed_total", "3")])
         );
+        // The create that a full store refused.
+        let mut refused_create = one_request("/api/v1/secrets", "5xx", &from_25_ms, "0.012900");
+        refused_create.insert("log_lines_suppressed_total".to_owned(), "4".to_owned());
+        assert_eq!(
+            moved(|| request(&answered(Route::Create, Method::Post, 507))),
+            refused_create
+        );
+        assert_eq!(
+            moved(|| rate_limited(Flow::Upload, visible)),
+            series(&[
+                ("rate_limited_total{limit=\"upload\"}", "2"),
+                ("log_lines_suppressed_total", "5")
+            ])
+        );
+        assert_eq!(
+            moved(|| store_error(StoreOp::Ping, StoreErrorKind::Auth, None)),
+            series(&[
+                ("store_errors_total{op=\"ping\",kind=\"auth\"}", "2"),
+                ("log_lines_suppressed_total", "6")
+            ])
+        );
+        // Other lines have no budget.
         assert_eq!(
             moved(|| secret_deleted(item(), by)),
             series(&[("secrets_deleted_total", "2")])
         );
+        // A client that could not be told is counted with every call, and
+        // has a line once an hour: the first call under this subscriber
+        // writes it, and the second is counted all the same.
+        assert_eq!(
+            moved(client_ip_unresolved),
+            series(&[("client_ip_unresolved_total", "2")])
+        );
+        assert_eq!(
+            moved(client_ip_unresolved),
+            series(&[("client_ip_unresolved_total", "3")])
+        );
+        let lines = written.lines();
+        let of_the_two = names(&lines)
+            .into_iter()
+            .filter(|name| *name == "client_ip_unresolved");
+        assert_eq!(of_the_two.count(), 1);
 
         // A line that the stream does not take is counted as that, once,
         // next to what its event counts anyway: a line that is never

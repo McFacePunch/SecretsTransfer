@@ -11,6 +11,7 @@ use std::{
     future::Future,
     io::{self, Write as _},
     net::SocketAddr,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
     process::ExitCode,
@@ -463,7 +464,15 @@ fn run(file: Option<&Path>) -> ExitCode {
     if let Err(reason) = start_up() {
         return failed(reason);
     }
+    // One thread for each core that this process may use, which is what the
+    // runtime takes when nothing tells it otherwise. The number is written
+    // out because a runtime that is given none reads it from the
+    // environment (`TOKIO_WORKER_THREADS`), and panics at its start where
+    // the value there is no positive number. That name is no setting of
+    // this service, and with a number given it is never read.
+    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
         .enable_all()
         .build()
     {

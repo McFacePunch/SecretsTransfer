@@ -441,7 +441,9 @@ mod tests {
         PKCS_ED25519, PKCS_RSA_SHA256, SignatureAlgorithm,
     };
     use rustls::{
-        AlertDescription, ClientConfig, ProtocolVersion, RootCertStore, SupportedProtocolVersion,
+        AlertDescription, ClientConfig, NamedGroup, ProtocolVersion, RootCertStore,
+        SupportedProtocolVersion,
+        crypto::{SupportedKxGroup, aws_lc_rs::kx_group},
         pki_types::ServerName,
         version::{TLS12, TLS13},
     };
@@ -1140,6 +1142,41 @@ mod tests {
         // reveal that is replayed uses up a read. It stays off.
         assert_eq!(config.max_early_data_size, 0);
         assert!(!config.send_half_rtt_data);
+    }
+
+    /// The listener has the hybrid key exchange X25519MLKEM768, and among
+    /// the groups that it shares with a client it takes the one that the
+    /// client lists first: it has no order of its own. A client that lists
+    /// the hybrid first ends with it, and one that lists X25519 first ends
+    /// with X25519, although both sides have the hybrid.
+    #[tokio::test]
+    async fn the_key_exchange_is_the_group_that_the_client_lists_first() {
+        let scratch = Scratch::new();
+        let identity = Identity::new();
+        let files = scratch.pair(&identity.cert_pem(), &identity.key_pem());
+        let config = load(&files).unwrap().config;
+        // The group that the server ends with, for a client that has these
+        // groups and lists them in this order.
+        let ends_with = async |listed: [&'static dyn SupportedKxGroup; 2]| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = listed.to_vec();
+            let mut trusted = RootCertStore::empty();
+            trusted.add(identity.der().clone()).unwrap();
+            let client = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&TLS13])
+                .unwrap()
+                .with_root_certificates(trusted)
+                .with_no_client_auth();
+            let (server, client) = handshake(&config, client).await;
+            let (server, _client) = (server.unwrap(), client.unwrap());
+            let (_, server) = server.get_ref();
+            server.negotiated_key_exchange_group().unwrap().name()
+        };
+
+        let hybrid_first = [kx_group::X25519MLKEM768, kx_group::X25519];
+        assert_eq!(ends_with(hybrid_first).await, NamedGroup::X25519MLKEM768);
+        let hybrid_second = [kx_group::X25519, kx_group::X25519MLKEM768];
+        assert_eq!(ends_with(hybrid_second).await, NamedGroup::X25519);
     }
 
     // ----- the bound on what is read -----

@@ -1208,6 +1208,14 @@ async fn create_step_1_requires_the_octet_stream_type() {
     }
 }
 
+/// The application's own rule for the length of an upload: one
+/// `Content-Length` line that is a plain number. The requests are handed to
+/// the router here. On a connection the HTTP library judges the header
+/// first: it folds lines that agree into one, and answers the other forms
+/// itself, so that most of what is refused here never reaches the
+/// application (`on_a_socket_the_http_library_judges_content_length_first`
+/// has what a client meets). This rule is what stands should the library's
+/// change.
 #[tokio::test]
 async fn create_step_2_requires_a_plain_content_length() {
     let service = instance(&SMALL);
@@ -1278,6 +1286,10 @@ async fn create_step_3_bounds_the_declared_length() {
     service.send(empty).await.assert_error(400, "bad_request");
     // What counts is the declared length, whatever the body holds, and a
     // length with more digits than a number can have is still too large.
+    // That is the application's own rule, for a request that is handed to
+    // the router. On a connection the HTTP library judges the header first
+    // and answers the largest numbers itself
+    // (`on_a_socket_the_http_library_judges_content_length_first`).
     for declared in ["1025", "99999999999", "18446744073709551616"] {
         let request = from(CLIENT, "POST", "/api/v1/secrets")
             .header("content-type", OCTET_STREAM)
@@ -2323,6 +2335,46 @@ async fn refusals_of_steps_3_to_8_read_the_body_away_first() {
     assert_eq!(holder.finish().await, StatusCode::CREATED);
 }
 
+/// A refused upload is left unread for its `Expect` only where its body is
+/// held back, and the HTTP library holds a body back for a request above
+/// HTTP/1.0 whose last `Expect` line is `100-continue`, and for no other.
+/// A request in HTTP/1.0 is never asked for its body, and neither is one
+/// whose last such line says something else: their bodies are on their way,
+/// and are read away like that of a request without the header.
+#[tokio::test]
+async fn a_refused_upload_is_left_unread_only_where_its_body_is_held_back() {
+    use axum::http::Version;
+    let service = instance(&SMALL);
+    let declared = 1024;
+    // (the version, the lines of `Expect`, whether the body is held back)
+    let cases: [(Version, &[&'static str], bool); 9] = [
+        (Version::HTTP_11, &["100-continue"], true),
+        (Version::HTTP_11, &["100-Continue"], true),
+        (Version::HTTP_11, &["200-ok", "100-continue"], true),
+        (Version::HTTP_11, &[], false),
+        (Version::HTTP_11, &["200-ok"], false),
+        (Version::HTTP_11, &["100-continue", "200-ok"], false),
+        (Version::HTTP_11, &["100-continue, 200-ok"], false),
+        (Version::HTTP_10, &["100-continue"], false),
+        (Version::HTTP_10, &[], false),
+    ];
+    for (version, lines, held_back) in cases {
+        let (feed, body, asked) = pipe();
+        feed.send(Bytes::from(blob(declared))).unwrap();
+        let mut request = piped_create(CLIENT, "?ttl=1", declared, body);
+        *request.version_mut() = version;
+        for line in lines {
+            request
+                .headers_mut()
+                .append("expect", HeaderValue::from_static(line));
+        }
+        let reply = service.send(request).await;
+        reply.assert_error(400, "bad_request");
+        let read = if held_back { 0 } else { declared };
+        assert_eq!(asked.bytes(), read, "{version:?} {lines:?}");
+    }
+}
+
 /// 7: the transfer slots, while four uploads of the client are in progress.
 #[tokio::test]
 async fn a_client_without_a_free_slot_has_its_body_read_away() {
@@ -3316,6 +3368,52 @@ async fn requests_from_other_sites_cannot_change_anything() {
     }
     // None of the refused requests destroyed the item.
     assert_eq!(service.reveal(&id).await.status, StatusCode::OK);
+}
+
+/// The gate is for every method that is no read, whatever its name, on the
+/// paths that the service has and on those that it has not: each is
+/// refused where it comes from another site, from a page under a DNS name
+/// over plain HTTP, or with `null` for its origin.
+#[tokio::test]
+async fn the_gate_refuses_every_method_that_is_no_read() {
+    let service = instance(&[]);
+    let methods = [
+        "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "CONNECT", "PURGE",
+    ];
+    let paths = [
+        "/",
+        "/s",
+        "/assets/app.css",
+        "/healthz",
+        "/api/v1/config",
+        "/api/v1/secrets",
+        "/api/v1/secrets/reveal",
+        "/api/v1/secrets/delete",
+        "/no-such-page",
+        "/api/v1/no-such-route",
+    ];
+    let refused = [
+        ("sec-fetch-site", "cross-site"),
+        ("origin", "http://rebind.example"),
+        ("origin", "null"),
+    ];
+    for method in methods {
+        for path in paths {
+            for (name, value) in refused {
+                let request = from(CLIENT, method, path)
+                    .header(name, value)
+                    .body(Body::empty())
+                    .unwrap();
+                let reply = service.send(request).await;
+                assert_eq!(
+                    reply.status,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path} {name}"
+                );
+                reply.assert_error(403, "forbidden");
+            }
+        }
+    }
 }
 
 /// A page that a browser loaded over plain HTTP under a DNS name can have
@@ -4469,6 +4567,92 @@ async fn on_a_socket_a_chunked_upload_has_no_length() {
     assert_eq!(wire.status, 200);
     assert!(wire.body == blob(64));
     assert_eq!(wire.header("x-reads-remaining"), Some("0"));
+}
+
+/// On a connection the HTTP library judges `Content-Length` before the
+/// application sees the request. Lines that give the same number reach the
+/// application as one line, and the upload is stored. A value that is no
+/// plain number, lines that differ, and the largest numbers never reach the
+/// application: the library answers them itself, with a status and nothing
+/// else. A number over the size cap that the library takes is the
+/// application's to refuse.
+#[tokio::test]
+async fn on_a_socket_the_http_library_judges_content_length_first() {
+    let service = instance(&[]);
+    let address = listen(&service).await;
+    let items = || service.state.store().items_lost_at_shutdown().unwrap();
+    let content = blob(64);
+    // An upload of those 64 bytes under these `Content-Length` lines, sent
+    // whole, as a client sends it.
+    let upload = |lengths: &[&str]| {
+        let mut request = String::from(
+            "POST /api/v1/secrets HTTP/1.1\r\nHost: test\r\n\
+             Content-Type: application/octet-stream\r\n",
+        );
+        for length in lengths {
+            request.push_str("Content-Length: ");
+            request.push_str(length);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        let mut request = request.into_bytes();
+        request.extend_from_slice(&content);
+        request
+    };
+
+    // Stored: lines that agree, also where they spell the number in two
+    // ways, and a number with a blank behind it, which is no part of the
+    // value on a connection.
+    let stored: [&[&str]; 5] = [
+        &["64", "64"],
+        &["64", "64", "64"],
+        &["64", "064"],
+        &["64 "],
+        &["64\t"],
+    ];
+    for lengths in stored {
+        let wire = exchange(address, &upload(lengths)).await;
+        assert_eq!(wire.status, 201, "{lengths:?}");
+        let created: Value = serde_json::from_slice(&wire.body).unwrap();
+        let revealed = service.reveal(created["id"].as_str().unwrap()).await;
+        assert!(revealed.body == content, "{lengths:?}");
+    }
+    assert_eq!(items(), 0);
+
+    // Answered by the library: a status, and nothing of the application.
+    let answered_below: [(&[&str], u16); 9] = [
+        (&["+64"], 400),
+        (&["0x40"], 400),
+        (&["64.0"], 400),
+        (&["64, 64"], 400),
+        (&["64 64"], 400),
+        (&[""], 400),
+        (&["64", "65"], 400),
+        // One more than a number of 64 bits can be, and the largest that
+        // one can be.
+        (&["18446744073709551616"], 400),
+        (&["18446744073709551615"], 431),
+    ];
+    for (lengths, status) in answered_below {
+        let wire = exchange(address, &upload(lengths)).await;
+        assert_eq!(
+            (wire.status, &wire.body[..]),
+            (status, &b""[..]),
+            "{lengths:?}"
+        );
+        for of_the_application in ["x-request-id", "content-security-policy", "content-type"] {
+            assert_eq!(wire.header(of_the_application), None, "{lengths:?}");
+        }
+    }
+
+    // A number over the size cap that the library takes: the application
+    // refuses it, in its own words.
+    let wire = exchange(address, &upload(&["99999999999"])).await;
+    assert_eq!(wire.status, 413);
+    assert_eq!(wire.body, br#"{"error":"too_large"}"#);
+    assert_eq!(wire.header("x-request-id").map(str::len), Some(16));
+    // Nothing of what was refused is in the store.
+    assert_eq!(items(), 0);
 }
 
 /// What a response looks like once hyper has written it: every one closes
