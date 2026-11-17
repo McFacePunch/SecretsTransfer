@@ -65,7 +65,11 @@
 //      so that a client which offers only h2 is refused in the handshake; no HTTP answer to a
 //      client that speaks no TLS, which is counted and not logged; the listener that sends
 //      plain HTTP on to HTTPS (ST_HTTP_REDIRECT_LISTEN), with nothing of a request in where it
-//      sends; and a renewed certificate after SIGHUP, served by the process that was there
+//      sends; and a renewed certificate after SIGHUP, served by the process that was there.
+//      And what the reference client has to do about a certificate: it sends no request to an
+//      instance whose certificate it has no reason to believe (no CA named for it, or the
+//      instance asked under a name that the certificate is not for), and none to an https
+//      address while the environment switches the checking of certificates off
 //
 // Rules this file keeps:
 // - Nothing secret is printed. A failure never shows a link, a key, an id or content: values
@@ -88,7 +92,7 @@
 //   most 20 MiB; the last check holds the run to that.
 
 import { spawn } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { X509Certificate, createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
@@ -1284,15 +1288,20 @@ function studyLink(link, target, place) {
   return { id, key };
 }
 
-/**
- * Runs examples/st.mjs as a command, with `input` on its standard input, in a directory of its
- * own and with nothing of this process's environment but the CA file.
- */
-async function runClient(args, input, directory) {
-  await pace(3);
+/** The environment that the reference client is run in as a command: nothing of this process's but the CA file. */
+function clientEnvironment() {
   // The command runs in another directory: for the instances of this run the file is named in full.
   const authorities = ownTls?.authorities ?? process.env.NODE_EXTRA_CA_CERTS;
-  const environment = authorities ? { NODE_EXTRA_CA_CERTS: authorities } : {};
+  return authorities ? { NODE_EXTRA_CA_CERTS: authorities } : {};
+}
+
+/**
+ * Runs examples/st.mjs as a command, with `input` on its standard input, in a directory of its
+ * own. `environment` is the whole of its environment: that of clientEnvironment(), unless a
+ * check is about what the command does in another one.
+ */
+async function runClient(args, input, directory, environment = clientEnvironment()) {
+  await pace(3);
   const child = trackProcess(
     spawn(process.execPath, [join(ROOT, 'examples', 'st.mjs'), ...args], {
       cwd: directory,
@@ -1560,8 +1569,9 @@ async function fileRoundTrip(target) {
  * The receiving side must not trust the name in a frame: the sender is not trusted, and what
  * the sending side of this code base cleans, another client need not. So the frame is made
  * here, with a name that no sanitiser has seen, sealed here and stored by a request of this
- * test. The reference client has to give the file out under the cleaned name, as a library
- * and as a command that saves it.
+ * test. The reference client has to give the file out under the cleaned name as a library. As a
+ * command it has to report that name and save the file under a name of its own making: a name
+ * that passes the sanitiser can still be one that other programs load by name.
  */
 async function fileFromAnotherClient(target) {
   const client = { fetch: clientFetch(target) };
@@ -1599,9 +1609,9 @@ async function fileFromAnotherClient(target) {
   );
   check(got.remaining === 1, `the first of two views left ${describeViews(got.remaining)} views, not 1`);
 
-  // The command saves a file under its name in the directory it runs in. That directory lies
-  // two levels below one of this test's own, so that a file written through "../.." would
-  // still land where it is seen, and removed.
+  // The command saves a file in the directory it runs in, as st-received-<12 hex digits>.bin.
+  // That directory lies two levels below one of this test's own, so that a file written
+  // through "../.." would still land where it is seen, and removed.
   const outer = tempDir('secrets-transfer-e2e-');
   const directory = join(outer, 'a', 'b');
   mkdirSync(directory, { recursive: true });
@@ -1611,23 +1621,27 @@ async function fileFromAnotherClient(target) {
   check(ran.stdout.length === 0, `${ran.what} of a file wrote ${ran.stdout.length} bytes to standard output`);
   const left = filesIn(outer);
   check(
-    left.length === 1 && left[0] === `a/b/${cleaned}`,
+    left.length === 1 && /^a\/b\/st-received-[0-9a-f]{12}\.bin$/.test(left[0]),
     () => {
       const inPlace = left.filter((file) => file.startsWith('a/b/') && !file.slice(4).includes('/')).length;
-      return `${ran.what} of a file left ${left.length} files, ${inPlace} of them in the directory it ran in, and not the one file under the cleaned name`;
+      return `${ran.what} of a file left ${left.length} files, ${inPlace} of them in the directory it ran in, and not the one file under a name of the client's own making`;
     },
   );
-  const saved = bytesOf(join(directory, cleaned));
+  const saved = bytesOf(join(outer, left[0]));
   check(saved !== null && saved.equals(data), `the file that ${ran.what} saved does not have the bytes that were sealed (${saved?.length} bytes, sealed ${data.length})`);
-  // Its notes: where the file went, which names the file and nothing else of the run, and the views.
+  // Its notes, in this order: the cleaned name that the sender gave the file, where the file
+  // went, and the views. The first two are known to the letter, and no other holds anything
+  // of the run.
   const notes = ran.stderr.split('\n').filter((line) => line !== '');
   check(notes.every((line) => line.startsWith('st: ')), `${ran.what} of a file wrote a line to standard error that is not one of its notes`);
-  const savedTo = `st: saved the file to ${join(directory, cleaned)}`;
-  check(notes.filter((line) => line === savedTo).length === 1, `${ran.what} of a file did not note that it saved the file under the cleaned name, in the directory it ran in`);
-  const leaked = hidden.foundIn(notes.filter((line) => line !== savedTo).join('\n'));
+  const named = `st: the sender named the file "${cleaned}"`;
+  const savedTo = `st: saved the file to ${join(outer, left[0])}`;
+  check(notes[0] === named, `${ran.what} of a file did not first report the cleaned name that the sender gave the file`);
+  check(notes[1] === savedTo, `${ran.what} of a file did not note, after the name, where it saved the file`);
+  const leaked = hidden.foundIn(notes.filter((line) => line !== named && line !== savedTo).join('\n'));
   check(leaked.length === 0, `${ran.what} of a file wrote to standard error: ${leaked.join('; ')}`);
-  check(notes.includes('st: that was the last view; the secret is now destroyed'), `${ran.what} of a file did not note that this was the last view`);
-  return `a name of ${name.length} characters in the frame; receive() gives the file out under the cleaned name of ${cleaned.length}, and "receive -" saves exactly one file, under that name`;
+  check(notes.length === 3 && notes[2] === 'st: that was the last view; the secret is now destroyed', `${ran.what} of a file did not end its ${notes.length} notes with the one that this was the last view`);
+  return `a name of ${name.length} characters in the frame; receive() gives the file out under the cleaned name of ${cleaned.length}, and "receive -" reports that name and saves exactly one file, under a name of its own making`;
 }
 
 async function threeViews(target) {
@@ -3382,6 +3396,67 @@ async function quietSince(instance, target, mark, what) {
   });
 }
 
+// The one line that the reference client writes to standard error when it gives up before any
+// request (examples/st.mjs): for a server that it cannot reach, which is also what a
+// certificate that Node refuses comes to, and for an environment in which Node would refuse none.
+const CLIENT_SAYS = {
+  unreached: 'the server could not be reached',
+  unchecked:
+    'NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which switches the checking of certificates off: unset it ' +
+    '(a private CA is named with NODE_EXTRA_CA_CERTS); nothing was requested',
+};
+
+/**
+ * Runs the reference client as a command that is to store a text at `origin`, with
+ * `environment` as the whole of its environment, and holds it to have given up before any
+ * request: exit code 1, no link on standard output, `sentence` as its one line on standard
+ * error, and no line for it in the log of `instance`, which `target` asks. `what` names the
+ * run for messages. With the environment of clientEnvironment() and the origin of the
+ * instance, the same command stores its text: section D runs it so.
+ */
+async function sendIsGivenUp(instance, target, origin, environment, sentence, what) {
+  const mark = (await caughtUp(instance, target, instance.mark(), `which is sent before ${what}`)) + 1;
+  const text = `never sent ${hidden.canary(`the text of ${what}`)}\n`;
+  const ran = await runClient(['send', origin, '--ttl', '300'], text, tempDir('secrets-transfer-e2e-'), environment);
+  check(ran.code === 1, () => `${what}: ${ran.what} ended with exit code ${ran.code}, not 1, and wrote ${shown(ran.stderr)}`);
+  check(ran.stdout.length === 0, `${what}: ${ran.what} wrote ${ran.stdout.length} bytes to standard output, where only a link is ever written`);
+  check(
+    ran.stderr === `st: ${sentence}\n`,
+    () => `${what}: ${ran.what} did not write "st: ${sentence}" to standard error, and nothing else: it wrote ${shown(ran.stderr)}`,
+  );
+  await quietSince(instance, target, mark, what);
+}
+
+async function clientWithoutTheAuthority(instance, target) {
+  // Node knows the CA of this run through NODE_EXTRA_CA_CERTS and in no other way. A client
+  // that is not told of it has no reason to believe the certificate, and has to turn away
+  // in the handshake, before it has sent a request.
+  await sendIsGivenUp(instance, target, target.origin, {}, CLIENT_SAYS.unreached, 'a reference client that is not told of the CA');
+  return `exit code 1 and "st: ${CLIENT_SAYS.unreached}"; no line in the log of the instance`;
+}
+
+async function clientUnderAnotherName(instance, target) {
+  // The same instance, asked by its address. The certificate is for the name localhost, so
+  // the CA vouches for nothing here.
+  check(
+    new X509Certificate(ownTls.served).checkIP('127.0.0.1') === undefined,
+    'the first certificate of E2E_TLS_CERT is also for the address 127.0.0.1, so the instance has no name left under which it must be refused: make one with subjectAltName=DNS:localhost and nothing more',
+  );
+  const origin = `https://127.0.0.1:${target.port}`;
+  await sendIsGivenUp(instance, target, origin, clientEnvironment(), CLIENT_SAYS.unreached, 'a reference client that asks the instance by its address');
+  return `at ${origin}: exit code 1 and "st: ${CLIENT_SAYS.unreached}"; no line in the log of the instance`;
+}
+
+async function clientWithCheckingSwitchedOff(instance, target) {
+  // With this variable at 0 Node accepts any certificate: the one of this instance too, of
+  // which the client is told nothing here. The client has to end before Node gets to it. It
+  // writes its own sentence and no other line: had Node made a TLS connection, Node's own
+  // warning about the variable would stand beside it.
+  const environment = { NODE_TLS_REJECT_UNAUTHORIZED: '0' };
+  await sendIsGivenUp(instance, target, target.origin, environment, CLIENT_SAYS.unchecked, 'a reference client with the checking of certificates switched off');
+  return 'exit code 1 and the sentence that names the variable, with no warning of Node beside it; no line in the log of the instance';
+}
+
 async function withoutTls(binary) {
   const name = 'the instance that is spoken to without TLS';
   return onInstance(binary, name, MAIN_SETTINGS, { hsts: 'present' }, async (instance, target) => {
@@ -4481,7 +4556,7 @@ async function main() {
   });
   await step('D  reference client: a file round trip with random bytes and a name that the sanitiser changes', () => fileRoundTrip(target));
   await step(
-    'D  reference client: a file that another client sealed under a hostile name is given out, and saved, under the cleaned name',
+    'D  reference client: a file that another client sealed under a hostile name is given out under the cleaned name, and saved under a name that the client makes itself',
     () => fileFromAnotherClient(target),
   );
   let mark = instance?.mark();
@@ -4621,6 +4696,18 @@ async function main() {
       await step(
         'T  HTTP/1.1 is the only protocol: a client that offers only h2 is refused in the handshake, one that offers both gets http/1.1',
         () => onlyHttpOnePointOne(target),
+      );
+      await step(
+        'T  the reference client turns away from a certificate that no CA of its own vouches for (NODE_EXTRA_CA_CERTS not set), before any request',
+        () => clientWithoutTheAuthority(instance, target),
+      );
+      await step(
+        'T  the reference client turns away from the instance under a name that its certificate is not for (its address), before any request',
+        () => clientUnderAnotherName(instance, target),
+      );
+      await step(
+        'T  the reference client does not run with the checking of certificates switched off (NODE_TLS_REJECT_UNAUTHORIZED=0): its own sentence, and no request',
+        () => clientWithCheckingSwitchedOff(instance, target),
       );
       await step(
         'T  plain HTTP on the TLS port gets no answer in HTTP; it is counted as a failed handshake, and not logged as a request',

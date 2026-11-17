@@ -15,7 +15,7 @@
 import { realpathSync } from 'node:fs';
 import { open as openFile, readFile, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, parse as parsePath } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -30,8 +30,11 @@ const USAGE = `Usage:
 send     encrypts locally, uploads the ciphertext and prints the link (and nothing else) on
          standard output. Without --text or --file the secret is read from standard input,
          which also keeps it out of the process list and the shell history.
-receive  prints a text secret on standard output, or saves a file under its sanitised name in
-         the current directory (--out chooses the path). Existing files are never overwritten.
+receive  prints a text secret on standard output. A file is saved in the current directory
+         as st-received-<12 random hex digits>.bin, or in the temporary directory if that
+         fails. The name that the sender gave the file is reported and not used: the sender
+         is not trusted, and other programs load files by their names. --out chooses the
+         path. Existing files are never overwritten.
          What is left of the link's views is reported on standard error. On a terminal,
          control characters in a text are shown as escapes such as \\x1b, because a sender
          could use them to rewrite the screen. A pipe or --out gets the text exactly.
@@ -173,7 +176,7 @@ function originOf(text) {
   if (!isWeb || url.pathname !== '/' || url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') {
     throw new ClientError('bad_origin', 'the origin must look like https://host or https://host:port');
   }
-  return url.origin;
+  return checkedOrigin(url);
 }
 
 async function readLink(link) {
@@ -186,7 +189,23 @@ async function readLink(link) {
   const isWeb = url !== null && (url.protocol === 'https:' || url.protocol === 'http:');
   const parsed = isWeb ? await parseLink(url.hash) : null;
   if (!parsed) throw new ClientError('bad_link', 'the link is incomplete or damaged; nothing was requested');
-  return { base: url.origin, id: parsed.id, key: parsed.key };
+  return { base: checkedOrigin(url), id: parsed.id, key: parsed.key };
+}
+
+// The origin of an address that may be asked. With NODE_TLS_REJECT_UNAUTHORIZED=0 in the
+// environment (some CI images and old shell profiles set it) Node accepts any certificate. The
+// key would stay here all the same, but whoever sits on the path would get ids and ciphertext,
+// and could destroy secrets or use up their views. So no https address is asked for anything
+// while it is set. Every request of this client goes to an origin that came through here.
+function checkedOrigin(url) {
+  if (url.protocol === 'https:' && process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    throw new ClientError(
+      'tls_unchecked',
+      'NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which switches the checking of certificates off: unset it ' +
+        '(a private CA is named with NODE_EXTRA_CA_CERTS); nothing was requested',
+    );
+  }
+  return url.origin;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -229,10 +248,13 @@ function describe(error) {
 
 // A failed receive may still have cost a view. Unless the server certainly handed nothing out,
 // the message says so. A damaged link (nothing was requested) and a failed decryption (its
-// sentence says it already) pass through as they are.
+// sentence says it already) pass through as they are. Only a body that broke off is known to
+// be the secret on its way. A whole answer with status 200 that is not a blob is as a rule
+// somebody else's. It can also be what is left of the blob after something on the way cut or
+// changed it: nothing says which, or what became of the request.
 function withViewsWarning(error) {
   if (!(error instanceof ApiError) || revealUsedNothing(error)) return error;
-  if (error.status === 200) {
+  if (error.code === 'network' && error.status === 200) {
     return new ClientError(error.code, 'the server sent the secret but the download broke off; that view has been used');
   }
   return new ClientError(error.code, `${describe(error)}; a view may have been used`);
@@ -362,7 +384,10 @@ async function cliReceive(args, run) {
   } else if (item.kind === 'text') {
     printText(item.text, run);
   } else {
-    run.note(`saved the file to ${await saveNew(item.name, item.data)}`);
+    // The name is the sender's word. It is shown, between quotes that no sanitised name can
+    // hold, and it decides nothing: the file gets a name of this client's own making.
+    run.note(`the sender named the file "${sanitizeFileName(item.name)}"`);
+    run.note(`saved the file to ${await saveNew(item.data)}`);
   }
 
   if (remaining === 0) run.note('that was the last view; the secret is now destroyed');
@@ -392,12 +417,17 @@ async function flushAndClose(handle) {
   await handle.close();
 }
 
-// Saves under the sanitised name without ever replacing a file: exclusive create, then
-// "name-1.ext", "name-2.ext" and so on. If the current directory cannot be written to, the
-// system's temporary directory is tried, because by now a view has been used.
-async function saveNew(name, data) {
-  const safe = sanitizeFileName(name);
-  const { name: stem, ext } = parsePath(safe);
+// How many names are drawn in one directory, each when the one before it was taken.
+const SAVE_ATTEMPTS = 4;
+
+// Saves a received file under a name of this client's own making, st-received-<12 random hex
+// digits>.bin, without ever replacing a file: the create is exclusive, and a name that is
+// taken is answered with another one. The sender's name is no part of the path. The sender is
+// not trusted, and a name that passes the sanitiser can still be one that other programs load
+// by name (build.rs beside a Cargo.toml, conftest.py, Makefile). If the current directory
+// cannot be written to, the system's temporary directory is tried, because by now a view has
+// been used.
+async function saveNew(data) {
   const directories = [tmpdir()];
   try {
     directories.unshift(process.cwd());
@@ -405,8 +435,9 @@ async function saveNew(name, data) {
     // The current directory no longer exists: only the temporary directory is left.
   }
   for (const directory of directories) {
-    for (let n = 0; n < 1000; n += 1) {
-      const path = join(directory, n === 0 ? safe : `${stem}-${n}${ext}`);
+    for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
+      const digits = Buffer.from(crypto.getRandomValues(new Uint8Array(6))).toString('hex');
+      const path = join(directory, `st-received-${digits}.bin`);
       let created;
       try {
         created = await openFile(path, 'wx', 0o600);

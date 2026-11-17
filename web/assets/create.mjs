@@ -253,6 +253,9 @@ async function onDestroy() {
   const mine = generation;
   const button = byId('destroy');
   button.disabled = true;
+  // "Create another" empties the page, and an answer that comes to an emptied page is dropped
+  // without a word: also the answer that the secret may still be there. So it waits as well.
+  byId('new-secret').disabled = true;
   setBusy(true);
   setStatus('Destroying the secret\u{2026}');
   try {
@@ -265,6 +268,10 @@ async function onDestroy() {
     return;
   } finally {
     setBusy(false);
+    // Only the answer that the page still waits for gives the button back. A browser may keep
+    // a page that was left and bring it back: the answer to a destroy from before that must
+    // not free the button while a later destroy is on its way.
+    if (mine === generation) byId('new-secret').disabled = false;
   }
   if (mine !== generation) return;
   resetPage();
@@ -281,6 +288,7 @@ function resetPage() {
   byId('secret-text').value = '';
   byId('secret-file').value = '';
   byId('destroy').disabled = false;
+  byId('new-secret').disabled = false;
   byId('result').hidden = true;
   // Where creating is restricted there is no form to go back to.
   byId('compose').hidden = config !== null && !config.create_allowed;

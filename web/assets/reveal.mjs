@@ -199,7 +199,7 @@ async function onDestroy() {
 }
 
 // Runs when the page is left (closed, navigated away from, or put into the back/forward cache):
-// the revealed text, the file bytes and the key are dropped from the page and from memory.
+// the page drops what it holds itself, which is the revealed text, the file bytes and the key.
 // JavaScript cannot overwrite a string, so for text and key this means dropping every reference.
 function wipe() {
   wiped = true;

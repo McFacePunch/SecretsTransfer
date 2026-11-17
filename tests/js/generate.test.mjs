@@ -126,6 +126,34 @@ test('bytes that would favour the first characters are thrown away', () => {
   assert.equal(generatePassword(8, ['lower'], feed([233, 234, 255, 0, 25, 26])), 'zazazaza');
 });
 
+test('the random bytes that a password is made of are overwritten', () => {
+  // The bytes are the password in another form. generatePassword() asks for them in arrays of
+  // its own, and every one of those is zero when it is done: when a password came of them, and
+  // when none did.
+  const given = [];
+  let last = 0;
+  const counting = (bytes) => {
+    given.push(bytes);
+    for (let i = 0; i < bytes.length; i += 1) {
+      last = (last + 37) % 256;
+      bytes[i] = last;
+    }
+  };
+  assert.equal(generatePassword(20, ALL, counting).length, 20);
+  assert.ok(given.length > 0, 'the bytes came from the source that was handed in');
+  assert.ok(given.every((bytes) => bytes.every((byte) => byte === 0)), 'the bytes of a password are zero afterwards');
+
+  // A source that gives nothing usable: every array it filled is zero when the attempt ends.
+  given.length = 0;
+  const stuck = (bytes) => {
+    given.push(bytes);
+    bytes.fill(255);
+  };
+  assert.throws(() => generatePassword(20, ['digits'], stuck), /random source/);
+  assert.ok(given.length > 0);
+  assert.ok(given.every((bytes) => bytes.every((byte) => byte === 0)), 'the bytes of a failed attempt are zero afterwards');
+});
+
 test('a broken random source is an error, not an endless loop or a weak password', () => {
   const stuck = (value) => (bytes) => bytes.fill(value);
   assert.throws(() => generatePassword(20, ['digits'], stuck(255)), /random source/);

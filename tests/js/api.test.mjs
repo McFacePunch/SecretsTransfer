@@ -10,6 +10,9 @@ import { DEFAULT_CONFIG } from './helpers.mjs';
 
 const ID = '00112233445566778899aabbccddeeff';
 const REQUEST_ID = '0123456789abcdef';
+// The type a reveal is answered with. A body of zero bytes is no blob of version 1, so a
+// fixture that answers with one needs it to be taken for a blob at all.
+const BLOB_TYPE = { 'content-type': 'application/octet-stream' };
 
 /**
  * A fetch that records its calls and answers with whatever `respond` returns (a Response, or
@@ -103,7 +106,7 @@ test('getConfig() sends one plain GET and returns the documented fields', async 
 test('every request refuses caches and redirects and sends no referrer', async () => {
   const { fetch, calls } = recorder((url) => {
     if (url.endsWith('/config')) return jsonResponse(200, DEFAULT_CONFIG);
-    if (url.endsWith('/reveal')) return new Response(new Uint8Array(1053), { status: 200 });
+    if (url.endsWith('/reveal')) return new Response(new Uint8Array(1053), { status: 200, headers: BLOB_TYPE });
     if (url.endsWith('/delete')) return new Response(null, { status: 204 });
     return jsonResponse(201, { id: ID, expires_in: 60 });
   });
@@ -223,11 +226,68 @@ test('revealSecret() reads X-Reads-Remaining and X-Expires-In', async () => {
     [{ 'x-reads-remaining': 'Unlimited', 'x-expires-in': ' 60s' }, null, null],
   ];
   for (const [headers, remaining, expiresIn] of cases) {
-    const { fetch } = recorder(() => new Response(new Uint8Array(1053), { status: 200, headers }));
+    const { fetch } = recorder(() => new Response(new Uint8Array(1053), { status: 200, headers: { ...BLOB_TYPE, ...headers } }));
     const result = await createApi('', fetch).revealSecret(ID);
     assert.equal(result.remaining, remaining, JSON.stringify(headers));
     assert.equal(result.expiresIn, expiresIn, JSON.stringify(headers));
     assert.equal(result.blob.length, 1053);
+  }
+});
+
+test('revealSecret() takes a 200 for the blob unless it can never be one', async () => {
+  const bytes = (length, first) => {
+    const body = new Uint8Array(length).fill(0xa5);
+    if (length > 0) body[0] = first;
+    return body;
+  };
+  const answer = (body, type) => () => new Response(body, { status: 200, headers: { ...(type === null ? {} : { 'content-type': type }), 'x-reads-remaining': '0', 'x-request-id': REQUEST_ID } });
+
+  // Somebody else's answer: the sign-in page of a proxy, a gateway that says 200 to everything,
+  // an empty body, a body that is shorter than the smallest blob.
+  const refused = [
+    ['an HTML page', answer('<html><body>Please sign in</body></html>', 'text/html; charset=utf-8')],
+    ['a JSON body', answer('{"error":"not_found"}', 'application/json')],
+    ['a JSON body of the size of a blob', answer(JSON.stringify({ error: 'not_found', padding: 'x'.repeat(1053) }), 'application/json')],
+    ['an empty body', answer(new Uint8Array(0), 'application/octet-stream')],
+    ['an empty body without a type', answer(null, null)],
+    ['28 bytes that start like a blob', answer(bytes(28, 0x01), 'application/octet-stream')],
+    ['28 bytes that start like a blob, without a type', answer(bytes(28, 0x01), null)],
+    ['one byte', answer(bytes(1, 0x01), 'application/octet-stream')],
+    ['another first byte without a type', answer(bytes(1053, 0x02), null)],
+    ['another first byte as text/plain', answer(bytes(1053, 0x02), 'text/plain')],
+    ['another first byte as binary/octet-stream', answer(bytes(1053, 0x00), 'binary/octet-stream')],
+    ['another first byte, the type only as a prefix', answer(bytes(1053, 0x02), 'application/octet-streamx')],
+    ['another first byte, the type only as a parameter', answer(bytes(1053, 0x02), 'text/html; application/octet-stream')],
+    ['another first byte, the type beside another one', answer(bytes(1053, 0x02), 'text/html, application/octet-stream')],
+  ];
+  for (const [what, respond] of refused) {
+    const { fetch, calls } = recorder(respond);
+    const error = await createApi('', fetch).revealSecret(ID).catch((failure) => failure);
+    assert.ok(error instanceof ApiError, what);
+    assert.deepEqual([error.code, error.status, error.requestId, error.retryAfter], ['bad_response', 200, REQUEST_ID, null], what);
+    assert.equal(revealUsedNothing(error), false, `${what}: nothing says what became of the request`);
+    assert.equal(calls.length, 1, `${what}: not asked again`);
+  }
+
+  // Everything else is handed on, and open() decides. A body that starts with the version
+  // byte is a blob whatever its type is or is not: a proxy that drops or rewrites the header
+  // must not cost the recipient a view that is already used.
+  const taken = [
+    ['the smallest blob', bytes(29, 0x01), 'application/octet-stream'],
+    ['a blob without a type', bytes(1053, 0x01), null],
+    ['a blob as text/plain', bytes(1053, 0x01), 'text/plain; charset=utf-8'],
+    ['a blob as binary/octet-stream', bytes(1053, 0x01), 'binary/octet-stream'],
+    ['a blob as text/html', bytes(1053, 0x01), 'text/html'],
+    // A blob of another version, sent as the API sends a blob: open() reports bad_version.
+    ['version 2', bytes(1053, 0x02), 'application/octet-stream'],
+    ['version 0, the type in another case and with a parameter', bytes(29, 0x00), 'Application/Octet-Stream; charset=binary'],
+    ['version 255, the type with spaces around it', bytes(29, 0xff), ' application/octet-stream ;x=y'],
+  ];
+  for (const [what, body, type] of taken) {
+    const { fetch } = recorder(answer(body, type));
+    const result = await createApi('', fetch).revealSecret(ID);
+    assert.deepEqual(Buffer.from(result.blob), Buffer.from(body), what);
+    assert.equal(result.remaining, 0, what);
   }
 });
 

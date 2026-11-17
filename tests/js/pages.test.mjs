@@ -97,6 +97,52 @@ function holdSubtle(t, method) {
   return { release: hold.release, calls: () => calls, finished: () => finished, restore: () => mocked.mock.restore() };
 }
 
+/**
+ * A clock that only the test moves, for the rest of the test `t`: setTimeout and clearTimeout
+ * are replaced, and a timer runs when advance() has brought the time to it, and never by
+ * itself. Put it in place when the page has loaded: until() waits on the real clock.
+ */
+function ownClock(t) {
+  const waiting = new Set();
+  let now = 0;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    const timer = { callback, delay, due: now + delay };
+    waiting.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (timer) => {
+    waiting.delete(timer);
+  });
+  return {
+    /** The delays that the timers which are still waiting were set with, in the order in which they were set. */
+    delays: () => Array.from(waiting, (timer) => timer.delay),
+    /** Moves the time on by `ms` milliseconds and runs the timers that are due by then, the earliest first. */
+    advance(ms) {
+      now += ms;
+      for (const timer of [...waiting].sort((a, b) => a.due - b.due)) {
+        if (timer.due <= now && waiting.delete(timer)) timer.callback();
+      }
+    },
+  };
+}
+
+/**
+ * Keeps every array that Uint8Array.prototype.slice hands out, for the rest of the test `t`:
+ * {bytes, held}, the array itself and a copy of what it held when it was made. open() makes the
+ * bytes of a file that way, as a copy of its own for whoever asked. So the test holds the very
+ * array that the page holds, and can look at it when the page has let go of it.
+ */
+function keepCopies(t) {
+  const kept = [];
+  const real = Uint8Array.prototype.slice;
+  t.mock.method(Uint8Array.prototype, 'slice', function slice(...range) {
+    const bytes = real.apply(this, range);
+    kept.push({ bytes, held: Uint8Array.from(bytes) });
+    return bytes;
+  });
+  return kept;
+}
+
 /** The reveal page after it was left: nothing of the secret, nothing to press, only the notice. */
 function assertRevealPageCleared(page, what) {
   assert.equal(page.byId('secret-text').value, '', what);
@@ -291,12 +337,11 @@ test('reveal: an unlimited secret says until when it is available', async () => 
   assert.ok(server.store.has(secret.id));
 });
 
-test('reveal: a file is shown by name and size and leaves only through the Download button', async (t) => {
+test('reveal: a file is shown by name and size and leaves only through the Download button, and the address of a download is handed back', async (t) => {
   const server = fakeServer();
   const data = Uint8Array.from({ length: 3000 }, (_, i) => (i * 13) % 256);
   const secret = await stored(server, { kind: 'file', name: 'quarterly report.pdf', data });
   const page = await openRevealPage({ hash: secret.hash, fetch: server.fetch });
-  t.after(() => page.fire('pagehide'));
 
   await press(page, 'reveal');
   assert.ok(page.byId('file-result').visible);
@@ -306,6 +351,12 @@ test('reveal: a file is shown by name and size and leaves only through the Downl
   assert.equal(page.byId('secret-text').value, '');
   assert.deepEqual(page.usableButtons(), ['download']);
   assert.equal(page.created.length, 0, 'nothing was downloaded without a click');
+
+  // From here on the test moves the clock, and sees every address that is handed back. No
+  // timer of the page is a real one, so none is left running if a line below fails.
+  const clock = ownClock(t);
+  const revoked = t.mock.method(URL, 'revokeObjectURL');
+  const handedBack = () => revoked.mock.calls.map((call) => call.arguments[0]);
 
   await press(page, 'download');
   assert.equal(page.created.length, 1);
@@ -320,12 +371,93 @@ test('reveal: a file is shown by name and size and leaves only through the Downl
   assert.equal(blob.type, 'application/octet-stream');
   assert.equal(hex(new Uint8Array(await blob.arrayBuffer())), hex(data));
   assert.equal(statusOf(page), 'Download started.');
+  assert.deepEqual(clock.delays(), [60_000], 'one timer waits, for 60 seconds');
 
-  // Leaving the page revokes the address and forgets the file.
+  // A second download, 20 seconds later, has an address and 60 seconds of its own.
+  clock.advance(20_000);
+  await press(page, 'download');
+  const [first, second] = page.created.map((each) => each.href);
+  assert.equal(first, anchor.href);
+  assert.notEqual(second, first);
+  assert.deepEqual(clock.delays(), [60_000, 60_000]);
+
+  // An address has to last while the browser reads the file from it: Safari cancels a download
+  // whose address disappears too early. Just before its 60 seconds are over the first one is
+  // still there. Then it is handed back, so that the copy of the file behind it can go.
+  clock.advance(39_999);
+  assert.ok(resolveObjectURL(first) && resolveObjectURL(second));
+  assert.deepEqual(handedBack(), []);
+  clock.advance(1);
+  assert.equal(resolveObjectURL(first), undefined, 'the first address is handed back when its 60 seconds are over');
+  assert.ok(resolveObjectURL(second), 'the second address has 20 seconds left');
+  clock.advance(19_999);
+  assert.ok(resolveObjectURL(second));
+  clock.advance(1);
+  assert.equal(resolveObjectURL(second), undefined);
+  assert.deepEqual(handedBack(), [first, second], 'each address was handed back once');
+  assert.deepEqual(clock.delays(), [], 'no timer is left');
+
+  // Leaving the page hands back at once what is still out, and forgets the file.
+  await press(page, 'download');
+  clock.advance(1000);
+  await press(page, 'download');
+  const [third, fourth] = page.created.slice(2).map((each) => each.href);
+  assert.ok(resolveObjectURL(third) && resolveObjectURL(fourth));
   await page.fire('pagehide');
-  assert.equal(resolveObjectURL(anchor.href), undefined);
+  assert.equal(resolveObjectURL(third), undefined);
+  assert.equal(resolveObjectURL(fourth), undefined);
+  assert.deepEqual(handedBack(), [first, second, third, fourth], 'every address was handed back, and each of them once');
+  assert.deepEqual(clock.delays(), [], 'no timer is left behind');
   assert.equal(page.byId('file-name').textContent, '');
   assert.deepEqual(page.usableButtons(), []);
+  // The file is forgotten in that same moment, although addresses were still out.
+  await page.byId('download').dispatch('click');
+  assert.equal(page.created.length, 4, 'a click that still reached the button downloads nothing');
+
+  // That was all. No timer runs later, a page that is left a second time (a browser may keep
+  // a page that was left, and bring it back) hands nothing back twice, and nothing can be
+  // downloaded any more.
+  clock.advance(600_000);
+  await page.fire('pagehide');
+  assert.deepEqual(handedBack(), [first, second, third, fourth]);
+  await page.byId('download').dispatch('click');
+  assert.equal(page.created.length, 4, 'nor does a click on a page that was left twice');
+});
+
+test('reveal: the bytes of a file are overwritten when the page is left, also when they were decrypted after that', async (t) => {
+  const server = fakeServer();
+  const data = Uint8Array.from({ length: 3000 }, (_, i) => (i % 255) + 1);
+  const shown = await stored(server, { kind: 'file', name: 'shown.bin', data });
+  const late = await stored(server, { kind: 'file', name: 'late.bin', data });
+  const kept = keepCopies(t);
+  /** Every copy of the bytes of the file that was made since this was last asked: the one that open() hands out, at least. */
+  const copies = (what) => {
+    const made = kept.splice(0).filter((each) => hex(each.held) === hex(data));
+    assert.ok(made.length > 0, `${what}: open() made a copy of the bytes of the file, and the test holds it`);
+    return made.map((each) => each.bytes);
+  };
+  const isZero = (bytes) => bytes.every((byte) => byte === 0);
+
+  // A file that is on the page: the page holds its bytes for the download, until it is left.
+  const page = await openRevealPage({ hash: shown.hash, fetch: server.fetch });
+  await press(page, 'reveal');
+  const onThePage = copies('a file that is shown');
+  assert.ok(onThePage.some((bytes) => hex(bytes) === hex(data)), 'the page holds the bytes while it shows the file');
+  await page.fire('pagehide');
+  assert.ok(onThePage.every(isZero), 'every copy of the bytes is zero once the page was left');
+
+  // A file whose decryption ends when the page was left already: it never gets onto the page,
+  // and its bytes are overwritten as they arrive.
+  const left = await openRevealPage({ hash: late.hash, fetch: server.fetch });
+  const hold = holdSubtle(t, 'decrypt');
+  const pressed = left.byId('reveal').click();
+  await until(() => hold.calls() === 1, 'the decryption to start');
+  await left.fire('pagehide');
+  hold.release();
+  await pressed;
+  assert.equal(hold.finished(), 1);
+  assert.ok(copies('a file that is decrypted after the page was left').every(isZero), 'the bytes are zero although the page never showed them');
+  assertRevealPageCleared(left, 'a file that is decrypted after the page was left');
 });
 
 test('reveal: a hostile file name is shown and used only in its sanitised form', async (t) => {
@@ -424,12 +556,34 @@ test('reveal: a blob in an unknown format is reported and nothing is shown', asy
   const key = newKey();
   const id = 'cd'.repeat(16);
   const blob = nodeSeal(buildFrame({ kind: 0, data: utf8('from the future') }), key.bytes, new Uint8Array(12).fill(3), { version: 2, aad: Uint8Array.of(2) });
-  server.store.set(id, { blob: Buffer.from(blob), reads: 1, ttl: 600 });
+  server.store.set(id, { blob: Buffer.from(blob), reads: 2, ttl: 600 });
   const link = await makeLink(ORIGIN, id, key.text);
-  const page = await openRevealPage({ hash: link.slice(link.indexOf('#')), fetch: server.fetch });
+  // It comes as the API sends a blob, so it is known to be one, of another version.
+  let type = null;
+  const watching = async (url, init) => {
+    const response = await server.fetch(url, init);
+    type = response.headers.get('content-type');
+    return response;
+  };
+  const page = await openRevealPage({ hash: link.slice(link.indexOf('#')), fetch: watching });
   await press(page, 'reveal');
+  assert.equal(type, 'application/octet-stream');
   assert.match(statusOf(page), /^This secret was stored in a format this page cannot read\. A view may have been used\./);
   assert.deepEqual(page.usableButtons(), []);
+
+  // Without that type nothing says that these bytes are a blob at all: the page does not
+  // name a cause that it cannot know, and Reveal stays.
+  const untyped = async (url, init) => {
+    const response = await server.fetch(url, init);
+    return new Response(await response.arrayBuffer(), { status: response.status });
+  };
+  const other = await openRevealPage({ hash: link.slice(link.indexOf('#')), fetch: untyped });
+  await press(other, 'reveal');
+  assert.match(statusOf(other), /^The server gave an answer this page does not understand\. Try again later\. If the server had already released the secret, that view has been used\.$/);
+  assert.deepEqual(other.usableButtons(), ['reveal']);
+  // So an answer that is refused in this way is not always somebody else's. This one was the
+  // blob, changed on its way, and the server has counted a view for it as for the one before.
+  assert.ok(!server.store.has(id), 'both views are used');
 });
 
 test('reveal: a missing views header never costs the recipient the secret', async () => {
@@ -444,6 +598,63 @@ test('reveal: a missing views header never costs the recipient the secret', asyn
   assert.equal(page.byId('secret-text').value, 'headers stripped by a proxy');
   assert.equal(page.byId('remaining').dataset.state, 'unknown');
   assert.ok(page.byId('destroy').usable);
+});
+
+test('reveal: a blob is opened whatever Content-Type came with it', async () => {
+  // The view is used by the time the answer arrives. A proxy that gives the answer another
+  // type must not cost the recipient that view.
+  for (const type of ['text/plain; charset=utf-8', 'binary/octet-stream', 'text/html']) {
+    const server = fakeServer();
+    const secret = await stored(server, { kind: 'text', text: 'the type was rewritten on the way' });
+    const retyping = async (url, init) => {
+      const response = await server.fetch(url, init);
+      const headers = new Headers(response.headers);
+      headers.set('content-type', type);
+      return new Response(await response.arrayBuffer(), { status: response.status, headers });
+    };
+    const page = await openRevealPage({ hash: secret.hash, fetch: retyping });
+    await press(page, 'reveal');
+    assert.equal(page.byId('secret-text').value, 'the type was rewritten on the way', type);
+    assert.equal(page.byId('remaining').dataset.state, 'last', type);
+    assert.ok(!server.store.has(secret.id), `${type}: the view was used, and the secret was shown for it`);
+  }
+});
+
+test('reveal: a 200 that cannot be the secret is not taken for it, and Reveal stays', async () => {
+  const blobType = { 'content-type': 'application/octet-stream' };
+  const answers = [
+    ['the sign-in page of a proxy', () => new Response('<html><body>Please sign in</body></html>', { status: 200, headers: { 'content-type': 'text/html' } })],
+    ['a JSON body', () => new Response('{"error":"not_found"}', { status: 200, headers: { 'content-type': 'application/json' } })],
+    ['an empty body', () => new Response(null, { status: 200, headers: blobType })],
+    ['28 bytes', () => new Response(new Uint8Array(28).fill(1), { status: 200, headers: blobType })],
+  ];
+  for (const [what, respond] of answers) {
+    const server = fakeServer();
+    const secret = await stored(server, { kind: 'text', text: 'untouched behind the proxy' });
+    // Something in front answers by itself, so the server never sees the request.
+    let inTheWay = true;
+    const fetch = (url, init) => (inTheWay ? Promise.resolve(respond()) : server.fetch(url, init));
+    const page = await openRevealPage({ hash: secret.hash, fetch });
+    await press(page, 'reveal');
+    assert.equal(
+      statusOf(page),
+      'The server gave an answer this page does not understand. Try again later. If the server had already released the secret, that view has been used.',
+      what,
+    );
+    assert.ok(isError(page), what);
+    assert.deepEqual(page.usableButtons(), ['reveal'], `${what}: Reveal can be pressed again`);
+    assert.equal(page.document.activeElement, page.byId('reveal'), what);
+    assert.ok(page.byId('ready').visible && !page.byId('result').visible, what);
+    assert.equal(page.byId('secret-text').value, '', what);
+    assert.ok(!page.byId('progress').visible, what);
+    assert.ok(server.store.has(secret.id), `${what}: the item is untouched`);
+
+    // The page still holds the key: with nothing in the way, the same page opens the secret.
+    inTheWay = false;
+    await press(page, 'reveal');
+    assert.equal(page.byId('secret-text').value, 'untouched behind the proxy', what);
+    assert.deepEqual(page.requests(), ['POST /api/v1/secrets/reveal', 'POST /api/v1/secrets/reveal'], `${what}: one request for each press`);
+  }
 });
 
 test('reveal: without a secure context the page fails closed', async () => {
@@ -1229,6 +1440,78 @@ test('create: when Destroy cannot be confirmed the page says so and keeps the li
   assert.deepEqual(page.requests().slice(2), ['POST /api/v1/secrets/delete', 'POST /api/v1/secrets/delete', 'POST /api/v1/secrets/delete'], 'one request per press');
 });
 
+test('create: while Destroy is on its way the page cannot be emptied, so no answer to it is dropped', async () => {
+  // How the request ends, what the server is told to answer, and the sentence that must follow.
+  const outcomes = [
+    ['503 unavailable', (server) => server.failNext(503, 'unavailable', { retryAfter: 5 }), /^The secret may not have been destroyed\. The service is temporarily unavailable\. Try again in 5 seconds\./],
+    ['500 internal', (server) => server.failNext(500, 'internal'), /^The secret may not have been destroyed\. The server ran into a problem\./],
+    ['a lost connection', null, /^The secret may not have been destroyed\. The server could not be reached\./],
+    ['destroyed', () => {}, null],
+  ];
+  for (const [what, arrange, sentence] of outcomes) {
+    const server = fakeServer();
+    const gate = holding(server, '/api/v1/secrets/delete');
+    // A connection that is lost: the request starts, waits like the others, and never arrives.
+    const hold = latch();
+    let started = 0;
+    const lost = async (url, init) => {
+      if (new URL(String(url), ORIGIN).pathname !== '/api/v1/secrets/delete') return server.fetch(url, init);
+      started += 1;
+      await hold.released;
+      throw new TypeError('connection lost');
+    };
+    const [fetch, waiting, release] = arrange === null ? [lost, () => started, hold.release] : [gate.fetch, gate.held, gate.release];
+
+    const page = await openCreatePage({ fetch });
+    await until(() => !page.byId('compose').disabled, 'the form to unlock');
+    page.byId('secret-text').value = 'sent to the wrong person';
+    await press(page, 'create');
+    const link = page.byId('link').value;
+    const { id } = await parseLink(link);
+    assert.deepEqual(page.usableButtons(), ['copy-link', 'new-secret', 'destroy'], what);
+
+    if (arrange !== null) arrange(server);
+    const pressed = page.byId('destroy').click();
+    await until(() => waiting() === 1, 'the destroy request to start');
+    // Until the answer is here nothing can empty the page: not Destroy once more, and not
+    // "Create another", which would take the link away and with it the place for the answer.
+    assert.ok(page.byId('new-secret').disabled, what);
+    assert.deepEqual(page.usableButtons(), ['copy-link'], what);
+    await page.byId('new-secret').click(); // as a user: a button that is disabled ignores the click
+    assert.equal(page.byId('link').value, link, `${what}: the link stays where it is`);
+    assert.ok(page.byId('result').visible && !page.byId('compose').visible, what);
+    assert.ok(page.byId('progress').visible, what);
+    release();
+    await pressed;
+
+    assert.ok(!page.byId('progress').visible, what);
+    assert.ok(!page.byId('new-secret').disabled, `${what}: "Create another" is usable again`);
+    if (sentence === null) {
+      // A success is confirmed as it always was, and the next link has all its buttons.
+      assert.equal(statusOf(page), 'The secret was destroyed. Its link no longer works.');
+      assert.ok(!isError(page));
+      assert.ok(!server.store.has(id));
+      assert.equal(page.byId('link').value, '');
+      assert.ok(page.byId('compose').visible && !page.byId('result').visible);
+      page.byId('secret-text').value = 'the next one';
+      await press(page, 'create');
+      assert.deepEqual(page.usableButtons(), ['copy-link', 'new-secret', 'destroy']);
+    } else {
+      assert.match(statusOf(page), sentence, what);
+      assert.ok(isError(page), what);
+      assert.ok(server.store.has(id), `${what}: the secret is still stored`);
+      assert.equal(page.byId('link').value, link, `${what}: the link that still works is still shown`);
+      assert.ok(page.byId('result').visible && !page.byId('compose').visible, what);
+      assert.deepEqual(page.usableButtons(), ['copy-link', 'new-secret', 'destroy'], `${what}: Destroy can be pressed again`);
+      assert.equal(page.document.activeElement, page.byId('destroy'), `${what}: and has the keyboard focus`);
+      // One more press is one more request, with an answer of its own.
+      await press(page, 'destroy');
+      if (arrange === null) assert.match(statusOf(page), sentence, `${what}, pressed again`);
+      else assert.equal(statusOf(page), 'The secret was destroyed. Its link no longer works.', `${what}, pressed again`);
+    }
+  }
+});
+
 test('create: leaving while Destroy is on its way leaves the empty form and reports nothing', async () => {
   for (const confirmed of [true, false]) {
     const what = confirmed ? 'destroyed' : 'not confirmed';
@@ -1256,7 +1539,67 @@ test('create: leaving while Destroy is on its way leaves the empty form and repo
     assert.ok(!page.byId('progress').visible, what);
     assert.notEqual(page.document.activeElement, page.byId('destroy'), `${what}: the hidden button is not given the focus`);
     assert.equal(server.store.has(id), !confirmed, what);
+    // The form is there for the next secret, and its link will have all three buttons.
+    page.byId('secret-text').value = 'created after coming back';
+    await press(page, 'create');
+    assert.deepEqual(page.usableButtons(), ['copy-link', 'new-secret', 'destroy'], what);
   }
+});
+
+test('create: on a page that the browser kept, the answer to an earlier Destroy does not free "Create another" while a later one waits', async () => {
+  const server = fakeServer();
+  // Every destroy request waits for a word of its own from the test. The server then says
+  // that it could not confirm: neither secret is known to be gone.
+  const answers = [];
+  const fetch = async (url, init) => {
+    if (new URL(String(url), ORIGIN).pathname !== '/api/v1/secrets/delete') return server.fetch(url, init);
+    await new Promise((resolve) => {
+      answers.push(resolve);
+    });
+    server.failNext(503, 'unavailable', { retryAfter: 5 });
+    return server.fetch(url, init);
+  };
+  const page = await openCreatePage({ fetch });
+  await until(() => !page.byId('compose').disabled, 'the form to unlock');
+
+  page.byId('secret-text').value = 'the first secret';
+  await press(page, 'create');
+  const first = await parseLink(page.byId('link').value);
+  const firstPressed = page.byId('destroy').click();
+  await until(() => answers.length === 1, 'the first destroy request to start');
+  assert.deepEqual(page.usableButtons(), ['copy-link']);
+
+  // The page is left while that request waits, and the browser brings it back as it kept it
+  // (the back/forward cache): the empty form, and a request that is still on its way.
+  await page.fire('pagehide');
+  await page.fire('pageshow', { persisted: true });
+  page.byId('secret-text').value = 'the second secret';
+  await press(page, 'create');
+  const link = page.byId('link').value;
+  const second = await parseLink(link);
+  assert.deepEqual(page.usableButtons(), ['copy-link', 'new-secret', 'destroy'], 'the next link has all its buttons, although the first destroy is not answered yet');
+
+  const secondPressed = page.byId('destroy').click();
+  await until(() => answers.length === 2, 'the second destroy request to start');
+  assert.deepEqual(page.usableButtons(), ['copy-link']);
+
+  // The answer to the first destroy arrives. It belongs to a page that was left: it is not
+  // reported, and it gives no button back. "Create another" would empty the page, and the
+  // answer to the second destroy would then be dropped without a word.
+  answers[0]();
+  await firstPressed;
+  assert.ok(page.byId('new-secret').disabled, '"Create another" waits for the answer to the second destroy');
+  assert.deepEqual(page.usableButtons(), ['copy-link']);
+  assert.equal(statusOf(page), 'Destroying the secret\u{2026}');
+  assert.equal(page.byId('link').value, link);
+
+  answers[1]();
+  await secondPressed;
+  assert.match(statusOf(page), /^The secret may not have been destroyed\. The service is temporarily unavailable\. Try again in 5 seconds\./);
+  assert.ok(isError(page));
+  assert.equal(page.byId('link').value, link, 'the link that still works is still shown');
+  assert.deepEqual(page.usableButtons(), ['copy-link', 'new-secret', 'destroy']);
+  assert.ok(server.store.has(first.id) && server.store.has(second.id), 'both secrets are still stored');
 });
 
 test('create: the summary states the lifetime the server reports, not the one that was asked for', async () => {
@@ -1407,6 +1750,47 @@ test('generate: without a secure context no password is made', async () => {
   assert.deepEqual(page.requests(), []);
 });
 
+test('generate: Copy copies only a password, and says so when there is none', async (t) => {
+  const page = loadPage('generate.html', { path: '/generate', fetch: fakeServer().fetch });
+  // A broken random source: the same byte for ever. No password with all four sets comes of it.
+  const broken = t.mock.method(globalThis.crypto, 'getRandomValues', (bytes) => bytes.fill(0));
+  await freshImport('web/assets/generate.mjs');
+  const password = page.byId('password');
+  assert.equal(password.value, '');
+  assert.equal(statusOf(page), 'A password could not be generated in this browser.');
+  assert.ok(isError(page));
+  assert.deepEqual(page.usableButtons(), ['copy-password', 'regenerate']);
+
+  // Nothing is written to the clipboard, and nothing is called copied.
+  await press(page, 'copy-password');
+  assert.deepEqual(page.copied, [], 'the clipboard is left as it was');
+  assert.equal(statusOf(page), 'There is no password to copy.');
+  assert.ok(isError(page));
+  await press(page, 'regenerate');
+  assert.equal(statusOf(page), 'A password could not be generated in this browser.');
+  await press(page, 'copy-password');
+  assert.deepEqual(page.copied, []);
+  assert.equal(statusOf(page), 'There is no password to copy.');
+
+  // With the random source back, a password is made and copied as ever.
+  broken.mock.restore();
+  await press(page, 'regenerate');
+  assert.equal(password.value.length, 20);
+  const made = password.value;
+  await press(page, 'copy-password');
+  assert.deepEqual(page.copied, [made]);
+  assert.equal(statusOf(page), 'Password copied.');
+  assert.ok(!isError(page));
+
+  // A page that was left holds no password, so there is nothing to copy there either.
+  await page.fire('pagehide');
+  assert.equal(password.value, '');
+  await press(page, 'copy-password');
+  assert.deepEqual(page.copied, [made]);
+  assert.equal(statusOf(page), 'There is no password to copy.');
+  assert.ok(isError(page));
+});
+
 // ---------------------------------------------------------------------------------------------
 // about.html and 404.html
 // ---------------------------------------------------------------------------------------------
@@ -1417,6 +1801,8 @@ test('about: says what this instance records, from its configuration', async () 
   await until(() => withIp.byId('instance-facts').visible, 'the instance facts');
   assert.ok(withIp.byId('records-with-ip').visible);
   assert.ok(!withIp.byId('records-without-ip').visible);
+  // It speaks of the log of the service itself, and ends with the one that it cannot see.
+  assert.match(withIp.byId('records-with-ip').textContent, /^This service keeps a log line for requests .* which this page cannot describe\.$/);
   assert.ok(!withIp.byId('instance-loading').visible);
   assert.ok(!withIp.byId('instance-error').visible);
   assert.equal(withIp.byId('fact-size').textContent, '9.9 MB');
@@ -1433,6 +1819,7 @@ test('about: says what this instance records, from its configuration', async () 
   await until(() => withoutIp.byId('instance-facts').visible, 'the instance facts');
   assert.ok(withoutIp.byId('records-without-ip').visible);
   assert.ok(!withoutIp.byId('records-with-ip').visible);
+  assert.match(withoutIp.byId('records-without-ip').textContent, /^This service keeps a log line for requests .* The service itself is set up .* which this page cannot describe\.$/);
   assert.equal(withoutIp.byId('fact-views').textContent, '5');
   assert.ok(!withoutIp.byId('fact-version-row').visible, 'a version that does not look like one is not shown');
   assert.ok(!withoutIp.byId('fact-assets-row').visible);
@@ -1447,6 +1834,23 @@ test('about: says so when the configuration cannot be loaded', async () => {
   assert.ok(!page.byId('records-with-ip').visible);
   assert.ok(!page.byId('records-without-ip').visible);
   assert.ok(!page.byId('instance-facts').visible);
+});
+
+test('a contact is shown cut to 200 characters, on each page that shows one', async () => {
+  // The server refuses a contact of more than 200 characters when it starts. The pages do not
+  // rely on that: they take the blanks off the ends of what they are given and cut it to 200.
+  const contact = `  ${'a'.repeat(199)}b${'c'.repeat(100)}  `;
+  const pages = [
+    ['index.html', '/', 'web/assets/create.mjs'],
+    ['generate.html', '/generate', 'web/assets/generate.mjs'],
+    ['about.html', '/about', 'web/assets/ui.mjs'],
+  ];
+  for (const [file, path, script] of pages) {
+    const page = loadPage(file, { path, fetch: fakeServer({ contact }).fetch });
+    await freshImport(script);
+    await until(() => page.byId('contact').visible, `${file}: the contact line`);
+    assert.equal(page.byId('contact').textContent, `Operator contact: ${'a'.repeat(199)}b`, file);
+  }
 });
 
 test('each page says that it is still loading until its script has run', async () => {
@@ -1499,5 +1903,21 @@ test('the static 404 page parses, has a way home and runs no script', () => {
   const page = loadPage('404.html', { path: '/nowhere' });
   assert.equal(page.document.querySelector('script'), null);
   assert.ok(page.document.querySelectorAll('main a').some((link) => link.getAttribute('href') === '/'));
-  assert.ok(!page.byId('contact').visible);
+});
+
+test('the reveal page and the 404 page have no contact line, and link to /about, which shows the contact', async () => {
+  // Neither can know the contact: the reveal page asks the server nothing before the click,
+  // and the 404 page runs no script. A line that nothing fills would never be shown.
+  const server = fakeServer({ contact: 'ops@example.org' });
+  const reveal = await openRevealPage({ hash: '', fetch: server.fetch });
+  const notFound = loadPage('404.html', { path: '/nowhere', fetch: server.fetch });
+  for (const [name, page] of [['s.html', reveal], ['404.html', notFound]]) {
+    assert.ok(page.document.getElementById('contact') === null, `${name} has no contact line`);
+    assert.ok(page.document.querySelectorAll('footer a').some((link) => link.getAttribute('href') === '/about'), `${name}: the footer links to /about`);
+    assert.deepEqual(page.requests(), [], `${name}: the configuration is not asked for`);
+  }
+  const about = loadPage('about.html', { path: '/about', fetch: server.fetch });
+  await freshImport('web/assets/ui.mjs');
+  await until(() => about.byId('contact').visible, 'the contact line of the about page');
+  assert.equal(about.byId('contact').textContent, 'Operator contact: ops@example.org');
 });

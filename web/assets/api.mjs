@@ -53,6 +53,12 @@ const REVEAL_USED_NOTHING = new Set([
 const ID_PATTERN = /^[0-9a-f]{32}$/;
 const REQUEST_ID_PATTERN = /^[0-9A-Za-z_-]{1,64}$/;
 
+// What a reveal answers with: the blob. Every blob of version 1 starts with this byte, the
+// smallest one has 29 bytes (version, IV and tag around nothing), and it comes as this type.
+const BLOB_VERSION = 0x01;
+const BLOB_MIN_BYTES = 29;
+const BLOB_TYPE = 'application/octet-stream';
+
 /**
  * Every failure of an API call. `code` is one of the server's error codes, or:
  *   network       the request or the response did not get through
@@ -166,6 +172,14 @@ export function createApi(baseUrl = '', fetchImpl = globalThis.fetch) {
       } catch {
         throw new ApiError('network', { status: response.status, requestId: requestIdOf(response) });
       }
+      // A 200 can be somebody else's answer: the sign-in page of a proxy, a gateway that says
+      // 200 to everything, an empty body. Only what can never open is refused here, so that no
+      // header costs a view that is already used: a body that is shorter than any blob, and a
+      // body with another first byte unless it came as the API sends a blob. That one is a
+      // blob of another version, and open() says so.
+      if (blob.length < BLOB_MIN_BYTES || (blob[0] !== BLOB_VERSION && mediaTypeOf(response) !== BLOB_TYPE)) {
+        throw unexpected(response);
+      }
       return {
         blob,
         remaining: readsRemaining(response.headers.get('x-reads-remaining')),
@@ -212,6 +226,11 @@ async function readJson(response) {
 function requestIdOf(response) {
   const value = response.headers.get('x-request-id');
   return value !== null && REQUEST_ID_PATTERN.test(value) ? value : null;
+}
+
+// The media type of an answer: its Content-Type without parameters, in lower case.
+function mediaTypeOf(response) {
+  return (response.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
 }
 
 function seconds(value) {

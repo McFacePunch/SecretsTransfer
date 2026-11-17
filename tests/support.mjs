@@ -27,8 +27,11 @@
 //                         E2E_TLS_CERT and E2E_TLS_KEY, for the reload on SIGHUP, and says how
 //                         such files are made; tests/browser.mjs does not look at them.
 // Node's own NODE_EXTRA_CA_CERTS is the only way a private certificate becomes acceptable.
-// Certificate checking is never switched off, and a run against an https origin refuses to
-// start where the environment switches it off (NODE_TLS_REJECT_UNAUTHORIZED=0).
+// The tests themselves never switch certificate checking off, and a run against an https
+// origin refuses to start where the environment switches it off
+// (NODE_TLS_REJECT_UNAUTHORIZED=0). One run of the reference client is given that variable at
+// 0 on purpose, against the test's own instance on loopback (tests/e2e.mjs, section T): the
+// client has to end without asking anything, and a client that asked would do so unchecked.
 //
 // Importing this file installs handlers for SIGINT, SIGTERM, SIGHUP and for the end of the
 // process. They kill every process that was started through this file and remove every directory

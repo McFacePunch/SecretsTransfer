@@ -44,7 +44,15 @@ const LINK_PATTERN = /^#1\.([0-9a-f]{32})\.([A-Za-z0-9_-]{43})\.([0-9a-f]{4})/;
 // separators (Zl, Zp); the deprecated format characters U+206A to U+206F; the byte-order mark;
 // both path separators; and the characters Windows reserves.
 const NAME_UNSAFE = /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}\u{206A}-\u{206F}\u{FEFF}\/\\<>:"|?*]/gu;
-const NAME_EDGE = /[\s.]/u; // one character that may neither start nor end a name
+// A run of blanks, which becomes one space: white space, and the five characters that are drawn
+// as a blank without being white space (four Hangul fillers and the empty Braille pattern). A
+// page shows a run of spaces as one space, and a list of files cuts a long name short: with a
+// run in it, the name that is shown would not be the name that is saved.
+const NAME_BLANKS = /[\s\u{115F}\u{1160}\u{2800}\u{3164}\u{FFA0}]+/gu;
+// One character that may not start a name, and one that may not end it. A shell reads a hyphen
+// at the start of a name as an option, and a tilde there as a home directory.
+const NAME_START = /[\s.~-]/u;
+const NAME_END = /[\s.]/u;
 // The names Windows opens as devices instead of files, in upper case. The digit after COM and
 // LPT may also be a superscript one, two or three.
 const NAME_DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u{B9}\u{B2}\u{B3}])$/u;
@@ -184,7 +192,8 @@ export async function parseLink(hashOrUrl) {
 /**
  * Cleans a file name before it is shown or saved under. Used on both sides: before a name is
  * encrypted and again after it is decrypted, because the sender is not trusted.
- * It removes paths, control and direction characters and the characters Windows reserves.
+ * It removes paths, control and direction characters and the characters Windows reserves,
+ * turns every run of blanks into one space, and takes dots, hyphens and tildes off the start.
  * The result is never empty, at most 100 characters and at most 255 bytes of UTF-8, never the
  * name of a Windows device, and the same when it is put through this function again.
  * It does not make a name trustworthy: "photo.jpg.exe" passes unchanged.
@@ -193,9 +202,10 @@ export async function parseLink(hashOrUrl) {
  * @returns {string}
  */
 export function sanitizeFileName(name) {
-  let clean = capFileName(trimName((typeof name === 'string' ? name : '').replace(NAME_UNSAFE, '')));
-  // Looked at only now, on the name in its final length: cutting a long name can leave a device
-  // name behind. The "_" in front keeps the result from ever being one.
+  const text = (typeof name === 'string' ? name : '').replace(NAME_UNSAFE, '').replace(NAME_BLANKS, ' ');
+  let clean = capFileName(trimName(text));
+  // Looked at last, on the name as it would be saved: "-nul" is no device name, and "nul",
+  // which is left of it, is one. The "_" in front keeps the result from ever being one.
   if (isDeviceName(clean)) clean = capFileName(`_${clean}`);
   return clean || NAME_FALLBACK;
 }
@@ -240,7 +250,9 @@ function buildFrame(item) {
     frame.set(content, FRAME_HEADER + name.length);
     return frame;
   } finally {
-    // The encoded text is this function's own copy of the secret. A file's bytes belong to the caller.
+    // The encoded text and the encoded name are this function's own copies of what is secret.
+    // A file's bytes belong to the caller.
+    name.fill(0);
     if (kind === KIND_TEXT) content.fill(0);
   }
 }
@@ -276,14 +288,23 @@ function parseFrame(frame) {
 }
 
 function capFileName(name) {
-  const fits = (text) => Array.from(text).length <= NAME_MAX_CHARS && utf8.encode(text).length <= NAME_MAX_BYTES;
+  const fits = (text) => Array.from(text).length <= NAME_MAX_CHARS && utf8Length(text) <= NAME_MAX_BYTES;
   if (fits(name)) return name;
   // Shorten the part before a short extension, so the file still opens with the right program.
   const found = NAME_EXTENSION.exec(name);
   const extension = found !== null && found.index > 0 ? found[0] : '';
   const stem = Array.from(name.slice(0, name.length - extension.length)).slice(0, NAME_MAX_CHARS - Array.from(extension).length);
-  while (stem.length > 1 && utf8.encode(stem.join('') + extension).length > NAME_MAX_BYTES) stem.pop();
+  while (stem.length > 1 && utf8Length(stem.join('') + extension) > NAME_MAX_BYTES) stem.pop();
   return trimName(stem.join('')) + extension;
+}
+
+// The length of a file name in UTF-8. The name is encrypted with the file and is as secret as
+// the file, so the encoded copy that this measuring makes is overwritten before it is let go.
+function utf8Length(text) {
+  const bytes = utf8.encode(text);
+  const { length } = bytes;
+  bytes.fill(0);
+  return length;
 }
 
 // True for a name Windows would open as a device: "nul", "NUL.txt", "con .tar.gz", "COM1".
@@ -292,17 +313,18 @@ function capFileName(name) {
 function isDeviceName(name) {
   const dot = name.indexOf('.');
   let end = dot < 0 ? name.length : dot;
-  while (end > 0 && NAME_EDGE.test(name[end - 1])) end -= 1;
+  while (end > 0 && NAME_END.test(name[end - 1])) end -= 1;
   return NAME_DEVICE.test(name.slice(0, end).toUpperCase());
 }
 
-// Drops dots and white space from both ends. Written as two loops because the obvious regular
-// expression for the end takes quadratic time on a long run of dots in the middle of a name.
+// Drops dots, white space, hyphens and tildes from the start, and dots and white space from the
+// end. Written as two loops because the obvious regular expression for the end takes quadratic
+// time on a long run of dots in the middle of a name.
 function trimName(text) {
   let start = 0;
   let end = text.length;
-  while (start < end && NAME_EDGE.test(text[start])) start += 1;
-  while (end > start && NAME_EDGE.test(text[end - 1])) end -= 1;
+  while (start < end && NAME_START.test(text[start])) start += 1;
+  while (end > start && NAME_END.test(text[end - 1])) end -= 1;
   return text.slice(start, end);
 }
 
@@ -313,8 +335,14 @@ function withoutTrailingSlashes(text) {
 }
 
 async function checkDigits(id, key) {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(`${id}.${key}`)));
-  return hexByte(digest[0]) + hexByte(digest[1]);
+  // The text that is hashed holds the key, so its encoded copy is overwritten like the bytes of a key.
+  const encoded = utf8.encode(`${id}.${key}`);
+  try {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded));
+    return hexByte(digest[0]) + hexByte(digest[1]);
+  } finally {
+    encoded.fill(0);
+  }
 }
 
 function hexByte(byte) {

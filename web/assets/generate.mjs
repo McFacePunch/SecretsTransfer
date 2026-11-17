@@ -124,7 +124,15 @@ function start() {
   byId('regenerate').addEventListener('click', () => {
     if (regenerate()) setStatus('New password generated.', 'ok');
   });
-  byId('copy-password').addEventListener('click', () => copyField(output, 'Password copied.'));
+  // The field is empty when no password could be made. Then nothing is written to the
+  // clipboard, and nothing is called copied.
+  byId('copy-password').addEventListener('click', async () => {
+    if (output.value === '') {
+      setStatus('There is no password to copy.', 'error');
+      return;
+    }
+    await copyField(output, 'Password copied.');
+  });
   output.addEventListener('focus', () => output.select());
 
   // Leaving the page clears the password. Coming back to a page the browser kept makes a new one.

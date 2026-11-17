@@ -222,7 +222,19 @@ test('each page loads its own controller and preloads only modules it uses', () 
   }
 });
 
-test('the header and the footer are identical on all five pages', () => {
+// The footer's line for the operator's contact. It is empty and hidden in the HTML, and only a
+// script that has asked the server for its configuration can fill and show it.
+const CONTACT_LINE = '  <p id="contact" hidden></p>\n';
+
+/** True when the module does more with showContact() than import or define it. */
+function fillsTheContactLine(script) {
+  const code = read(script)
+    .replace(/^import\s[^;]*;\s*$/gm, '')
+    .replace('export function showContact(', '');
+  return /\bshowContact\b/.test(code);
+}
+
+test('the header and the footer are the same on all five pages, but for the contact line', () => {
   const part = (html, tag) => {
     const matches = Array.from(html.matchAll(new RegExp(`<${tag}\\b[\\s\\S]*?</${tag}>`, 'g')), (match) => match[0]);
     assert.equal(matches.length, 1, `exactly one <${tag}>`);
@@ -236,15 +248,66 @@ test('the header and the footer are identical on all five pages', () => {
     assert.ok(header.includes(`<a href="${href}">${label}</a>`), `navigation to ${label}`);
   }
   assert.match(footer, /open source under the MIT licence/);
-  assert.match(footer, /<p id="contact" hidden><\/p>/);
+  // Every page links to /about, where the contact is shown.
+  assert.match(footer, /<a href="\/about">How it works<\/a>/);
+  assert.ok(footer.endsWith(`</p>\n${CONTACT_LINE}</footer>`), 'the contact line is the last line of the footer');
+  const withoutContact = footer.replace(CONTACT_LINE, '');
   for (const name of PAGES) {
     const html = read(name);
+    const expected = html.includes('id="contact"') ? footer : withoutContact;
     assert.equal(part(html, 'header'), header, `${name}: header`);
-    assert.equal(part(html, 'footer'), footer, `${name}: footer`);
+    assert.equal(part(html, 'footer'), expected, `${name}: footer`);
     // The lines around them too: the skip link before the header, and the document's end.
     assert.ok(html.includes(`<body>\n<a class="skip-link" href="#main">Skip to content</a>\n${header}\n<main id="main">`), `${name}: start of body`);
-    assert.ok(html.endsWith(`</main>\n${footer}\n</body>\n</html>\n`), `${name}: end of body`);
+    assert.ok(html.endsWith(`</main>\n${expected}\n</body>\n</html>\n`), `${name}: end of body`);
   }
+});
+
+test('a page carries the contact line exactly when its script fills it', () => {
+  // A line that no script fills would never be shown. The reveal page asks the server nothing
+  // before the click, and the 404 page runs no script: neither can know the contact.
+  const carrying = [];
+  for (const name of PAGES) {
+    const carries = read(name).includes('id="contact"');
+    const fills = PAGE_SCRIPTS[name].some((script) => fillsTheContactLine(script.slice(1)));
+    assert.equal(carries, fills, `${name}: ${fills ? 'its script fills a contact line that the page does not have' : 'no script of the page fills its contact line'}`);
+    if (carries) carrying.push(name);
+  }
+  assert.deepEqual(carrying, ['index.html', 'generate.html', 'about.html']);
+  // The rule tells the scripts apart: the reveal page's has no use for the contact, and the
+  // three others ask for the configuration, which holds it.
+  assert.equal(fillsTheContactLine('assets/reveal.mjs'), false);
+  for (const script of ['assets/create.mjs', 'assets/generate.mjs', 'assets/ui.mjs']) {
+    assert.equal(fillsTheContactLine(script), true, script);
+    assert.match(read(script), /getConfig\(\)/, `${script} asks for the configuration`);
+  }
+});
+
+test('the about page speaks of the log of the service itself, and of the one a proxy in front keeps', () => {
+  const html = read('about.html');
+  const PROXY = 'A proxy or load balancer that the operator runs in front of the service keeps a log of its own, which may record IP addresses and which this page cannot describe.';
+  const paragraphs = {};
+  for (const id of ['records-with-ip', 'records-without-ip']) {
+    const found = new RegExp(`^  <p id="${id}" hidden>(.*)</p>$`, 'm').exec(html);
+    assert.ok(found, `about.html: #${id} is one hidden paragraph`);
+    [, paragraphs[id]] = found;
+    // The service can only speak for itself: what it writes, and what its own logs hold.
+    assert.ok(paragraphs[id].startsWith('This service keeps a log line for requests and for each secret that is created, opened or destroyed: '), id);
+    assert.ok(paragraphs[id].includes(' Its logs never contain secrets, links, keys or file names. '), id);
+    assert.ok(paragraphs[id].endsWith(` ${PROXY}`), `${id}: its last sentence is about the log that the service cannot see`);
+    assert.doesNotMatch(paragraphs[id], /[Tt]his instance|\. Logs never|\. It is set up/, `${id}: nothing is claimed for the instance as a whole`);
+  }
+  assert.match(paragraphs['records-with-ip'], /, and <strong>the IP address the request came from<\/strong>\. Its logs never/);
+  assert.doesNotMatch(paragraphs['records-with-ip'], /not to record/);
+  assert.match(paragraphs['records-without-ip'], /\. The service itself is set up <strong>not to record IP addresses<\/strong>\. Its logs never/);
+  assert.doesNotMatch(paragraphs['records-without-ip'], /the IP address the request came from/);
+  // The two say the same of everything but the address.
+  const common = (text) =>
+    text
+      .replace(', a short tag', ', and a short tag')
+      .replace(', and <strong>the IP address the request came from</strong>.', '.')
+      .replace('. The service itself is set up <strong>not to record IP addresses</strong>.', '.');
+  assert.equal(common(paragraphs['records-with-ip']), common(paragraphs['records-without-ip']));
 });
 
 test('every page has the required head, one main landmark and a noscript line', () => {
@@ -319,6 +382,23 @@ test('the decrypted file name is closed to page translation', () => {
   assert.match(read('assets/reveal.mjs'), /byId\('file-name'\)\.textContent = secret\.name;/, 'and that is where the name is written');
 });
 
+test('a file name goes through the sanitiser once more where it is shown and where it is reported', () => {
+  // open() has sanitised the name already, so no test of behaviour can tell whether the page
+  // and the reference client do it again, next to where they use the name. Section 7 of
+  // docs/PROTOCOL.md says that they do, and that is read here, from the source.
+  assert.match(
+    read('assets/reveal.mjs'),
+    /secret = \{ kind: 'file', name: sanitizeFileName\(item\.name\), data: item\.data \};\s*byId\('file-name'\)\.textContent = secret\.name;/,
+    'the reveal page shows the name that it sanitised itself',
+  );
+  assert.match(read('assets/reveal.mjs'), /anchor\.download = secret\.name;/, 'and saves the file under that same name');
+  assert.match(
+    readFileSync(join(ROOT, 'examples', 'st.mjs'), 'utf8'),
+    /run\.note\(`the sender named the file "\$\{sanitizeFileName\(item\.name\)\}"`\);/,
+    'the reference client reports the name that it sanitised itself',
+  );
+});
+
 test('the static text promises no default that an operator can change', () => {
   // The pages are the same bytes on every instance, and the number of views a new secret
   // starts with is the operator's setting. The form shows it; fixed text must not guess it.
@@ -360,6 +440,54 @@ test('the reveal page takes the fragment and scrubs the address before anything 
   assert.equal(Array.from(source.matchAll(/revealSecret\(/g)).length, 1, 'one place asks for the secret');
   // A new link opened in the same tab makes the page start over, so that it is scrubbed too.
   assert.match(source, /addEventListener\('hashchange', \(\) => \{\s*if \(location\.hash !== '' && location\.hash !== '#main'\) location\.reload\(\);\s*\}\);/);
+});
+
+test('the reveal page lets go of the fragment and of the key as soon as each has been used', () => {
+  // The fragment and the key are strings. A string cannot be overwritten, and no test can see
+  // whether one is still held: all that a page can do is to drop every reference to it, and
+  // that is read here, from the source. (The bytes of a file can be overwritten, and
+  // pages.test.mjs looks at the very arrays.)
+  const code = read('assets/reveal.mjs').replace(/\s*\/\/.*$/gm, '');
+  const assigned = (name) => Array.from(code.matchAll(new RegExp(`\\b${name} = ([^;]+);`, 'g')), (match) => match[1]);
+  const mentions = (name) => Array.from(code.matchAll(new RegExp(`\\b${name}\\b`, 'g'))).length;
+
+  // The fragment is what the address held, and after that nothing. It is dropped on every
+  // way out of the check of the link, and when the page is left while that check still runs.
+  assert.deepEqual(assigned('fragment'), ['location.hash', 'null', 'null', 'null', 'null']);
+  assert.match(code, /if \(!scrubbed \|\| !guardPage\(\)\) \{\s*fragment = null;\s*return;\s*\}/, 'a page that cannot go on drops the fragment');
+  assert.match(
+    code,
+    /parsed = await parseLink\(fragment\);\s*\} catch \{\s*fragment = null;\s*failClosed\(\);\s*return;\s*\}\s*fragment = null;/,
+    'the fragment is dropped as soon as the link has been looked at, whatever came of that',
+  );
+  assert.match(code, /function wipe\(\) \{\s*wiped = true;\s*fragment = null;\s*link = null;/, 'leaving the page drops the fragment and the link');
+  // Beside those five places it is named twice: to tell a link from none, and for parseLink().
+  assert.match(code, /\.includes\(fragment\)/);
+  assert.equal(mentions('fragment'), 7, 'nothing else gets to see the fragment');
+
+  // The key stays in `link` from the check of the link to the one decryption. What the page
+  // keeps after that is the link without its key, for "Destroy now", or nothing.
+  assert.deepEqual([...new Set(assigned('link'))].sort(), ['null', 'parsed', '{ id, key: null }']);
+  assert.match(
+    code,
+    /answer = await api\.revealSecret\(link\.id\);[\s\S]*\sconst \{ id, key \} = link;\s*link = \{ id, key: null \};\s*let item;\s*try \{\s*item = await open\(answer\.blob, key\);/,
+    'the key leaves `link` when the answer is here, before the decryption that is its one use',
+  );
+  assert.equal(Array.from(code.matchAll(/\bopen\(/g)).length, 1, 'one place decrypts');
+  // Beside those three places the key is named once: a link without its key reveals nothing.
+  assert.match(code, /if \(revealing \|\| !link \|\| link\.key === null\) return;/);
+  assert.equal(mentions('key'), 4, 'nothing else gets to see the key');
+
+  // The key is held by one object, which `parsed` names first and `link` after it. A second
+  // name for that object, a list that takes it, or a function that closes over it would keep
+  // the key for as long as the page lives, whatever becomes of `link`. So every mention of
+  // the two names is counted as well.
+  assert.match(code, /let parsed;\s*try \{\s*parsed = await parseLink\(fragment\);/);
+  assert.match(code, /if \(!parsed\) \{[^}]*\}\s*link = parsed;/);
+  assert.equal(mentions('parsed'), 4, 'the parsed link is named where it is made, where it is looked at and where `link` takes it');
+  // Twelve are the variable. Two are the word in sentences of the page.
+  assert.equal(Array.from(code.matchAll(/(?:a new|This) link\b/g)).length, 2);
+  assert.equal(mentions('link'), 14, 'nothing else gets to hold the link while the key is in it');
 });
 
 test('robots.txt disallows everything', () => {

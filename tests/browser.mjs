@@ -26,13 +26,20 @@
 //      and its download, a count of views, an expiry, "destroyed", "gone", the link on the
 //      create page, a password on the generator): the address stays as it was, the page
 //      shows what it showed, and nothing is asked for.
+//      A second link is opened in a tab that shows a secret already. The browser loads
+//      nothing for that (only the fragment of the address has changed), so the page has to
+//      load itself again: then this fragment is gone like the first, from the address and
+//      from every entry of the history, nothing is asked for until the click, and one click
+//      shows the second secret.
 //      No request address holds a key or an id (ids travel in request bodies only), and no
 //      request body holds a key, a link or anything of a secret: what a create uploads opens
 //      here, with node:crypto under the key of its link, as the frame of what was typed or
 //      chosen, and as nothing more.
 //      What the page can change is looked at. Chrome also keeps the address as it was first
 //      opened, for itself (the "userTypedURL" of the history entry, and its own history of
-//      visited addresses); no page can change that.
+//      visited addresses) and for the document, for as long as that exists (the name of
+//      performance.getEntriesByType('navigation')[0], and navigation.activation.entry.url,
+//      which only script of the page's own origin can read); no page can change that.
 //      DevTools does not tell of what a page sends at the moment it is left. Chrome writes
 //      every request down itself as well (--log-net-log), and that file is read when Chrome
 //      has ended: every request to the instance is one that DevTools told of, to a path that
@@ -62,6 +69,14 @@
 //      TLS is what makes the create page a secure context, also under a name that is no
 //      loopback name, and Chrome calls its connection secure, with the certificate that the
 //      instance was given
+//   o  only where the instances of this test serve plain HTTP (no E2E_TLS_CERT, no E2E_ORIGIN):
+//      under a name that is no loopback name the pages that encrypt (create, reveal and the
+//      generator) are no secure context. Each shows its fixed message and offers no button,
+//      the reveal page takes a whole link out of its address all the same, none asks the API
+//      for anything (the log of the instance has no request from that time), and the item
+//      behind the link still has its view afterwards. (Chrome notes in its log that such a
+//      page came with a header which counts in a secure context only. Check m lets that
+//      entry pass for these pages, and for no other.)
 //
 // Environment variables (none starts with ST_: that namespace is the server's settings):
 //   SECRETS_TRANSFER_BIN, E2E_ORIGIN   see tests/support.mjs
@@ -69,20 +84,23 @@
 //   CHROME_BIN                         the browser. Default: Chrome or Chromium where they are
 //                                      usually installed on macOS and Linux.
 //
-// With E2E_ORIGIN the test runs everything but k and compares the fingerprint on /about with
-// GET /api/v1/config, because there is no binary to ask. The instance has the default limits
-// for one client (60 reveals or deletes a minute, 40 MiB of uploads an hour) and tests/e2e.mjs
-// has used a part of them, so a run sends at most 20 requests to reveal and delete and is
-// charged at most 10 MiB of uploads. A check at the end holds every run to that.
+// With E2E_ORIGIN the test runs everything but k and o and compares the fingerprint on /about
+// with GET /api/v1/config, because there is no binary to ask. The instance has the default
+// limits for one client (60 reveals or deletes a minute, 40 MiB of uploads an hour) and
+// tests/e2e.mjs has used a part of them, so a run sends at most 20 requests to reveal and
+// delete and is charged at most 10 MiB of uploads. A check at the end holds every run to that.
 //
 // The item of check j lives 60 seconds. The create page offers that only where it is the
 // operator's default, so the instance that this test starts is told to make it the default,
 // and the item goes through the form like every other. Where the form starts at 5 minutes (an
 // instance with default settings at E2E_ORIGIN), this one item is stored by a request of the
 // test itself, sealed with the code below; its link is opened in the browser all the same.
-// Two more items are sealed here and stored by a request of the test, on every instance: the
+// More items are sealed here and stored by a request of the test, on every instance: the
 // link that is left alone (so that the pages also open what another implementation sealed),
-// and the file under a hostile name, which the pages' own sending side would never write.
+// the file under a hostile name, which the pages' own sending side would never write, and
+// the two links that are opened in one tab. The link of check o, which is opened without a
+// secure context, is stored that way too. Those two checks are about opening a link, and not
+// about making one.
 //
 // An https origin with a certificate from a private CA: Node verifies the certificate (the CA
 // is named with NODE_EXTRA_CA_CERTS, and in no other way), and Chrome is then told to accept
@@ -217,6 +235,8 @@ const SAYS = {
   // The sentence for rate_limited, with the wait that the server's Retry-After gives.
   rateLimited: /^Too many requests came from your network\. Try again in [0-9]+ (?:second|minute|hour|day)s?(?: [0-9]+ (?:second|minute|hour)s?)?\.$/,
   network: 'The server could not be reached. Check your connection and try again.',
+  // The fixed message of the three pages that encrypt, which stands in their HTML.
+  unsupported: 'This page needs a secure (HTTPS) connection and a current browser, because encryption happens in your browser. Nothing was sent.',
 };
 
 // The character sets of the generator (web/assets/generate.mjs), by the name of their checkbox.
@@ -262,9 +282,15 @@ const DEFAULT_UPLOAD_BYTES_PER_HOUR = 40 * MIB;
 
 // A name that is no loopback name, and that only the Chrome of this test knows: it is told
 // to find the name at 127.0.0.1 (--host-resolver-rules), so nobody is asked for it. Under
-// this name a page is a secure context for one reason only, which is TLS. (".test" is kept
-// for names that are nobody's: RFC 6761.)
+// this name a page is a secure context for one reason only, which is TLS, and without TLS
+// it is none. (".test" is kept for names that are nobody's: RFC 6761.)
 const NOT_LOOPBACK = 'not-loopback.test';
+
+// What Chrome writes into its log for a page that came over plain HTTP from a name that is no
+// loopback name: it has left a header of the answer out of account, because that header
+// counts in a secure context only. The page has no part in the entry. Check o asks for such
+// pages, and check m lets the entry pass for them and for no other page.
+const HEADER_IGNORED_WITHOUT_A_SECURE_CONTEXT = /^The Cross-Origin-Opener-Policy header has been ignored, because the URL's origin was untrustworthy\./;
 
 // ---------------------------------------------------------------------------------------------
 // The state of one run
@@ -1147,6 +1173,11 @@ class Tab extends Session {
    * loaded. With `idle`, also until Chrome reports that the page has been done with the
    * network for half a second: whatever a page asks for by itself, it has asked by then.
    *
+   * An address that differs from the one of the page in the tab only in its fragment loads
+   * nothing: the browser stays in the document that it has. The reveal page answers a new
+   * fragment by loading itself again, and for such an address that load is the one that is
+   * waited for. A page that stays as it is fails here, when the time is up.
+   *
    * Where the instance serves TLS itself, the certificate that Chrome was served for the page
    * is noted in `served`, while the tab shows the page: the bytes of it (`der`), and what
    * Chrome says of it with the answer (`described`, see certificateDescribed()). The checks n,
@@ -1159,7 +1190,13 @@ class Tab extends Session {
     try {
       const answer = await this.send('Page.navigate', { url });
       if (answer.errorText) fail(`${what} could not be loaded (${netError(answer.errorText)})`);
-      const reached = (name) => (event) => event.method === 'Page.lifecycleEvent' && event.params.name === name && event.params.loaderId === answer.loaderId;
+      // Chrome names the loader of the document that it loads, and none where it stays in the
+      // document that it has. The load that the page then starts itself is the first one that
+      // begins from here on. (Events of the load before it can still come in, and none of
+      // them is the beginning of a load.)
+      const begun = (event) => event.method === 'Page.lifecycleEvent' && event.params.name === 'init';
+      const loaderId = answer.loaderId ?? (await this.log.next(begun, { from, timeout, what: `${what} to load itself again for the new fragment of its address` })).params.loaderId;
+      const reached = (name) => (event) => event.method === 'Page.lifecycleEvent' && event.params.name === name && event.params.loaderId === loaderId;
       await this.log.next(reached('load'), { from, timeout, what: `${what} to load` });
       if (idle) await this.log.next(reached('networkIdle'), { from, timeout, what: `${what} to be done with the network` });
       waitedFor(this.site, true);
@@ -2060,17 +2097,29 @@ function fileItem(place, directory, name, cleanedName, size, lifetime, views) {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Opens `link` in a new tab and waits until the reveal page has looked at it and has been
- * done with the network for half a second. What checks b and c need is noted in `visits`:
- * what the page had asked for by then, and what was left of the address.
+ * Opens `link` in a new tab, waits until the reveal page has looked at it (see followLink()),
+ * and holds the page to be one that can decrypt.
  *
  * @param {(purpose: string, site: object) => Promise<Tab>} open
  * @param {{link: string}} item
  * @param {string} what for messages: "the text link"
  */
 async function openLink(open, site, item, what) {
-  const tab = await open(`the reveal page for ${what}`, site);
-  const visit = { what, tab, loaded: false, clicked: false, looks: [], lookFailed: false };
+  const visit = await followLink(await open(`the reveal page for ${what}`, site), item, what);
+  check(visit.page.secure, `the reveal page for ${what} is not in a secure context`);
+  check(!visit.page.unsupported, `the reveal page for ${what} says that this browser cannot encrypt`);
+  return visit;
+}
+
+/**
+ * Opens `link` in `tab`, which may show a page already, and waits until the reveal page has
+ * looked at the link and has been done with the network for half a second. What checks b and
+ * c need is noted in `visits`: what the page had asked for by then, and what was left of the
+ * address. A visit begins at `from` among the events of its tab, and ends where the next link
+ * is opened in the same tab.
+ */
+async function followLink(tab, item, what) {
+  const visit = { what, tab, from: tab.log.mark(), loaded: false, clicked: false, looks: [], lookFailed: false };
   visits.push(visit);
   await tab.load(item.link, { what: `the reveal page for ${what}`, idle: true });
   await tab.until(`document.getElementById('checking').hidden || shown('unsupported')`, `the reveal page to have looked at ${what}`);
@@ -2086,12 +2135,19 @@ async function openLink(open, site, item, what) {
     }
   });
   // For check b: what the page had sent before anyone clicked.
-  visit.before = { reveals: tab.posts(REVEAL).length, api: tab.requests().filter((request) => pathOf(request.url)?.startsWith('/api/')).length };
+  visit.before = { reveals: revealsOf(visit).length, api: requestsOf(visit).filter((request) => pathOf(request.url)?.startsWith('/api/')).length };
   visit.loaded = true;
-  check(visit.page.secure, `the reveal page for ${what} is not in a secure context`);
-  check(!visit.page.unsupported, `the reveal page for ${what} says that this browser cannot encrypt`);
   return visit;
 }
+
+/** The requests of a visit: those of its tab from the moment its link was opened until the next link was opened in the same tab. */
+function requestsOf(visit) {
+  const next = visits.find((other) => other.tab === visit.tab && other.from > visit.from);
+  return visit.tab.requests().filter((request) => request.at >= visit.from && request.at < (next?.from ?? Infinity));
+}
+
+/** The requests to reveal among them. */
+const revealsOf = (visit) => requestsOf(visit).filter((request) => request.method === 'POST' && pathOf(request.url) === REVEAL);
 
 /** What the reveal page shows before a click: which of its notices, and whether "Reveal secret" can be used. */
 function readRevealPage(tab) {
@@ -2109,7 +2165,9 @@ function readRevealPage(tab) {
  * itself, the entries of the history (the address and the title of each), history.state,
  * window.name and the title, and what the browser shows for the tab. Of a history entry,
  * "url" is what the page has made of its address. Chrome also keeps the address as it was
- * first asked for ("userTypedURL"), which no page can change: it is not looked at.
+ * first asked for: in the history entry ("userTypedURL"), and for as long as the document
+ * exists in the name of performance.getEntriesByType('navigation')[0] and in
+ * navigation.activation.entry.url. No page can change those: they are not looked at.
  */
 async function addressOf(tab, when) {
   const page = await tab.evaluate(
@@ -2241,7 +2299,7 @@ async function pressReveal(visit, { patience = 30_000 } = {}) {
   // First the pointer comes over the button, and what the page has sent by then is noted
   // for check b: a page must not take the pointer for the click. Then the button is pressed.
   const at = await tab.pointAt('reveal', 'the button "Reveal secret"');
-  visit.pointed = { reveals: tab.posts(REVEAL).length };
+  visit.pointed = { reveals: revealsOf(visit).length };
   tab.explain(REVEAL, 'the click on "Reveal secret"');
   await tab.pressAt(at);
   visit.clicked = true;
@@ -2359,6 +2417,66 @@ async function secureByTls(devtools, site, elsewhere) {
   });
 }
 
+/**
+ * o, only where the instance serves plain HTTP: without TLS, under a name that is no loopback
+ * name, a page is no secure context, and the three pages that encrypt have to say so and do
+ * nothing else. (At http://127.0.0.1 a browser takes every page for a secure context, which
+ * is why a run over plain HTTP works at all. So the pages are opened under `outside`: the
+ * same instance under a name that Chrome finds at its address because it was started with a
+ * rule that says so.)
+ *
+ * Each page shows its fixed message and offers nothing. The reveal page is given a link
+ * that is whole, and still takes it out of its address. None asks the API for anything:
+ * the log of the instance has no request between the upload of the item and its reveal. That
+ * reveal follows at the origin of the instance, and shows that the item still had its view.
+ */
+async function noSecureContextWithoutTls(devtools, site, outside) {
+  const place = 'the secret behind the link that is opened without a secure context';
+  const text = secretText(place);
+  const from = site.instance.mark();
+  const item = await storeDirectly(site, place, textFrame(text), SHORT);
+  const uploaded = await site.instance.waitForLine((json) => json?.event === 'request' && json.route === CREATE, { from, what: 'the request line of the upload' });
+  return withTabs(devtools, async (open) => {
+    for (const [path, name] of [['/', 'the create page'], ['/s', 'the reveal page'], ['/generate', 'the generator page']]) {
+      const what = `${name} without a secure context`;
+      const tab = await open(what, outside);
+      if (path === '/s') {
+        const visit = await followLink(tab, { link: `${outside.origin}/s${item.link.slice(item.link.indexOf('#'))}` }, 'a link that is opened without a secure context');
+        const wrong = wrongWithAddress(visit.looks[0], `${outside.origin}/s`, 'the reveal page', visit.looks[0].title);
+        check(wrong.length === 0, () => `${what}: ${wrong[0]}`);
+      } else {
+        await tab.load(`${outside.origin}${path}`, { what, idle: true });
+      }
+      const page = await tab.evaluate(`(() => { ${SHOWN} return {
+        secure: globalThis.isSecureContext === true, host: location.hostname, app: shown('app'),
+        says: shown('unsupported') ? document.getElementById('unsupported').textContent : null,
+        usable: Array.from(document.querySelectorAll('main button')).filter((each) => !each.closest('[hidden]') && !each.matches(':disabled')).length,
+      }; })()`);
+      check(page.host === NOT_LOOPBACK && !page.secure, `${what} is not at the name ${NOT_LOOPBACK}, or is a secure context there`);
+      check(page.says === SAYS.unsupported, () => `${what} does not show the fixed message of a page that cannot encrypt: it shows ${page.says === null ? 'no such message' : sentence(page.says)}`);
+      check(!page.app && page.usable === 0, `${what} still shows what it works with, or offers ${plural(page.usable, 'button')}`);
+      const asked = tab.requests().filter((request) => request.method !== 'GET' || pathOf(request.url)?.startsWith('/api/'));
+      check(asked.length === 0, () => `${what} asked for more than its own files: ${requestsNamed(asked, outside.origin)}`);
+      // Closed here, and not when the check is over: what a page sends as it is left is
+      // then in the log of the instance before the reveal that follows.
+      await tab.close();
+    }
+
+    // Nothing was used up: at the origin of the instance the link opens, and it is the last view.
+    const visit = await openLink(open, site, item, 'the link that was opened without a secure context before');
+    const shown = await pressReveal(visit);
+    wasShown(shown, 'the link that was opened without a secure context before', SAYS.lastView, 'last');
+    check(shown.text === text, `the link does not show the text that this test sealed (${shown.text?.length} characters, sealed ${text.length})`);
+    // The server's own account. It writes a line for every request to its API, in the order
+    // of its answers: whatever the three pages asked for, to the moment they were closed,
+    // stands before the line of this reveal.
+    const revealed = await site.instance.waitForLine((json) => json?.event === 'request' && json.route === REVEAL, { from: uploaded.index + 1, what: 'the request line of the reveal' });
+    const between = site.instance.lines.slice(uploaded.index + 1, revealed.index).filter((line) => line.json?.event === 'request').length;
+    check(between === 0, `the log of the instance has ${plural(between, 'request line')} between the upload of the item and its reveal: a page without a secure context asked the API for something`);
+    return `at ${outside.origin} the create page, the reveal page (with a whole link, which it took out of its address) and the generator show the fixed message and offer no button; none asked for more than its own files, and the log of the instance has no request from that time; the link then opened at ${site.origin} with its one view`;
+  });
+}
+
 /** j, first part: the item that is left to expire. Through the form where the form offers 60 seconds. */
 async function expiringItem(devtools, site) {
   const place = 'the item that is left to expire';
@@ -2403,6 +2521,49 @@ async function burnt(devtools, site, item) {
   wasGone(await pressReveal(visit), 'the text link, opened a second time');
   await keepRevealPage(visit, 'the "gone" message stood on the reveal page');
   return 'the "gone" message, nothing of the secret, and nothing left to click; its tab stays open';
+}
+
+/**
+ * c, a second link in a tab that shows a secret already. For an address that differs from
+ * the one of the page only in its fragment a browser loads nothing: the reveal page stays,
+ * and the new link stands in its address, key and all. The page has to notice that and load
+ * itself again, so that its first statements take this fragment out of the address like the
+ * one before it. Both secrets are sealed by this test: the check is about opening links.
+ */
+async function secondLinkInOneTab(devtools, site) {
+  const names = ['the first of two links in one tab', 'the second of two links in one tab'];
+  const texts = names.map((name) => secretText(`the secret behind ${name}`));
+  const items = [];
+  for (const [nth, name] of names.entries()) items.push(await storeDirectly(site, `the secret behind ${name}`, textFrame(texts[nth]), SHORT));
+  return withTabs(devtools, async (open) => {
+    const first = await openLink(open, site, items[0], names[0]);
+    const shown = await pressReveal(first);
+    wasShown(shown, names[0], SAYS.lastView, 'last');
+    check(shown.text === texts[0], `${names[0]} does not show the text that this test sealed (${shown.text?.length} characters, sealed ${texts[0].length})`);
+
+    // What a person does who pastes another link into the address bar of this tab.
+    const { tab } = first;
+    const documents = () => tab.requests().filter((request) => request.type === 'Document').length;
+    const before = documents();
+    const second = await followLink(tab, items[1], names[1]);
+    check(documents() === before + 1, `for the second link the tab loaded ${plural(documents() - before, 'page')}: the reveal page has to load itself again, once`);
+    const { page } = second;
+    check(page.ready && page.reveal.shown && !page.reveal.disabled && !page.result, () => `with the second link the reveal page does not start over and offer "Reveal secret": it shows ${sentence(page.status)}`);
+    check(page.held === 0, 'with the second link in its address the reveal page still holds the first secret');
+    const address = `${site.origin}/s`;
+    const title = first.looks[0].title;
+    const wrong = wrongWithAddress(second.looks[0], address, 'the reveal page', title);
+    check(wrong.length === 0, () => `once the page had loaded for the second link: ${wrong[0]}`);
+    check(second.before.api === 0, `the reveal page had sent ${plural(second.before.api, 'request')} to the API for the second link before anyone clicked "Reveal secret"`);
+
+    const again = await pressReveal(second);
+    wasShown(again, names[1], SAYS.lastView, 'last');
+    check(again.text === texts[1], `the click did not bring the second secret (${again.text?.length} characters, sealed ${texts[1].length})`);
+    check(revealsOf(second).length === 1, `the click on "Reveal secret" for the second link sent ${plural(revealsOf(second).length, 'request')} to reveal`);
+    const after = wrongWithAddress(second.looks.at(-1), address, 'the reveal page', title);
+    check(after.length === 0, () => `after the reveal of the second link: ${after[0]}`);
+    return `the reveal page loaded itself again for the second link; the address and all ${second.looks[0].entries.length} entries of the history are /s without a fragment; nothing was asked of the API before the click, and the one click showed the second secret`;
+  });
 }
 
 /**
@@ -3228,7 +3389,7 @@ async function nothingLeftEarly(devtools, site) {
   let clicks = 0;
   let requests = 0;
   for (const visit of seen) {
-    const reveals = visit.tab.posts(REVEAL).length;
+    const reveals = revealsOf(visit).length;
     requests += reveals;
     if (visit.before.reveals !== 0) {
       findings.add(visit.what, `the page had sent ${plural(visit.before.reveals, 'request')} to reveal before anyone clicked "Reveal secret"`);
@@ -3240,7 +3401,7 @@ async function nothingLeftEarly(devtools, site) {
     if (visit.clicked) clicks += 1;
     const expected = visit.clicked ? 1 : 0;
     if (visit.before.reveals === 0 && reveals !== expected) {
-      findings.add(visit.what, `${plural(reveals, 'request')} to reveal by the time the tab was closed, after ${plural(expected, 'click')} on "Reveal secret"`);
+      findings.add(visit.what, `${plural(reveals, 'request')} to reveal by the time the tab was closed or went on to another link, after ${plural(expected, 'click')} on "Reveal secret"`);
     }
   }
 
@@ -3468,7 +3629,7 @@ function scriptsThatRan(tab) {
 /** m: what the browser noticed, where the requests went, what ran, what is stored. */
 async function acrossTheRun(devtools, sites) {
   const findings = new Findings();
-  const counted = { requests: 0, answered: 0, pages: 0, certificates: 0, described: 0, scripts: 0, isolated: 0, refusals: 0, stores: 0, own: 0 };
+  const counted = { requests: 0, answered: 0, pages: 0, certificates: 0, described: 0, scripts: 0, isolated: 0, refusals: 0, ignored: 0, stores: 0, own: 0 };
 
   // Where the instances serve TLS themselves: what Chrome says of the certificate that they
   // were given (see certificateDescribed()), taken from the pages for which it was served
@@ -3505,6 +3666,10 @@ async function acrossTheRun(devtools, sites) {
       if (expected) {
         expected.seen = true;
         counted.refusals += 1;
+      } else if (tab.site.insecure === true && HEADER_IGNORED_WITHOUT_A_SECURE_CONTEXT.test(entry.text)) {
+        // Chrome's own word that the page is no secure context, where check o asked for
+        // a page that is none.
+        counted.ignored += 1;
       } else {
         findings.add(where, `the browser's log has an entry (${word(entry.level)}, from ${word(entry.source)}): ${sayable(entry.text)}`);
       }
@@ -3694,7 +3859,10 @@ async function acrossTheRun(devtools, sites) {
 
   findings.none();
   check(counted.pages >= 10 && counted.scripts >= 30 && counted.stores >= 10, `only ${counted.pages} pages, ${counted.scripts} scripts and ${counted.stores} closed tabs were looked at: too few to say`);
-  const logged = counted.refusals === 0 ? 'nothing in its log' : `nothing in its log but the ${plural(counted.refusals, 'refusal')} that the checks expected`;
+  const passed = [];
+  if (counted.refusals > 0) passed.push(`the ${plural(counted.refusals, 'refusal')} that the checks expected`);
+  if (counted.ignored > 0) passed.push(`Chrome's own word, ${plural(counted.ignored, 'time')}, that a page without a secure context came with a header that counts only in one`);
+  const logged = passed.length === 0 ? 'nothing in its log' : `nothing in its log but ${passed.join(' and ')}`;
   // With no finding, a request that the instance did not answer is the read of a blob of the page itself.
   const blobs = counted.requests - counted.answered;
   // Only where the instances serve TLS themselves: with no finding, that is every page and every answer.
@@ -3945,8 +4113,9 @@ async function main() {
   let chrome = null;
   const browsing = await run.check('   Chrome starts headless with a new profile, and the create page is in a secure context', async () => {
     if (ownTls === null) {
-      // The only names that Chrome may look up: the instance's. (An instance of this test's own is at 127.0.0.1.)
-      chrome = await startChrome(program, pin, [...new Set([new URL(site.origin).hostname, ...(own ? ['127.0.0.1'] : [])])]);
+      // The only names that Chrome may look up: the instance's. (An instance of this test's own
+      // is at 127.0.0.1, and for check o Chrome is told that one more name is found there.)
+      chrome = await startChrome(program, pin, [...new Set([new URL(site.origin).hostname, ...(own ? ['127.0.0.1'] : [])])], own ? [[NOT_LOOPBACK, '127.0.0.1']] : []);
     } else {
       // An instance that serves TLS itself is known by the name in its certificate, and for
       // check n by one more name. Chrome is told that both are at 127.0.0.1, where the
@@ -3977,6 +4146,15 @@ async function main() {
     site.also = [elsewhere.origin];
     sites.push(elsewhere);
   }
+  // For check o, the main instance under that name where it serves plain HTTP: no secure
+  // context is left there. What Chrome asks of it stands in the log of the main instance too.
+  let outside = null;
+  if (own && ownTls === null) {
+    const name = 'the main instance under a name that is no loopback name, over plain HTTP';
+    outside = { origin: `http://${NOT_LOOPBACK}:${new URL(site.origin).port}`, main: false, instance: null, printed: null, name, servesTls: false, insecure: true, config: site.config, silent: 0 };
+    site.also = [outside.origin];
+    sites.push(outside);
+  }
 
   let ended = null;
   try {
@@ -4001,6 +4179,16 @@ async function main() {
         'n  TLS makes the create page a secure context: it is one under a name that is no loopback name, and Chrome calls its connection secure',
         () => secureByTls(devtools, site, elsewhere),
       );
+    }
+
+    // --- o: only where the instances of this test serve plain HTTP ---------------------------------
+    const unsecured = 'o  without TLS, under a name that is no loopback name, the pages that encrypt are no secure context: each shows its fixed message, offers nothing and asks the API for nothing';
+    if (outside !== null) {
+      await run.check(unsecured, () => noSecureContextWithoutTls(devtools, site, outside));
+    } else if (ownTls !== null) {
+      run.skip(unsecured, 'E2E_TLS_CERT: the instances serve TLS themselves, and give plain HTTP no answer');
+    } else {
+      run.skip(unsecured, 'E2E_ORIGIN: it needs an instance at 127.0.0.1 that serves plain HTTP, which Chrome is told to find under another name');
     }
 
     // --- a to i, l ------------------------------------------------------------------------------
@@ -4046,6 +4234,10 @@ async function main() {
     if (site.config.reads.unlimited) await run.check(unlimited, () => unlimitedViews(devtools, site));
     else run.skip(unlimited, 'the instance does not allow views without a limit');
     await run.check('h  destroy: "Destroy now" on the result of a create, after which the link shows the "gone" message', () => destroyNow(devtools, site));
+    await run.check(
+      'c  a second link, opened in a tab that shows a secret: the page loads itself again, the new fragment is gone from the address and the history, and nothing is asked for until the click',
+      () => secondLinkInOneTab(devtools, site),
+    );
     await run.check('l  /generate makes a password of the chosen length from the chosen sets; /about shows the limits, the version and the fingerprint', async () => {
       const made = await generator(devtools, site);
       const told = await aboutPage(devtools, site);

@@ -219,6 +219,11 @@ test('seal() stores a file name already sanitised', async () => {
   const { blob, key } = await seal({ kind: 'file', name: '../../etc/pass\u{202E}wd', data: Uint8Array.of(1) });
   const frame = nodeOpen(blob, unb64url(key));
   assert.equal(Buffer.from(frame.subarray(2, 2 + frame[1])).toString('utf8'), 'etcpasswd');
+
+  // A hyphen at the start and a run of blanks go the same way, before the name is encrypted.
+  const option = await seal({ kind: 'file', name: `-rf  \u{A0}\u{3164} notes.txt`, data: Uint8Array.of(1) });
+  const stored = nodeOpen(option.blob, unb64url(option.key));
+  assert.equal(Buffer.from(stored.subarray(2, 2 + stored[1])).toString('utf8'), 'rf notes.txt');
 });
 
 test('a flipped bit anywhere in the blob is refused', async () => {
@@ -407,10 +412,16 @@ test('hand-made frames that follow the rules are accepted', async () => {
   const hostile = handMade(buildFrame({ kind: 1, name: utf8('..\\..\\Start Menu\\run\u{202E}cod.exe'), data: Uint8Array.of(1) }));
   assert.equal((await open(hostile.blob, hostile.key)).name, 'Start Menuruncod.exe');
 
-  // That includes names that only become a Windows device name once they are cut to length.
-  for (const stored of [`nul${' '.repeat(200)}.txt`, `nul${' '.repeat(120)}x.txt`]) {
+  // A name that a shell would read as an option, and a run of blanks that would push the real
+  // ending of a name out of sight.
+  const option = handMade(buildFrame({ kind: 1, name: utf8(`--force invoice.pdf${' '.repeat(60)}\u{3164}.exe`), data: Uint8Array.of(1) }));
+  assert.equal((await open(option.blob, option.key)).name, 'force invoice.pdf .exe');
+
+  // That includes names that only become a Windows device name once the hyphens and tildes at
+  // their start are gone, and device names in front of a run of blanks.
+  for (const [stored, opened] of [['-nul.txt', '_nul.txt'], ['~-nul.txt', '_nul.txt'], [`nul${' '.repeat(200)}.txt`, '_nul .txt']]) {
     const device = handMade(buildFrame({ kind: 1, name: utf8(stored), data: Uint8Array.of(1) }));
-    assert.equal((await open(device.blob, device.key)).name, '_nul.txt');
+    assert.equal((await open(device.blob, device.key)).name, opened);
   }
 
   // Content that ends exactly at a block boundary has no padding at all.
