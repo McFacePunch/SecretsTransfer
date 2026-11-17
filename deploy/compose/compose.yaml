@@ -170,10 +170,12 @@ services:
       - ALL
     security_opt:
       - no-new-privileges
-    # The app's own worst case with the default settings is 640 MiB
-    # (ST_MAX_INFLIGHT_BYTES x 3.5 on the Redis backend, plus 384 KiB for each
-    # of ST_MAX_CONNECTIONS; "secrets-transfer check" prints it as the memory
-    # ceiling). The limit leaves 128 MiB above that for the process itself.
+    # The app's own worst case with the default settings is 424 MiB
+    # (4 x ST_MAX_SECRET_BYTES for its one connection to Valkey, plus
+    # ST_MAX_INFLIGHT_BYTES x 1.5, plus 384 KiB for each of
+    # ST_MAX_CONNECTIONS; "secrets-transfer check" prints it as the memory
+    # ceiling). The limit has to be at least that ceiling plus 128 MiB for
+    # the process itself: 768 MiB is above that with the default settings.
     # No swap and no core dump, so nothing it holds reaches a disk.
     mem_limit: 768m
     memswap_limit: 768m
@@ -219,9 +221,10 @@ services:
     # the copies of the one item that is being stored or read (the app sends
     # one command at a time, so ST_MAX_INFLIGHT_BYTES does not come into it;
     # measured, twice the size of the item) and the server itself (about
-    # 11 MiB). maxmemory plus 3 x ST_MAX_SECRET_BYTES leaves a margin
-    # (docs/OPERATIONS.md, section 6): 512 MiB is well above that with the
-    # defaults.
+    # 11 MiB). One of the two copies of a read stays in the script engine
+    # until the script runs again for the next read. maxmemory plus
+    # 3 x ST_MAX_SECRET_BYTES leaves a margin (docs/OPERATIONS.md, section 6):
+    # 512 MiB is well above that with the defaults.
     # If this limit is hit, Valkey is killed and every pending secret is lost.
     # No swap and no core dump, so stored secrets never reach a disk.
     mem_limit: 512m

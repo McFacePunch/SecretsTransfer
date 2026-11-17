@@ -30,7 +30,7 @@ Every listener is bound before anything is served. With a Redis or Valkey server
 | Code | When | What a supervisor should do |
 |---|---|---|
 | 0 | It was asked to stop and has shut down. Also `--help`, `--version`, and a `check` that found nothing wrong. | Nothing. |
-| 1 | A failure at run time. At start: the address of a listener cannot be bound, or the store's server did not answer for 30 seconds or failed a start-up check in a way that may pass. While running: one of its tasks ended, which is how a store server that refuses the service, or that is no longer fit to hold secrets, ends it ([section 5](#what-ends-the-process)). | Start it again. The reference unit does, after 5 seconds. The line on standard error says what failed. |
+| 1 | A failure at run time. At start: the address of a listener cannot be bound, or for 30 seconds the store's server did not answer or was not ready, or what answered at its address was no Redis or Valkey server, or the server failed a start-up check in a way that may pass. While running: one of its tasks ended, which is how a store server that refuses the service, or that is no longer fit to hold secrets, ends it ([section 5](#what-ends-the-process)). | Start it again. The reference unit does, after 5 seconds. The line on standard error says what failed. |
 | 2 | The settings or the arguments are refused: an unknown name, a value out of bounds, a certificate that does not load, a store server that is set up wrongly. | Do not start it again as it is: the same settings are refused again. The reference unit leaves it stopped (`RestartPreventExitStatus=2`). Docker with `restart: always` starts it in a loop. See [the runbook](#the-service-exits-with-code-2). |
 
 A process that is sent `SIGTERM` while it still waits for its store's server has no shutdown to do. It ends on the spot, killed by the signal and without an exit code of its own. As the first process of a container it ends with exit code 0 instead.
@@ -273,7 +273,9 @@ It is the store when `ST_REDIS_URL` is not set. Everything is in the memory of t
 
 ### Redis and Valkey
 
-With `ST_REDIS_URL` set, the items are kept by a server. An item is one key, `st1:` followed by 64 hex characters, with a lifetime that the server counts. Its value is one counter byte followed by the blob. Items outlive the service process, and several instances can use one server. The service holds one connection to it and sends one command at a time: an operation waits for its turn, and nothing is ever sent a second time.
+With `ST_REDIS_URL` set, the items are kept by a server. An item is one key, `st1:` followed by 64 hex characters, with a lifetime that the server counts. Its value is one counter byte followed by the blob. Items outlive the service process, and several instances can use one server. The service holds one connection to it and sends one command at a time: an operation waits for its turn, and the command of a request is never sent a second time. The service does repeat questions of its own, which belong to no request. At start-up that is the `PING` of the first check, while it waits for the server. While it runs, it is a `PING` and the question for the server's limit.
+
+**The connection.** The service makes it when an operation needs one, and it makes one attempt. If the attempt fails, the operation fails, and the next operation makes the next attempt. Between requests that is the `PING` that a monitor sends every 5 seconds ([An outage](#an-outage)). Where the host in the URL is a name with several addresses, as `localhost` is on most hosts, an attempt goes to one of them. The service takes the addresses in ascending order, IPv4 before IPv6, whatever order the lookup of the name gives them in. The first attempt takes the first address. An attempt after one that failed takes the next address, and after the last address the first again. An attempt has succeeded only when its connection was made and the server gave the right answer to what the service says first on it. That is the login and the choice of a database other than 0 where the URL has them, and a `PING` where it has neither. An attempt after one that succeeded takes the same address again, as long as the name still has the same addresses. An address at which the server does not listen therefore costs the attempt that took it: at start the next attempt follows half a second later, and while the service runs one request or one ping fails. Name the server by an address, or by a name whose every address leads to it.
 
 **Supported servers.** Those that were tested: Valkey 9.1 and 8.1, Redis 7.2 and 8. The reference stack runs Valkey 9.1.3. [SECURITY.md](../SECURITY.md#for-reviewers) says which tests run on which. For this guide, Valkey 9.1.3 and 8.1.11 and Redis 7.2.17 and 8.10.3 were each started with the reference configuration and ACL and taken through the start-up checks, a round trip, a full store and a restart of the service. The service speaks to one server and follows no cluster redirects.
 
@@ -285,7 +287,7 @@ Before anything listens, the service puts the server through these steps. The me
 
 | Step | What must hold | If not |
 |---|---|---|
-| `connect` | The server takes the connection and the login and answers a `PING`. | If it does not answer, the service waits and tries again, for 30 seconds. Then: exit code 1 and `cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: ...` on standard error, ending in the kind of the last failure. A certificate that is not accepted looks the same. A server that is there and answers all that time with an error that is no refusal (it is still loading its data, or has no place left for another client) gets a line of its own, with the same exit code: `cannot start: the server of ST_REDIS_URL was not ready for 30 seconds: ...`. If the login or the `PING` is refused: exit code 2, `check at start-up (connect): the server refuses this service. ...` |
+| `connect` | The server takes the connection and the login and answers a `PING`. | If it does not answer, the service waits and tries again, for 30 seconds. Then: exit code 1 and `cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: ...` on standard error, ending in the kind of the last failure. A certificate that is not accepted looks the same. A server that is there and answers all that time with an error that is no refusal (it is still loading its data, or has no place left for another client) gets a line of its own, with the same exit code: `cannot start: the server of ST_REDIS_URL was not ready for 30 seconds: ...`. A server without a place for another client can get either line: it says so as it takes a connection and closes it, and the service may find only the closed connection. What answers all that time with something that is no reply of such a server gets a third line, with the same exit code: `cannot start: what answered at the address of ST_REDIS_URL for 30 seconds is no Redis or Valkey server: ...`. If the login or the `PING` is refused: exit code 2, `check at start-up (connect): the server refuses this service. ...` |
 | `INFO memory` | `maxmemory` is set, and `maxmemory-policy` is `noeviction`. | Exit code 2: `check at start-up (INFO memory): the server has no maxmemory. ...` or `... the server's maxmemory-policy is not noeviction. ...`. A server without a limit can be filled until its host is out of memory, and one that evicts deletes secrets that nobody has read yet. An ACL that refuses `INFO` is exit code 2 as well. |
 | `probe put`, `probe take`, `probe delete` | An item of the service's own is stored, read until it is gone, stored again and deleted: every command the service uses, on the path a request takes. | If the ACL refuses a command or the key: exit code 2, and the message names what the user needs. A server that is full passes, with a warning. |
 
@@ -342,7 +344,7 @@ To keep them across a restart of the server, the only form the service does not 
 When the server cannot be reached, the service keeps running and says so request by request:
 
 - **Answers.** Create, reveal and delete get `503 unavailable` with `Retry-After: 5`. Pages, `/api/v1/config` and `/healthz` are served as before. No request is held back: each is tried and fails by itself.
-- **`/readyz`.** A monitor sends a `PING` every 5 seconds and gives it 2 seconds. After two failures in a row `/readyz` answers 503. Measured with the server stopped: 503 after 9.6 seconds in one run and 10.7 in another, and 200 again within 5 seconds of the server being started. Against a server that accepts connections and says nothing it took 11.9 seconds, and it takes longer when requests are waiting, because a ping waits for its turn behind them.
+- **`/readyz`.** A monitor sends a `PING` every 5 seconds and gives it 2 seconds. After two failures in a row `/readyz` answers 503. It answers 200 again with the first ping that the server answers, or before that when the store operation of a request succeeds within 2 seconds. A ping waits for its turn behind the commands of requests, as every store operation does: for 7.5 seconds with the defaults ([section 6](#time-limits)). A ping whose turn did not come in that time is no failure if the server answered another command meanwhile: a server that is busy and answers is not called down. Measured against Valkey 9.1.3 that was paused, so that it accepted connections and said nothing: 503 after 11.7 seconds on an idle instance, and after 18.8 seconds with two reveals a second.
 - **The log.** `store_error` with `op` `ping` for each failed ping, `store_down` once, and `store_up` once when the server answers again. Each refused request has a line of its own with its `item`: `store_error` when the operation was not carried out, `store_unanswered` when it was sent and nothing says what became of it ([section 8](#8-logs)).
 - **Metrics.** `secrets_transfer_store_up` is 0, and `secrets_transfer_store_errors_total` counts by `op` and `kind`.
 
@@ -356,26 +358,28 @@ Three things a server can do end the service with exit code 1 and a line on stan
 - **It no longer has a limit, or it evicts.** The service asks again once a minute, and after every new connection. It logs `store_error` with `op` `check` and the kind `unfit`. Measured: 59 seconds after `maxmemory` was set to 0.
 - **What answers is no such server**: two pings in a row are answered with something that is no reply.
 
-A supervisor then starts the service again. After the first two, the start-up checks find the same fault: the service says exactly what is wrong and ends with exit code 2. After the third, every start waits its 30 seconds and ends with exit code 1 and `cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: ... (last failure: protocol)`. A supervisor goes on starting it until a Redis or Valkey server answers at that address again.
+A supervisor then starts the service again. After the first two, the start-up checks find the same fault: the service says exactly what is wrong and ends with exit code 2. After the third, every start waits its 30 seconds and ends with exit code 1 and `cannot start: what answered at the address of ST_REDIS_URL for 30 seconds is no Redis or Valkey server: it is another service, or a proxy that has no such server behind it (last failure: protocol)`. A supervisor goes on starting it until a Redis or Valkey server answers at that address again.
 
 ## 6. Sizing
 
 ### The memory ceiling
 
-`check` prints it and the `startup` line carries it as `memory_ceiling_bytes`. It is an upper estimate of what the process needs for the store, for blobs on their way and for its connections. It is not a limit that the process enforces: give the process this much and some room for itself. The Compose file adds 128 MiB. An idle instance took 1.1 MiB in the Compose stack.
+`check` prints it and the `startup` line carries it as `memory_ceiling_bytes`. It is an upper estimate of what the process needs for the store, for blobs on their way and for its connections. It is not a limit that the process enforces: give the process this much, and at least 128 MiB more for itself. The Compose file gives the app 768 MiB, which is above that with the defaults: 424 MiB and 128 MiB are 552 MiB.
 
 ```text
 memory store:  ST_MEMORY_MAX_BYTES x 5/4  +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  ST_MAX_INFLIGHT_BYTES/2 x 1  +  connections x 384 KiB
-Redis/Valkey:                               ST_MAX_INFLIGHT_BYTES/2 x 5  +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  connections x 384 KiB
+Redis/Valkey:  ST_MAX_SECRET_BYTES x 4    +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  ST_MAX_INFLIGHT_BYTES/2 x 1  +  connections x 384 KiB
 ```
 
-The first half of the budget is for uploads and the second for reveals, and the factor is the number of copies of a blob that exist at the worst moment. `connections` is `ST_MAX_CONNECTIONS`, plus 64 with the redirect listener and 16 with the metrics listener.
+The first term is what the store takes in the process. With the memory store that is the items. With Redis or Valkey it is the one connection to the server: the command that is on its way and the two buffers of the connection, which exist for one item at a time. The first half of the budget is for uploads and the second for reveals, and the factor is the number of copies of a blob that exist at the worst moment. `connections` is `ST_MAX_CONNECTIONS`, plus 64 with the redirect listener and 16 with the metrics listener.
 
 | Settings | Memory store | Redis/Valkey |
 |---|---|---|
-| Defaults | 738197504 (704 MiB) | 671088640 (640 MiB) |
-| Defaults with both extra listeners | 769654784 | 702545920 |
+| Defaults | 738197504 (704 MiB) | 444596224 (424 MiB) |
+| Defaults with both extra listeners | 769654784 | 476053504 |
 | `ST_MAX_SECRET_BYTES=104857600`, `ST_MAX_INFLIGHT_BYTES=209715200` | 851443712 (812 MiB) | 935329792 (892 MiB) |
+
+**What the process holds at rest with Redis or Valkey.** The connection to the server keeps its two buffers for as long as it lives, and with a server that works that is for as long as the process runs. Neither buffer becomes smaller. The buffer for what is sent is at least as large as the largest command so far, and can be up to twice as large. The buffer for what is read is at least as large as the largest reply so far, and can be up to four times as large. Measured after round trips of items of one size, a process at rest took about 2.3 to 2.7 times that size more than after its start. The Linux binary took 6.8 MiB after the start and 33.5 MiB at rest after round trips of items of 10 MiB. In another run it took 3.3 MiB after the start and 232.1 MiB at rest after a round trip of an item of 100 MiB. The ceiling counts the two buffers with three times `ST_MAX_SECRET_BYTES`: that is more than was measured, and less than the buffers can come to. Nothing empties the buffers. A command is written behind the one before it, and so is a reply. When the end of a buffer is reached, the buffer begins again at its start, or it grows and keeps what it held. So the buffers hold the ciphertext of the blobs that were stored and read last, as many as fit, also when those items are gone ([SECURITY.md](../SECURITY.md#what-a-compromise-exposes)).
 
 ### The room for transfers
 
@@ -396,7 +400,7 @@ Raise these with it:
 
 ### File descriptors
 
-The process needs one for each open connection on any listener, one for each listener, one for the connection to the store, and about ten for itself: an idle instance with two listeners had 11 open. With the defaults and every connection in use that is some 600. Both reference deployments allow 65536. When the process runs out, `accept_error` is logged once and it tries again ten times a second until a connection can be accepted.
+The process needs one for each open connection on any listener, one for each listener, one for the connection to the store, and about ten for itself: an idle instance with two listeners had 11 open. With the defaults and every connection in use that is some 600. Both reference deployments allow 65536. When the process runs out, none of its listeners can accept. A listener that has connections waiting tries again ten times a second until it can take one, and writes `accept_error` once a minute at the most while that lasts ([section 8](#the-process)).
 
 ### The Redis or Valkey server
 
@@ -407,14 +411,14 @@ These were measured on Valkey 9.1.3 with the reference configuration. The thresh
 | What it takes of `maxmemory` while it is stored | 12 MiB | 112 MiB |
 | What its upload takes for a few seconds | 24 MiB | 224 MiB |
 | Smallest `maxmemory` with which an empty server stores it | 26 MiB (refused with 25) | 226 MiB (refused with 225) |
-| What a read of it leaves in the script engine (`used_memory_vm_eval`) | 10 MiB | 100 MiB |
+| What a read of it leaves in the script engine until the script runs again (`used_memory_vm_eval`) | 10 MiB | 100 MiB |
 | Peak memory of the container for storing and reading one item | 40 MiB | 311 MiB |
 
 What follows from them:
 
 - **`maxmemory` has to leave room for the largest item twice over**, each time rounded up by the server's allocator, on top of what is stored. Three times `ST_MAX_SECRET_BYTES` was enough for one item of either size. Nothing warns of a `maxmemory` that is too small for the largest item: such uploads are answered `507 storage_full` for good, also on an empty server.
 - **A stored item takes more of `maxmemory` than its size**: 12 MiB for 10, 112 MiB for 100. The reference `maxmemory` of 256 MiB held 19 items of 10 MiB in one run and 20 in another.
-- **The container needs more than `maxmemory`.** Measured, it took what was stored, twice the size of an item while that item was read, and 11 MiB for the server itself. The script engine keeps the size of the largest item it has read, and Valkey and Redis 7.2 do not count that against `maxmemory`. (Redis 8.10.3 did: after reads its `used_memory` stayed 12 MiB higher, on an empty server too.) A limit of `maxmemory` plus three times `ST_MAX_SECRET_BYTES` leaves a margin over what was measured. A reference server that was filled with items of 10 MiB, which were then all read, peaked at 233 MiB against the 512 MiB that the Compose file gives it. If the container's limit is hit, the server is killed, and with the reference configuration every waiting secret is lost.
+- **The container needs more than `maxmemory`.** Measured, it took what was stored, twice the size of an item while that item was read, and 11 MiB for the server itself. One of the two copies is in the script engine. It stays there until the script that hands items out runs again, which is at the next reveal that reaches the server. The script begins by freeing what its last run left, so no second copy comes on top: measured on all four servers with an item of 1 MiB, `used_memory_vm_eval` was 1.08 MB after each of six reads, which is one copy. Valkey and Redis 7.2 do not count the script engine against `maxmemory`. Redis 8.10.3 does: after reads its `used_memory` stayed 12 MiB higher, on an empty server too. There that copy takes room of `maxmemory` as a stored item does. A limit of `maxmemory` plus three times `ST_MAX_SECRET_BYTES` leaves a margin over what was measured. A reference server that was filled with items of 10 MiB, which were then all read, peaked at 233 MiB against the 512 MiB that the Compose file gives it. If the container's limit is hit, the server is killed, and with the reference configuration every waiting secret is lost.
 
 ### Time limits
 
@@ -473,7 +477,7 @@ The log is the standard output of the process. Under systemd it is in the journa
 | `config_error` | ERROR | `key`, `line`, `reason` | Once for each problem with the settings, before exit code 2. `key` is there for a known setting and `line` for a line of the config file. A name that is no setting is not repeated: `check` prints it. |
 | `shutdown_started` | INFO | none | Shutdown has begun. `/readyz` fails from this line on. |
 | `shutdown_complete` | INFO | `items_dropped` with the memory store | The last line of a process that shut down. |
-| `accept_error` | ERROR | none | A connection could not be accepted for want of a resource, as a rule file descriptors. Once for each episode. |
+| `accept_error` | ERROR | none | A listener could not accept a connection for want of a resource, as a rule file descriptors. Each listener writes it once in 60 seconds at the most, counted from its last such line, whatever it accepts in between. The lines therefore do not count shortages: a second shortage within the minute leaves no line, and a shortage that lasts shows again every minute. Nothing in a line says which listener wrote it. |
 | `panic` | ERROR | `file`, `line` | A fault in the program, with the place in its source. A request that met it is answered `500 internal`. |
 | `log_suppressed` | WARN | `lines` | See [the budget](#the-budget-for-high-volume-lines). |
 
@@ -528,7 +532,7 @@ In a `request` line:
 
 | `kind` | What happened |
 |---|---|
-| `timeout` | The operation did not get its turn, or its answer, in time. |
+| `timeout` | The operation did not get its turn, or its answer, in time. At shutdown also: the operation still waited for its turn and was not sent any more (`store_error`), or its answer had not come when the time for store operations was over (`store_unanswered`). [Section 14](#14-shutdown) has both. |
 | `connection` | The server could not be connected to, or the connection was lost. |
 | `server` | The server answered with an error that is no refusal: it is loading, busy or read-only. |
 | `protocol` | What came back is not a reply of the kind the command has. |
@@ -538,7 +542,7 @@ In a `request` line:
 | `internal` | The store's task itself failed. |
 | `unfit` | The server no longer has a limit, or evicts. The process ends. |
 
-`store_unanswered` matters most for a `take`. The server may have counted the view although nobody was handed the secret, and for a link with one view that means the secret is gone. A command that was on its way when a server stalled is carried out when the server wakes. This line is the only record of that, which is why it is never suppressed. The first operation after a server has gone away is logged this way too, with the kind `connection`: it was handed to a connection that turned out to be dead.
+`store_unanswered` matters most for a `take`. The server may have counted the view although nobody was handed the secret, and for a link with one view that means the secret is gone. A command that was on its way when a server stalled is carried out when the server wakes. This line is the only record of that, which is why it is never suppressed. The first operation after a server has gone away is logged this way too, with the kind `connection`: it was handed to a connection that turned out to be dead. So is an operation that the server was sent and has not answered when a service that shuts down stops waiting for it, with the kind `timeout`.
 
 ### TLS
 
@@ -726,7 +730,7 @@ Signs: `503 unavailable` on create, reveal and delete, `/readyz` 503, `store_dow
 
 1. Leave the service running. It reconnects by itself, and with systemd or Compose a restart gains nothing.
 2. Look at the server: is its container or process up, does it answer `PING` to the user of the service, was it killed for memory? In the reference stack: `docker compose ps` and `docker compose logs valkey`.
-3. Read the `kind` of the `store_error` lines. `connection` is a server that is not there or not reachable. `timeout` is one that accepts and does not answer. `server` is one that answers with an error, such as while it loads its data.
+3. Read the `kind` of the `store_error` lines. `connection` is a server that is not there or not reachable. Over `rediss://` it is also one that accepts a new connection and does not answer the TLS handshake. `timeout` is one that has taken a connection and does not answer on it. `server` is one that answers with an error, such as while it loads its data. If `timeout` lines come for requests and no `store_down` follows, the server answers, and not fast enough for the requests that wait for their turn.
 4. When the server is back, `store_up` is logged and `/readyz` turns 200 within seconds. Check that a create works.
 5. Know what was lost. A server without persistence comes back empty: every link that was waiting now gets `404`. `store_unanswered` lines from the time of the outage name the items whose fate is not known.
 6. If the service itself has ended with exit code 1 and `stopped: the store's maintenance task has ended`, see [section 5](#what-ends-the-process): the next start says why.
@@ -853,7 +857,7 @@ Every line must say `same`. The pages are served byte for byte, so one differing
 1. `/readyz` begins to fail and `shutdown_started` is logged.
 2. Every listener is closed. New connections are refused by the system from this moment.
 3. Connections that have sent nothing are closed. A request that has begun, if only with the first bytes of its head, is finished and answered. Requests in progress get 20 seconds. One that is not done by then is cut and logged as `cancelled`.
-4. Store operations that requests have begun get up to 5 more seconds, so that each can write its line. No new one is begun.
+4. No store operation is begun any more. One that was begun and that the store's server has not been sent yet, because it still waited for its turn, is not sent: it ends at once as one that was not carried out, with a `store_error` line of the kind `timeout`. The one that the server was already sent gets up to 5 more seconds for its answer, so that it can write its line. If the answer does not come in that time, that operation is cut and writes `store_unanswered` with the kind `timeout`: it may have been carried out.
 5. The rest of the process gets up to 3 seconds.
 6. `shutdown_complete` is logged, with `items_dropped` for the memory store, and the process ends with exit code 0.
 

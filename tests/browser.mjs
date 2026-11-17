@@ -55,7 +55,9 @@
 //      violation of the Content-Security-Policy or of Trusted Types, every request to the
 //      instance's own origin, to a path that a page has a reason to ask for, and answered by
 //      the instance, no window, worker or other target that this test did not open, no script
-//      but the modules of the pages, no cookie, nothing stored
+//      that Chrome tells of in the world of a page but the modules of the pages (what the
+//      browser runs in an isolated world, where no page can put a script, is counted and held
+//      to nothing), no cookie, nothing stored
 //   n  only where the instances serve TLS themselves (E2E_TLS_CERT and E2E_TLS_KEY, see below):
 //      TLS is what makes the create page a secure context, also under a name that is no
 //      loopback name, and Chrome calls its connection secure, with the certificate that the
@@ -960,9 +962,23 @@ class Session {
 }
 
 /**
+ * The kind of world that Chrome's description of an execution context stands for (its
+ * "auxData": {isDefault, type, frameId}): 'page' for the world of a page itself, 'isolated' for
+ * an isolated world, and null for everything else. That is no description at all, the world
+ * of a worklet ("worker"), a type that this test does not know, and a description that
+ * contradicts itself. See Tab.scripts().
+ */
+function worldDescribed(description) {
+  if (description === null || typeof description !== 'object') return null;
+  if (description.type === 'default' && description.isDefault === true) return 'page';
+  if (description.type === 'isolated' && description.isDefault === false) return 'isolated';
+  return null;
+}
+
+/**
  * One tab of this test, and everything Chrome told of it: its requests and their answers, what
  * was written to the console and to the browser's log, exceptions, issues, and the scripts
- * that ran.
+ * that ran, each with the world that it ran in.
  */
 class Tab extends Session {
   #evaluations = 0;
@@ -979,6 +995,7 @@ class Tab extends Session {
     this.beforeClose = []; // what is still to be looked at when the tab is closed
     this.served = new Map(); // the certificate that Chrome was served for each page, see load(): where its request stands -> {der, described}
     this.atOrigin = false; // whether a page of the instance was loaded
+    this.given = new Set(); // the addresses that this tab gave its own expressions, see evaluate()
     this.storage = undefined; // [localStorage.length, sessionStorage.length] when it was closed
     this.closed = false;
     this.leftAt = null; // where the events of the tab stood when Chrome was asked to close it
@@ -990,6 +1007,10 @@ class Tab extends Session {
     const { targetId, sessionId } = await devtools.newPage();
     const tab = new Tab(devtools, targetId, sessionId, site, purpose);
     devtools.adopt(tab);
+    // Runtime before Debugger: should Chrome already know of a script when the two are
+    // enabled, it tells of that script at once, and its world has to be described by then
+    // (see scripts()). In a tab that has run nothing yet the order of the two changes
+    // nothing: Chrome describes a world when it makes it.
     for (const domain of ['Page', 'Runtime', 'Log', 'Audits', 'Debugger']) await tab.send(`${domain}.enable`);
     // A "debugger" statement in a page must not stop it for ever.
     await tab.send('Debugger.setSkipAllPauses', { skip: true });
@@ -1017,12 +1038,81 @@ class Tab extends Session {
   }
 
   /**
+   * Every script of the tab that Chrome told of, in the order in which it told of them:
+   *   {url, isModule, world}
+   * `world` is 'page' for a script that ran in the world of a page, 'isolated' for one that
+   * ran in an isolated world, and null where Chrome does not say clearly that it was the one
+   * or the other.
+   *
+   * Every frame has one world that is the page's own. Whatever a page can make run, runs there
+   * (the scripts of its markup and what they import, text that is evaluated, an address that
+   * starts with "javascript:"), or in a worklet or a worker. Beside that world Chrome keeps
+   * isolated worlds for a frame: they see the same document, and share no object of JavaScript
+   * with the page. No page can make such a world or put a script into one. The browser itself
+   * can, an extension can, and so can whoever drives the browser over DevTools; this test
+   * does not, and it starts Chrome without extensions. So a script in an isolated world is
+   * the browser's own and says nothing about the pages. Chrome has one for its reading mode,
+   * a script without an address: versions 158 and 159 run it in the pages that they show,
+   * and version 157 does where the feature ReadAnythingOmniboxChip is switched on. This test
+   * does not switch that feature off: the next version may bring the next such script, and
+   * the check has to hold in a browser that runs them.
+   *
+   * Chrome says twice in which world a script ran. A script comes with the number of its
+   * execution context, and Chrome describes every context of the tab when it makes it
+   * (Runtime.executionContextCreated; those that are there already, when the Runtime domain
+   * is enabled). And the script comes with that description itself
+   * ("executionContextAuxData"). A script is taken to be in a world only if both accounts say
+   * so: its context was described in this tab before the script came and has not been taken
+   * back since, and the script's own event says the same of it. Where they do not (a context
+   * that was never described here, or only after the script, or that is gone; a description
+   * that this test cannot read; two accounts that differ), `world` is null, and check m holds
+   * the script like one of the page. A script is left out of that only if it is known to be in
+   * an isolated world.
+   *
+   * Chrome does not tell of every script that runs. Version 157 was seen to tell of none that
+   * is parsed in a context which it has taken back: text that a page evaluates with the eval
+   * or the Function of a frame that it has removed, or with the eval of a frame that has gone
+   * on to another page. And it told of none that was parsed as a page was left (text that a
+   * listener for "pagehide" evaluates), whether the tab was closed or went on to another
+   * page. Such a script is not in this list, and check m cannot hold it.
+   *
+   * The events are read in their order, because a number does not stand for one context for
+   * good. A tab that goes on to a page of another site gets another process, which numbers
+   * its contexts from 1 again: the number that the world of the first page had can be that
+   * of an isolated world of the second. In between Chrome takes all contexts back
+   * (Runtime.executionContextsCleared).
+   */
+  scripts() {
+    const list = [];
+    const described = new Map(); // the contexts of the tab at this point of its events: number -> what Chrome said of it
+    for (const { method, params } of this.log.all) {
+      if (method === 'Runtime.executionContextCreated') {
+        if (Number.isInteger(params.context?.id)) described.set(params.context.id, params.context.auxData);
+      } else if (method === 'Runtime.executionContextsCleared') {
+        described.clear();
+      } else if (method === 'Runtime.executionContextDestroyed') {
+        // Chrome names the context that is gone by its number. Where it does not, none
+        // counts as described any more.
+        if (Number.isInteger(params.executionContextId)) described.delete(params.executionContextId);
+        else described.clear();
+      } else if (method === 'Debugger.scriptParsed') {
+        const byItsContext = worldDescribed(described.get(params.executionContextId));
+        const byItself = worldDescribed(params.executionContextAuxData);
+        list.push({ url: params.url, isModule: params.isModule, world: byItsContext === byItself ? byItself : null });
+      }
+    }
+    return list;
+  }
+
+  /**
    * Reads something off the page: `expression` runs in the page and its value comes back. The
    * expressions of this test read the document and nothing else; none calls into a module.
    */
   async evaluate(expression, { awaitPromise = false, timeout = 15_000, what = 'a look at the page' } = {}) {
     this.#evaluations += 1;
-    const tagged = `${expression}\n//# sourceURL=${OWN_SCRIPTS}${this.number}/${this.#evaluations}`;
+    const address = `${OWN_SCRIPTS}${this.number}/${this.#evaluations}`;
+    this.given.add(address);
+    const tagged = `${expression}\n//# sourceURL=${address}`;
     const answer = await this.send('Runtime.evaluate', { expression: tagged, awaitPromise, returnByValue: true }, timeout + 5000);
     if (answer.exceptionDetails) {
       const kind = answer.exceptionDetails.exception?.className;
@@ -3326,10 +3416,59 @@ function fragmentGone(devtools) {
   );
 }
 
+/**
+ * m, the scripts of one tab: {counted, isolated, wrong}.
+ *
+ * What ran in the world of a page is a module of the pages or an expression of this test.
+ * Every other script that Chrome tells of there is wrong, and `wrong` has a sentence for
+ * each: an inline script, text that was evaluated, a script from another address, a script
+ * under /assets/ that is not a module. The first three are what the Content-Security-Policy
+ * of the pages forbids: here they are looked for from the other side, among what ran (as far
+ * as Chrome tells of it, see Tab.scripts()). `counted` is the number of scripts that were
+ * held to this, without the expressions of this test.
+ *
+ * An expression of this test is known by the address that the tab gave it (Tab.evaluate()),
+ * and it comes once. The beginning of such an address is not enough: text that a page
+ * evaluates can give itself any address (a "sourceURL" comment). A script under an address
+ * of this kind that the tab did not give, or that comes a second time, is held and is wrong.
+ *
+ * A script that ran in an isolated world is not held to it: no page can put a script there
+ * (see Tab.scripts()), so it says nothing about the pages, and a browser that runs scripts of
+ * its own in every page would fail every run. Such scripts are not passed over in silence
+ * either: `isolated` is their number, and check m says it. Only a script that is known to be
+ * in an isolated world is left out. Where Chrome does not say clearly in which world a script
+ * ran, the script is held like one of the page, and the sentence about it says so.
+ */
+function scriptsThatRan(tab) {
+  const { origin } = tab.site;
+  const ran = { counted: 0, isolated: 0, wrong: [] };
+  const own = new Set(); // the addresses of this test's own expressions that have come
+  for (const script of tab.scripts()) {
+    if (script.world === 'isolated') {
+      ran.isolated += 1;
+      continue;
+    }
+    if (tab.given.has(script.url) && !own.has(script.url)) {
+      own.add(script.url);
+      continue;
+    }
+    ran.counted += 1;
+    const module = script.url.startsWith(`${origin}/assets/`) && /^[a-z0-9-]+\.mjs$/.test(script.url.slice(`${origin}/assets/`.length));
+    if (module && script.isModule === true) continue;
+    let kind = 'a script from an address that is not a module under /assets/';
+    if (script.url === '') kind = 'a script without an address (text that was evaluated)';
+    else if (script.url.startsWith(OWN_SCRIPTS)) kind = 'a script that gives itself the address of an expression of this test';
+    else if (PAGES.has(pathOf(script.url)) && script.url.startsWith(`${origin}/`)) kind = `a script inside the page at ${pathOf(script.url)} (inline)`;
+    else if (module) kind = 'a script under /assets/ that is not a module';
+    ran.wrong.push(`${kind} ran${script.world === null ? ", in a world that Chrome describes neither as the page's own nor as an isolated one" : ''}`);
+  }
+  return ran;
+}
+
 /** m: what the browser noticed, where the requests went, what ran, what is stored. */
 async function acrossTheRun(devtools, sites) {
   const findings = new Findings();
-  const counted = { requests: 0, answered: 0, pages: 0, certificates: 0, described: 0, scripts: 0, refusals: 0, stores: 0, own: 0 };
+  const counted = { requests: 0, answered: 0, pages: 0, certificates: 0, described: 0, scripts: 0, isolated: 0, refusals: 0, stores: 0, own: 0 };
 
   // Where the instances serve TLS themselves: what Chrome says of the certificate that they
   // were given (see certificateDescribed()), taken from the pages for which it was served
@@ -3471,18 +3610,13 @@ async function acrossTheRun(devtools, sites) {
       if (Object.keys(received.headers ?? {}).some((name) => name.toLowerCase() === 'set-cookie')) findings.add(where, `an answer of the instance sets a cookie`);
     }
 
-    // Every script that ran in the tab: the modules of the pages, and the expressions of this test.
-    for (const script of tab.events('Debugger.scriptParsed')) {
-      if (script.url.startsWith(OWN_SCRIPTS)) continue;
-      counted.scripts += 1;
-      const module = script.url.startsWith(`${origin}/assets/`) && /^[a-z0-9-]+\.mjs$/.test(script.url.slice(`${origin}/assets/`.length));
-      if (module && script.isModule === true) continue;
-      let kind = 'a script from an address that is not a module under /assets/';
-      if (script.url === '') kind = 'a script without an address (text that was evaluated)';
-      else if (PAGES.has(pathOf(script.url)) && script.url.startsWith(`${origin}/`)) kind = `a script inside the page at ${pathOf(script.url)} (inline)`;
-      else if (module) kind = 'a script under /assets/ that is not a module';
-      findings.add(where, `${kind} ran`);
-    }
+    // Every script of the tab that Chrome told of: the modules of the pages, and the
+    // expressions of this test. What ran in an isolated world is counted apart, and said
+    // with what was counted.
+    const ran = scriptsThatRan(tab);
+    counted.scripts += ran.counted;
+    counted.isolated += ran.isolated;
+    for (const wrong of ran.wrong) findings.add(where, wrong);
 
     // A closed tab is gone: a page cannot hold its tab open, and what it does as it is left
     // is done by the time Chrome tells that the tab is gone.
@@ -3573,7 +3707,8 @@ async function acrossTheRun(devtools, sites) {
     `${tabs.length - 1} tabs: nothing in the console, no exception, ${logged}, no issue; ` +
     `${counted.requests} requests, all to the instance and to paths that its pages ask for, ${blobs === 0 ? 'and all answered by it' : `${counted.answered} answered by it and ${blobs} for a blob of the page itself (a download)`}; ${counted.pages} pages under the policy of the plan${overTls}; ` +
     `no window, worker or other target but the tabs of this test (${devtools.targets.size} targets in all, ${counted.own} of them Chrome's own); ` +
-    `${counted.scripts} scripts, all modules under /assets/; ${plural(begun, 'download')}; no cookie, nothing in localStorage or sessionStorage (${counted.stores} tabs), no other stored data`
+    `${counted.scripts} scripts, all modules under /assets/ (and ${counted.isolated} more in isolated worlds, where no page can put a script); ` +
+    `${plural(begun, 'download')}; no cookie, nothing in localStorage or sessionStorage (${counted.stores} tabs), no other stored data`
   );
 }
 
