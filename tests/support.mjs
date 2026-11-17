@@ -39,6 +39,7 @@
 // of memory, a hard time limit). For that one a small watcher process waits on a pipe that only
 // this process holds open, and does the same when the pipe closes without a word.
 
+import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { X509Certificate, createHash, createPrivateKey, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -994,11 +995,25 @@ export async function startInstance(binary, settings = {}, { name = 'the instanc
 // what it finds: a form that is added to one of the two belongs in the other. A value is looked
 // for as it is, in hex, as the decimal numbers of its bytes, as the one whole number that eight
 // or sixteen bytes are, and in base64 in both alphabets wherever it stands in what was encoded.
+// A value that is text, which is to say that its bytes are UTF-8, is also looked for as it is
+// written and as a URL spells it, percent-encoded.
 // Each of these forms counts as found when any PIECE characters of it are in the text, so a
 // value that was cut short on its way into a line is found as well. Text forms are compared
 // without regard to case and with everything left out that is neither a letter nor a digit: an
 // id written with dashes, bytes printed as a list of numbers and a percent-encoded path are
-// found like the plain value.
+// found like the plain value. Two forms are compared with the text as it stands, character for
+// character. One is base64, which means something only in its own letters. The other is the
+// value as it is written, for the text that a comparison of letters and digits cannot find:
+// text with fewer of them than a piece has, such as an address, and text that is not ASCII.
+// That takes a piece of the text itself, which is PIECE characters. A text that is not ASCII can
+// have the bytes of a piece in fewer characters than that: it is taken, is not looked for as it
+// is written, and is found by its bytes alone, in hex, as their decimal numbers, percent-encoded
+// and in base64.
+//
+// In one count the two searches differ. A character is here what JavaScript counts as one, and
+// a character outside the Basic Multilingual Plane is two of those, where the other search
+// counts it as one. So a run of such characters is found as written here when it is half as
+// long as it has to be there.
 
 /** The length of a piece: long enough that none occurs by chance. */
 export const PIECE = 12;
@@ -1025,6 +1040,18 @@ export function base64AtAnyAlignment(bytes, urlSafe = false) {
 /** `text` in lower case, without everything that is neither an ASCII letter nor a digit. */
 function squeezed(text) {
   return text.replace(/[^A-Za-z0-9]+/g, '').toLowerCase();
+}
+
+/**
+ * `bytes` as a URL spells them where they are a part of it: a letter, a digit and each of
+ * `-._~` as it is, and every other byte as a percent sign and two hex digits.
+ */
+function percentEncoded(bytes) {
+  const spelled = (byte) => {
+    const character = String.fromCharCode(byte);
+    return /[A-Za-z0-9._~-]/.test(character) ? character : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  };
+  return Array.from(bytes, spelled).join('');
 }
 
 /**
@@ -1061,7 +1088,10 @@ export class Hidden {
    *   Eight bytes are hidden for the number that they are: of such a value every form is
    *   looked for that has a piece, as its hex always has, and what is too short to be told
    *   apart, its base64 among it, is left out. They have to be given as bytes: text of eight
-   *   characters would not be looked for as text, and is refused like any other short one
+   *   characters would not be looked for as text, and is refused like any other short one.
+   *   Text is looked for as it is written from PIECE characters on. Text that is not ASCII can
+   *   have its PIECE bytes in fewer characters: it is taken here, and is then looked for by
+   *   its bytes alone
    */
   hide(place, value) {
     const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value);
@@ -1099,9 +1129,21 @@ export class Hidden {
       }
     };
     for (const { place, bytes } of this.#values) {
+      const text = isUtf8(bytes) ? bytes.toString('utf8') : null;
       if (bytes.every((byte) => byte < 0x80)) add(squeezedText, squeezed(bytes.toString('latin1')), [place, 'as it is']);
+      // Text is also looked for as it is written, character for character. That finds what the
+      // comparison of letters and digits cannot: text that has fewer of them than a piece, such
+      // as an address, and text that is not ASCII. Text of letters and digits alone is found as
+      // it is wherever it is written, and is not looked for twice. Text of fewer characters than
+      // a piece has none to be found by, and is not looked for so.
+      if (text !== null && /[^A-Za-z0-9]/.test(text)) add(asWritten, text, [place, 'as written']);
       add(squeezedText, bytes.toString('hex'), [place, 'in hex']);
       add(squeezedText, Array.from(bytes).join(''), [place, 'as decimal numbers']);
+      // Text that stands in a URL is percent-encoded there, and may be copied from it as that:
+      // the password of a server is the case in point. For letters and digits alone that is
+      // the text as it is, and where nothing of it stays as it is, it is the hex: a piece of
+      // either keeps the name that it has, and is not looked for twice.
+      if (text !== null) add(squeezedText, squeezed(percentEncoded(bytes)), [place, 'percent-encoded']);
       // Eight bytes and sixteen are what a program can hold as one whole number, read from the
       // first byte on or from the last, and a number is written in decimal. That has no piece
       // in common with the hex of the bytes, nor with the numbers of the single bytes. A number

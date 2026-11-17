@@ -18,14 +18,19 @@
 //!   other module may name the tracing crates or the standard streams
 //!   (`main.rs` prints the command-line output). Nor may a module name the
 //!   file system or the starting of processes unless it is one of the few
-//!   that have a use for them, so that nothing is written past the log.
+//!   that have a use for them, and the two that read files name the file
+//!   system in the ways that read alone, so that nothing is written past
+//!   the log.
 //!
 //! Metrics are counted in the same functions, so a line that is suppressed or
-//! deliberately not written is still counted. What is published of them is
-//! numbers under fixed names and fixed labels: see [`Metrics::render`].
+//! deliberately not written is still counted. A line that the log stream
+//! does not take is counted as well, and that count is the one sign of it:
+//! see `LogStream`. What is published of the metrics is numbers under fixed
+//! names and fixed labels: see [`Metrics::render`].
 
 use std::{
     fmt::{self, Write as _},
+    io,
     net::SocketAddr,
     sync::{
         Mutex, MutexGuard, PoisonError,
@@ -747,10 +752,137 @@ where
         // be able to ride along on one of our lines.
         .with_current_span(false)
         .with_span_list(false)
-        // Otherwise a failed write is reported on stderr with the OS error text.
+        // Otherwise a failed write is reported on stderr with the OS error
+        // text. It is counted instead: see `LogStream`.
         .log_internal_errors(false)
-        .with_writer(writer);
+        .with_writer(LogStream {
+            stream: writer,
+            torn: Mutex::new(false),
+        });
     tracing_subscriber::registry().with(gate).with(lines)
+}
+
+/// The log stream as the subscriber writes to it: every line goes through
+/// here, whatever the stream is.
+///
+/// The formatter hands each line over whole, in one call, and drops the
+/// error of a write that failed. A stream can fail: the reader of a pipe
+/// has gone, a disk is full. A line that it does not take is lost, and no
+/// line can say so either. So it is counted, in `log_write_failures_total`:
+/// one count for each line that the stream did not take whole. Nothing else
+/// happens. Standard error stays empty, `/readyz` and `/healthz` answer as
+/// before, and the service goes on: it stores and hands out secrets with
+/// no line about them. Whoever relies on the log has to watch that counter,
+/// because the metrics are the one place that says that the log has
+/// stopped being a record.
+///
+/// A stream can also take a part of a line and then fail. The part stays
+/// where it is, and the next line would be written behind it on the same
+/// line: one line that is no JSON, for two events. So a line is written
+/// here piece by piece, which says how much of it went out. After a line of
+/// which only a part went out, the next line is preceded by a line break,
+/// and begins a line. A line of which nothing went out leaves no mark, and
+/// no empty line.
+///
+/// Last, a stream can say that it took a line and keep a part of it to
+/// itself. Standard output does: when the system takes only a part of a
+/// line, the standard library keeps the rest, of up to 1024 bytes, says
+/// that it took the line, and writes the rest before the next line. So the
+/// stream is told after each line to put out what it holds, and a line
+/// whose rest it cannot put out is counted like one that it did not take:
+/// on a volume that is full the rest never goes out, and the line stays
+/// cut. Where the stream takes bytes again it completes that line itself,
+/// before the next one, so no line break is owed for it. The line is then
+/// whole and was counted: the count can be too high by such a line, and is
+/// never too low.
+///
+/// A write that blocks is waited for, as it always was: a stream that
+/// nobody reads stops every thread that has a line to write.
+struct LogStream<W> {
+    stream: W,
+    /// Whether the stream stands in the middle of a line: a part of the
+    /// last line went out, and its end did not.
+    torn: Mutex<bool>,
+}
+
+impl<'writer, W: MakeWriter<'writer>> MakeWriter<'writer> for LogStream<W> {
+    type Writer = LogLine<'writer, W::Writer>;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        LogLine {
+            stream: self.stream.make_writer(),
+            torn: &self.torn,
+        }
+    }
+}
+
+/// What [`LogStream`] hands to the formatter for one event: the writer of
+/// that event's line.
+struct LogLine<'stream, W> {
+    stream: W,
+    torn: &'stream Mutex<bool>,
+}
+
+impl<W: io::Write> LogLine<'_, W> {
+    /// Writes `bytes` to the stream piece by piece, for as long as it takes
+    /// them. Returns the bytes that it did not take, and why it took no
+    /// more where some are left.
+    fn put<'bytes>(&mut self, bytes: &'bytes [u8]) -> (&'bytes [u8], io::Result<()>) {
+        let mut left = bytes;
+        while !left.is_empty() {
+            match self.stream.write(left) {
+                // A stream that takes nothing would take nothing again.
+                Ok(0) => return (left, Err(io::ErrorKind::WriteZero.into())),
+                Ok(taken) => left = left.get(taken..).unwrap_or_default(),
+                // A signal came before a byte was taken: nothing has failed.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return (left, Err(error)),
+            }
+        }
+        (left, Ok(()))
+    }
+
+    /// Has the stream put out what it kept of the bytes that it took.
+    fn put_out(&mut self) -> io::Result<()> {
+        loop {
+            match self.stream.flush() {
+                // A signal came before the stream was done: it is asked
+                // again, and nothing has failed.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                done => return done,
+            }
+        }
+    }
+}
+
+impl<W: io::Write> io::Write for LogLine<'_, W> {
+    /// All of `line`, or an error. The formatter hands a line over with
+    /// `write_all`, which calls this once for it: so one line that the
+    /// stream does not take whole is one count.
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        // One line at a time: where a line goes out in pieces, the line of
+        // another thread must not get between them.
+        let mut torn = lock(self.torn);
+        // The part of a line that the stream ends with gets its line break
+        // first. Where the stream does not take that, it is not given this
+        // line either, which would only stand behind the part.
+        let ended = if *torn { self.put(b"\n").1 } else { Ok(()) };
+        let written = ended.and_then(|()| {
+            let (left, written) = self.put(line);
+            *torn = !left.is_empty() && left.len() < line.len();
+            // A line that the stream took is out only when the stream holds
+            // nothing of it any more.
+            written.and_then(|()| self.put_out())
+        });
+        if written.is_err() {
+            METRICS.log_write_failures.fetch_add(1, Relaxed);
+        }
+        written.map(|()| line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// A subscriber was already installed.
@@ -1250,6 +1382,7 @@ pub struct Metrics {
     tls_reload_failures: AtomicU64,
     panics: AtomicU64,
     log_lines_suppressed: AtomicU64,
+    log_write_failures: AtomicU64,
     memory_store: AtomicBool,
     memory_store_bytes: AtomicU64,
     memory_store_quota: AtomicU64,
@@ -1302,6 +1435,7 @@ impl Metrics {
             tls_reload_failures: AtomicU64::new(0),
             panics: AtomicU64::new(0),
             log_lines_suppressed: AtomicU64::new(0),
+            log_write_failures: AtomicU64::new(0),
             memory_store: AtomicBool::new(false),
             memory_store_bytes: AtomicU64::new(0),
             memory_store_quota: AtomicU64::new(0),
@@ -1604,6 +1738,11 @@ impl Metrics {
                 "High-volume log lines dropped by the lines-per-second budget.",
                 &self.log_lines_suppressed,
             ),
+            (
+                "log_write_failures_total",
+                "Log lines that standard output did not take, in whole or in part.",
+                &self.log_write_failures,
+            ),
         ] {
             family(&mut out, name, "counter", help);
             sample(&mut out, name, &[], cell.load(Relaxed));
@@ -1687,9 +1826,10 @@ fn sample(
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, VecDeque},
         io,
-        sync::Arc,
+        sync::{Arc, mpsc},
+        thread,
     };
 
     use serde_json::{Map, Value as Json, json};
@@ -1742,6 +1882,73 @@ mod tests {
             text.lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
+        }
+    }
+
+    /// A stream that takes nothing, ever: a pipe whose reader has gone.
+    struct Refusing;
+
+    impl io::Write for Refusing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What a stream does with one write.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// It takes this many of the bytes that it is given, or all of
+        /// them if they are fewer.
+        Takes(usize),
+        /// It fails, and has taken nothing.
+        Fails,
+        /// A signal arrived before it took a byte.
+        Interrupted,
+    }
+
+    /// A stream that does with each write what the next step of its script
+    /// says, and takes all that it is given once the script is over.
+    #[derive(Clone)]
+    struct Scripted {
+        script: Arc<Mutex<VecDeque<Step>>>,
+        taken: Buffer,
+    }
+
+    impl Scripted {
+        fn following(script: &[Step]) -> Self {
+            Self {
+                script: Arc::new(Mutex::new(script.iter().copied().collect())),
+                taken: Buffer::default(),
+            }
+        }
+    }
+
+    impl io::Write for Scripted {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let taken = match lock(&self.script).pop_front() {
+                Some(Step::Fails) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Some(Step::Interrupted) => return Err(io::ErrorKind::Interrupted.into()),
+                Some(Step::Takes(most)) => most.min(bytes.len()),
+                None => bytes.len(),
+            };
+            lock(&self.taken.0).extend_from_slice(&bytes[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> MakeWriter<'writer> for Scripted {
+        type Writer = Scripted;
+
+        fn make_writer(&'writer self) -> Scripted {
+            self.clone()
         }
     }
 
@@ -2152,6 +2359,12 @@ mod tests {
 
     /// The code of a source file outside its test module, without comments.
     ///
+    /// The test module is the end of its file. It ends with the first line
+    /// after its beginning that is a closing brace at the start of a line,
+    /// and nothing but white space stands below that line. What stood there
+    /// would be code that is never read here, so a file that has something
+    /// there is refused, and so is one whose test module has no such end.
+    ///
     /// A comment begins with two slashes that stand in code. In a string
     /// literal they begin none, and what follows such a literal on its line
     /// is code like the rest: a reader that cuts every line at its first two
@@ -2163,7 +2376,13 @@ mod tests {
     /// wrongly: a quote in such a comment would be taken to begin a literal.
     fn code(source: &str) -> String {
         let production = match source.split_once("\n#[cfg(test)]\nmod tests {") {
-            Some((production, _tests)) => production,
+            Some((production, tests)) => {
+                let mut lines = tests.lines();
+                let ended = lines.by_ref().any(|line| line == "}");
+                let last = lines.all(|line| line.trim().is_empty());
+                assert!(ended && last, "the tests are not the end of the file");
+                production
+            }
             None => source,
         };
         let mut code = String::new();
@@ -2258,12 +2477,26 @@ mod tests {
         // A line that is a comment leaves its end behind, and the code
         // around it stays apart.
         assert_eq!(code("one();\n/// A comment.\ntwo();"), "one();\n\ntwo();");
-        // The tests of a file are not its code.
+        // The tests of a file are not its code, and white space below them
+        // is nothing.
         let with_tests = "fn one() {}\n#[cfg(test)]\nmod tests {\n    fn two() {}\n}\n";
         assert_eq!(code(with_tests), "fn one() {}");
+        assert_eq!(code(&format!("{with_tests}\n  \n")), "fn one() {}");
+
+        // What is refused is refused by a panic. A test that has put a
+        // panic hook of its own in place must not see it, so this test
+        // takes a turn like those.
+        let _turn = lock(&HOOK);
+        let refused = |source: &str| std::panic::catch_unwind(|| code(source)).is_err();
         // A comment of the other kind is refused, and not read past.
-        let refused = std::panic::catch_unwind(|| code("one(); /* \" */ (\"//\", fs);"));
-        assert!(refused.is_err());
+        assert!(refused("one(); /* \" */ (\"//\", fs);"));
+        // So is a file with something below its tests, which would not be
+        // read, and one whose tests do not end with a brace at the start of
+        // a line. The module below ends with such a brace itself: the tests
+        // end with the first one, and a reader that took the last for
+        // their end would find nothing below it.
+        assert!(refused(&format!("{with_tests}\npub mod below {{\n}}\n")));
+        assert!(refused(with_tests.strip_suffix("}\n").unwrap()));
     }
 
     /// The text between the bracket `text` starts with and its partner.
@@ -2325,6 +2558,17 @@ mod tests {
             found.insert(word);
         }
         found
+    }
+
+    /// What stands behind `word` in `source`, at each place where it is a
+    /// word of its own and no part of a longer one.
+    fn behind_the_word<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
+        let of_a_word = |character: char| character.is_alphanumeric() || character == '_';
+        source.match_indices(word).filter_map(move |(at, _)| {
+            let behind = &source[at + word.len()..];
+            let longer = source[..at].ends_with(of_a_word) || behind.starts_with(of_a_word);
+            (!longer).then_some(behind)
+        })
     }
 
     /// Every type an event function may take, and every type those are made
@@ -2392,6 +2636,10 @@ mod tests {
         assert_eq!(words(""), [] as [&str; 0]);
         assert_eq!(bracketed("(a: (u8, u8)) -> u8 { }"), "a: (u8, u8)");
         assert_eq!(bracketed("{ a { b } c } d }"), " a { b } c ");
+        // A word in a longer word is another word, whichever end it has of
+        // it, and what stands behind a word is all that follows it.
+        let behind: Vec<&str> = behind_the_word("fs::a, xfs::b, fs_c, <fs>", "fs").collect();
+        assert_eq!(behind, ["::a, xfs::b, fs_c, <fs>", ">"]);
     }
 
     /// Reads this file. The test that emits every event covers only the
@@ -2402,12 +2650,22 @@ mod tests {
         let allowed: BTreeSet<&str> = EVENT_INPUT_TYPES.iter().copied().collect();
 
         let mut emitted = Vec::new();
-        for (at, _) in source.match_indices("emit!(") {
+        for (at, _) in source.match_indices("emit!") {
+            // A call of the macro in braces or in brackets writes a line as
+            // well, and would not be read below.
+            assert!(source[at..].starts_with("emit!("), "emit! without (");
             // The event's name is the first string in the macro call.
             let event = source[at..].split('"').nth(1).unwrap();
             emitted.push(event);
-            // The function the call is in is the nearest `fn` above it.
-            let function = &source[source[..at].rfind("fn ").unwrap()..];
+            // The function the call is in is the nearest `fn` above it. It
+            // has to be an item of this module, which begins its line: were
+            // it a function inside another, the parameters of the one
+            // around it would not be read.
+            let function_at = source[..at].rfind("fn ").unwrap();
+            let before = source[..function_at].rsplit('\n').next().unwrap();
+            let item = matches!(before, "" | "pub ");
+            assert!(item, "{event} is written in a function inside another");
+            let function = &source[function_at..];
             let parameters = bracketed(&function[function.find('(').unwrap()..]);
             for word in type_words(parameters) {
                 assert!(allowed.contains(word.as_str()), "{event} takes a {word}");
@@ -2419,6 +2677,30 @@ mod tests {
         listed.sort_unstable();
         emitted.sort_unstable();
         assert_eq!(emitted, listed);
+        // A call of the macro in the body of another macro stands in no
+        // function, and the function that called that macro would not be
+        // read. This module has two macros: `emit!` itself, and the one
+        // that makes the enums of fixed words.
+        assert_eq!(source.matches("macro_rules!").count(), 2);
+        // And nothing is written without the macro. The function that hands
+        // an event to the subscriber is named twice: where it is defined,
+        // and where the macro calls it. The log stream names a `write` of
+        // its own twice more: its method, and its call of the stream's.
+        // Every other `write` is the macro of the standard library, so the
+        // function goes by no other name. An event is made in one place,
+        // which is that function, and its type is named in two more: where
+        // it is imported, and where the gate is asked about an event. The
+        // words are counted, since a type can be named without two colons
+        // behind it (`<Event<'_>>::dispatch`).
+        let written_with = || behind_the_word(&source, "write");
+        assert!(written_with().all(|behind| behind.starts_with(['(', '!'])));
+        let called = written_with().filter(|behind| behind.starts_with('('));
+        assert_eq!(called.count(), 4);
+        assert_eq!(behind_the_word(&source, "Event").count(), 3);
+        // The stream that the lines go to is named in one place, where the
+        // logger of the process is made. What else was written to it, with
+        // that macro or without, would be a line that is no event at all.
+        assert_eq!(behind_the_word(&source, "stdout").count(), 1);
 
         // The types of that list which are defined here hold nothing else.
         let mut defined = Vec::new();
@@ -2440,6 +2722,11 @@ mod tests {
         assert_eq!(defined, ["Outcome", "RequestLog", "Requester", "Startup"]);
     }
 
+    /// The two files under `src/` that name the file system: one reads the
+    /// file of the settings, the other the files of the certificate and of
+    /// the key.
+    const READERS_OF_FILES: &[&str] = &["config.rs", "tls.rs"];
+
     /// The words that code has to name to write somewhere, or to start what
     /// could, each with the files under `src/` that name it. No other file
     /// may.
@@ -2449,10 +2736,9 @@ mod tests {
     /// the streams themselves, and another program can be started that
     /// writes. A list of such places could never be complete, so the rule
     /// is about who may name the means: the file system, and the starting
-    /// of processes. Of the two files that are listed for the file system
-    /// it says less: only that they, like every other, do not name the
-    /// type with which a file is opened for more than reading.
-    const MEANS_OF_WRITING: [(&str, &[&str]); 7] = [
+    /// of processes. The two files that name the file system are held to
+    /// more: to how they name it, which is [`WAYS_TO_READ`].
+    const MEANS_OF_WRITING: [(&str, &[&str]); 6] = [
         // The log: this file makes the lines and puts them on stdout.
         ("tracing", &["telemetry.rs"]),
         ("tracing_subscriber", &["telemetry.rs"]),
@@ -2463,19 +2749,48 @@ mod tests {
         // The file system. The file of the settings is read, and those of
         // the certificates and the key: nothing else is, and none is
         // written.
-        ("fs", &["config.rs", "tls.rs"]),
+        ("fs", READERS_OF_FILES),
         // Other processes. `main.rs` names the type of its exit code, and
         // asks for its own number.
         ("process", &["main.rs"]),
-        // How a file is opened to be written to, or added to.
-        ("OpenOptions", &[]),
+    ];
+
+    /// How the two files that name the file system may name it: what may
+    /// stand behind the word `fs`, and behind the word `File`, wherever the
+    /// code of one of them has it. These are the ways in which the two
+    /// read: their imports, the look at what a path names, and the opening
+    /// of a file to read it. `File` is also what the settings call one of
+    /// the places that a setting comes from, and one of the places of an
+    /// error: there a comma, a bracket or an arrow stands behind it.
+    ///
+    /// That these two modules only read rests on this list. A file is made,
+    /// written, renamed or removed through a function of `fs` or of `File`
+    /// that is not on it (`fs::write`, `File::create`), or through the
+    /// options that `File::options()` and `fs::OpenOptions` give, and a
+    /// file that `File::open` has opened is one to read and takes no byte.
+    /// The list is about the two words and not about what begins with
+    /// `fs::` and `File::`, because either can be named with no two colons
+    /// behind it: under another name (`fs as files`), or between angle
+    /// brackets (`<File>::create`).
+    const WAYS_TO_READ: [(&str, &[&str]); 2] = [
+        (
+            "fs",
+            &[
+                "::{self, File}",
+                "::File,",
+                "::PermissionsExt as _",
+                "::metadata(",
+            ],
+        ),
+        ("File", &["::open(", ",", "}", "(", " =>"]),
     ];
 
     /// Clippy bans the logging and printing macros, but a line can also be
     /// built and written without one, as this file does, and it need not
     /// go to stdout or stderr to be a line that nobody has looked at. So
     /// the whole crate is read: each of the [`MEANS_OF_WRITING`] is named
-    /// by the files that are listed for it, and by no other.
+    /// by the files that are listed for it, and by no other, and the files
+    /// that name the file system name it in the [`WAYS_TO_READ`] alone.
     #[test]
     fn no_other_module_can_write_a_line() {
         fn rust_files(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
@@ -2494,22 +2809,42 @@ mod tests {
         files.sort();
         // Each file by its path under `src/`, so that a file of the same
         // name in a directory below is not taken for one of the list, with
-        // the words of its code.
-        let read: Vec<(&str, BTreeSet<String>)> = files
+        // its code and the words of that.
+        let read: Vec<(&str, String, BTreeSet<String>)> = files
             .iter()
             .map(|path| {
                 let file = path.strip_prefix(sources).unwrap().to_str().unwrap();
                 let source = code(&std::fs::read_to_string(path).unwrap());
                 let words = source.split(|c: char| !(c.is_alphanumeric() || c == '_'));
-                (file, words.map(str::to_owned).collect())
+                let words = words.map(str::to_owned).collect();
+                (file, source, words)
             })
             .collect();
         for (word, listed) in MEANS_OF_WRITING {
-            let naming = read.iter().filter(|(_, words)| words.contains(word));
-            let naming: Vec<&str> = naming.map(|(file, _)| *file).collect();
+            let naming = read.iter().filter(|(_, _, words)| words.contains(word));
+            let naming: Vec<&str> = naming.map(|(file, ..)| *file).collect();
             // Those and no others. A file that is listed and has no use
             // for the word any more would be a door left open.
             assert_eq!(naming, listed, "the files that name `{word}`");
+        }
+        let readers = read
+            .iter()
+            .filter(|(file, ..)| READERS_OF_FILES.contains(file));
+        for (word, ways) in WAYS_TO_READ {
+            let mut used = BTreeSet::new();
+            for (file, source, _) in readers.clone() {
+                for behind in behind_the_word(source, word) {
+                    let way = ways.iter().find(|way| behind.starts_with(**way));
+                    let Some(way) = way else {
+                        panic!("{file} has a `{word}` that is no way to read");
+                    };
+                    used.insert(*way);
+                }
+            }
+            // Those and no others, again: a way that neither file goes any
+            // more is one that nobody has looked at since.
+            let listed: BTreeSet<&str> = ways.iter().copied().collect();
+            assert_eq!(used, listed, "what stands behind `{word}`");
         }
         // lib, main, server, config, limits and types at the least.
         assert!(read.len() >= 6, "only {} files were found", read.len());
@@ -2599,8 +2934,9 @@ mod tests {
     fn startup_line_carries_typed_settings() {
         let mut lines = captured(u32::MAX, || startup(&sample_startup()));
         assert_eq!(lines.len(), 1);
+        let line = without_timestamp(lines.remove(0));
         assert_eq!(
-            without_timestamp(lines.remove(0)),
+            line,
             json!({
                 "level": "INFO",
                 "event": "startup",
@@ -2632,6 +2968,30 @@ mod tests {
                 "target": "secrets_transfer",
             })
         );
+
+        // Every flag is true above, so each could stand in the place of
+        // another. With one of them false, the line differs in the key of
+        // that flag's name and in no other.
+        macro_rules! each_false_in_turn {
+            ($($flag:ident),+) => {
+                [$((stringify!($flag), Startup { $flag: false, ..sample_startup() })),+]
+            };
+        }
+        let flags = each_false_in_turn!(
+            tls,
+            per_client_limits,
+            create_restricted,
+            store_tls,
+            allow_unlimited_reads,
+            log_client_ip,
+            hsts
+        );
+        for (key, without) in flags {
+            let mut lines = captured(u32::MAX, || startup(&without));
+            let mut expected = line.clone();
+            expected[key] = json!(false);
+            assert_eq!(without_timestamp(lines.remove(0)), expected, "{key}");
+        }
 
         // Listeners that are not configured are left out, not written as
         // null, and each fixed word is the one for its value.
@@ -3764,6 +4124,280 @@ mod tests {
             moved(|| secret_deleted(item(), by)),
             series(&[("secrets_deleted_total", "2")])
         );
+
+        // A line that the stream does not take is counted as that, once,
+        // next to what its event counts anyway: a line that is never
+        // suppressed, one that has a budget, and one that counts nothing.
+        let _refused = tracing::subscriber::set_default(capture(|| Refusing, u32::MAX));
+        assert_eq!(
+            moved(|| secret_revealed(item(), 29, None, true, by)),
+            series(&[
+                ("secrets_revealed_total", "2"),
+                ("log_write_failures_total", "1")
+            ])
+        );
+        assert_eq!(
+            moved(|| reveal_miss(None)),
+            series(&[
+                ("reveal_misses_total", "3"),
+                ("log_write_failures_total", "2")
+            ])
+        );
+        assert_eq!(
+            moved(tls_loaded),
+            series(&[("log_write_failures_total", "3")])
+        );
+    }
+
+    /// What a stream took, line by line: a whole line by the name of its
+    /// event, and what is no line by its length.
+    fn taken_by(stream: &Scripted) -> Vec<String> {
+        let text = stream.taken.text();
+        assert!(text.ends_with('\n'));
+        text.lines()
+            .map(|line| match serde_json::from_str::<Line>(line) {
+                Ok(line) => line["event"].as_str().unwrap().to_owned(),
+                Err(_) => format!("{} bytes", line.len()),
+            })
+            .collect()
+    }
+
+    /// Gives the stream of each case the same three lines, of events that
+    /// count nothing, and holds it to its case: what the stream does with
+    /// its writes, how many of the three lines are counted as not written,
+    /// and what the stream holds afterwards. `around` makes of the stream
+    /// what the subscriber writes to.
+    fn three_lines_to_each<W>(cases: &[(&[Step], u64, &[&str])], around: impl Fn(Scripted) -> W)
+    where
+        W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+    {
+        let mut lost_so_far = 0;
+        for &(script, lost, taken) in cases {
+            let stream = Scripted::following(script);
+            let logging = capture(around(stream.clone()), u32::MAX);
+            let counted = moved(|| {
+                tracing::subscriber::with_default(logging, || {
+                    tls_loaded();
+                    accept_error();
+                    shutdown_started();
+                });
+            });
+            lost_so_far += lost;
+            let expected = match lost {
+                0 => series(&[]),
+                _ => series(&[("log_write_failures_total", &lost_so_far.to_string())]),
+            };
+            assert_eq!(counted, expected, "{script:?}");
+            assert_eq!(taken_by(&stream), taken, "{script:?}");
+        }
+    }
+
+    /// A stream that takes a part of a line and then fails leaves that part
+    /// behind, with no end. The line is counted as one that was not
+    /// written, and the next line does not stand behind the part: it begins
+    /// a line, and is the JSON of one event. A line of which the stream
+    /// took nothing is counted and leaves nothing, no empty line either.
+    ///
+    /// The counts are exact, so this test has a process of its own.
+    #[test]
+    fn a_line_that_the_stream_takes_a_part_of_is_counted_and_the_next_begins_a_line() {
+        use Step::{Fails, Interrupted, Takes};
+        let name = "a_line_that_the_stream_takes_a_part_of_is_counted_and_the_next_begins_a_line";
+        if alone(name).is_some() {
+            return;
+        }
+        let all = ["tls_loaded", "accept_error", "shutdown_started"];
+        let cases: [(&[Step], u64, &[&str]); 8] = [
+            // A stream may take a line in pieces of its own choosing: the
+            // line is whole, and nothing is counted or mended.
+            (&[Takes(10), Takes(5)], 0, &all),
+            // A signal that arrives before a write is no failure.
+            (&[Interrupted, Takes(10), Interrupted], 0, &all),
+            // Nothing of the first line: no mark of it, and no empty line.
+            (&[Fails], 1, &["accept_error", "shutdown_started"]),
+            // 40 bytes of the first line and then a failure: the second
+            // line begins a line, and the third follows it as ever.
+            (
+                &[Takes(40), Fails],
+                1,
+                &["40 bytes", "accept_error", "shutdown_started"],
+            ),
+            // The same for a stream that says it took nothing, without an
+            // error: it is not asked again.
+            (
+                &[Takes(40), Takes(0)],
+                1,
+                &["40 bytes", "accept_error", "shutdown_started"],
+            ),
+            // The line break that the part needs is refused as well. The
+            // second line is then not written behind the part: it is
+            // counted, and the third line gets the line break.
+            (
+                &[Takes(40), Fails, Fails],
+                2,
+                &["40 bytes", "shutdown_started"],
+            ),
+            // The line break is taken and then nothing of the second line:
+            // the stream is at the start of a line, and the third line
+            // gets no second line break.
+            (
+                &[Takes(40), Fails, Takes(1), Fails],
+                2,
+                &["40 bytes", "shutdown_started"],
+            ),
+            // The second line is torn as the first was, and mended as well.
+            (
+                &[Takes(40), Fails, Takes(1), Takes(7), Fails],
+                2,
+                &["40 bytes", "7 bytes", "shutdown_started"],
+            ),
+        ];
+        three_lines_to_each(&cases, |stream| stream);
+    }
+
+    /// A stream can say that it took a line and keep a part of it to
+    /// itself. Standard output does, where the system takes only a part of
+    /// a line: the standard library keeps the rest, and writes it before
+    /// the next line. On a volume that is full that rest never goes out. So
+    /// a line counts as not written when the stream cannot put out what it
+    /// holds of it, and not only the lines behind it do.
+    ///
+    /// The stream of the two cases is the standard library's writer of
+    /// lines, which standard output is as well, around a stream of the
+    /// test's. The counts are exact, so this test has a process of its own.
+    #[test]
+    fn a_line_that_the_stream_keeps_a_part_of_and_cannot_put_out_is_counted() {
+        /// A stream that takes every line, and that a signal interrupts
+        /// the first time it is told to put out what it holds.
+        #[derive(Clone, Default)]
+        struct Disturbed {
+            asked: Arc<AtomicBool>,
+            taken: Buffer,
+        }
+
+        impl io::Write for Disturbed {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.taken.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.asked.swap(true, Relaxed) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+            }
+        }
+
+        use Step::{Fails, Takes};
+        let name = "a_line_that_the_stream_keeps_a_part_of_and_cannot_put_out_is_counted";
+        if alone(name).is_some() {
+            return;
+        }
+        let all = ["tls_loaded", "accept_error", "shutdown_started"];
+        let cases: [(&[Step], u64, &[&str]); 2] = [
+            // The system takes 40 bytes of the first line, and nothing more
+            // while the three are written: each of them is counted, the cut
+            // one as well. What the system holds in the end is the first
+            // line, which the writer of lines completes when it is dropped.
+            (&[Takes(40), Fails, Fails, Fails], 3, &["tls_loaded"]),
+            // The system takes bytes again by the second line. The first
+            // was counted when its rest could not go out, and the writer of
+            // lines completes it before the second: three whole lines, and
+            // no line break between them that is not their own.
+            (&[Takes(40), Fails], 1, &all),
+        ];
+        three_lines_to_each(&cases, |system| Mutex::new(io::LineWriter::new(system)));
+
+        // A signal that arrives while a stream puts out what it holds is no
+        // failure. The stream is asked again, and the line is neither
+        // counted nor handed over a second time.
+        let stream = Disturbed::default();
+        let taken = stream.taken.clone();
+        let logging = capture(move || stream.clone(), u32::MAX);
+        let counted = moved(|| {
+            tracing::subscriber::with_default(logging, || {
+                tls_loaded();
+                accept_error();
+                shutdown_started();
+            });
+        });
+        assert_eq!(counted, series(&[]));
+        assert_eq!(names(&taken.lines()), all);
+    }
+
+    /// A line that goes out in pieces goes out in one piece all the same:
+    /// the line of another thread waits for its end. Here the stream stops
+    /// in the middle of the first line until the test lets it go on, and a
+    /// second thread has a line of its own to write by then.
+    #[test]
+    fn the_line_of_another_thread_does_not_get_into_a_line_that_goes_out_in_pieces() {
+        /// A stream that takes ten bytes of the first line, and the rest
+        /// of it only when it is told to.
+        #[derive(Clone)]
+        struct Halting {
+            writes: Arc<Mutex<u32>>,
+            halted: mpsc::Sender<()>,
+            go_on: Arc<Mutex<mpsc::Receiver<()>>>,
+            taken: Buffer,
+        }
+
+        impl io::Write for Halting {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let nth = {
+                    let mut writes = lock(&self.writes);
+                    *writes += 1;
+                    *writes
+                };
+                let taken = if nth == 1 { 10 } else { bytes.len() };
+                if nth == 2 {
+                    self.halted.send(()).unwrap();
+                    lock(&self.go_on).recv().unwrap();
+                }
+                lock(&self.taken.0).extend_from_slice(&bytes[..taken]);
+                Ok(taken)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (halted, is_halted) = mpsc::channel();
+        let (let_go, go_on) = mpsc::channel();
+        let stream = Halting {
+            writes: Arc::default(),
+            halted,
+            go_on: Arc::new(Mutex::new(go_on)),
+            taken: Buffer::default(),
+        };
+        let taken = stream.taken.clone();
+        let logging = tracing::Dispatch::new(capture(move || stream.clone(), u32::MAX));
+        let (about_to_write, second_is_there) = mpsc::channel();
+        // No step here takes a second. This only keeps a writer that never
+        // comes to the middle of its line from hanging the test run.
+        let patience = Duration::from_secs(60);
+        thread::scope(|threads| {
+            // Gone with this scope however it ends, so that the stream is
+            // let go also where the test has failed.
+            let let_go = let_go;
+            threads.spawn(|| tracing::dispatcher::with_default(&logging, tls_loaded));
+            // Ten bytes of the first line are out, and its writer waits.
+            is_halted.recv_timeout(patience).unwrap();
+            threads.spawn(|| {
+                tracing::dispatcher::with_default(&logging, || {
+                    about_to_write.send(()).unwrap();
+                    accept_error();
+                });
+            });
+            // The second thread is at its line. Nothing can be waited for
+            // here but the write that must not come, so the test gives it
+            // a moment and then lets the first line go on.
+            second_is_there.recv_timeout(patience).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let_go.send(()).unwrap();
+        });
+        assert_eq!(names(&taken.lines()), ["tls_loaded", "accept_error"]);
     }
 
     #[test]
@@ -3881,6 +4515,7 @@ mod tests {
         metrics.tls_reload_failures.store(9, Relaxed);
         metrics.panics.store(10, Relaxed);
         metrics.log_lines_suppressed.store(11, Relaxed);
+        metrics.log_write_failures.store(14, Relaxed);
 
         let without_memory_store = metrics.render();
         assert_eq!(
@@ -3927,7 +4562,7 @@ mod tests {
                 assert!(value.parse::<f64>().is_ok(), "{line}");
             }
         }
-        assert_eq!(families.len(), 24);
+        assert_eq!(families.len(), 25);
         // Every histogram has the mandatory +Inf bucket, equal to its count.
         assert_eq!(text.matches("le=\"+Inf\"").count(), Route::ALL.len());
     }
@@ -3999,6 +4634,7 @@ mod tests {
             &metrics.tls_reload_failures,
             &metrics.panics,
             &metrics.log_lines_suppressed,
+            &metrics.log_write_failures,
         ] {
             counter.fetch_add(1, Relaxed);
         }
@@ -4024,7 +4660,7 @@ mod tests {
             }
         }
         // All of them, those of the memory store among them.
-        assert_eq!(counted.len(), 24);
+        assert_eq!(counted.len(), 25);
         for (family, series) in counted {
             assert!(series > 0, "{family} has no series");
         }
@@ -4362,6 +4998,9 @@ secrets_transfer_panics_total 10
 # HELP secrets_transfer_log_lines_suppressed_total High-volume log lines dropped by the lines-per-second budget.
 # TYPE secrets_transfer_log_lines_suppressed_total counter
 secrets_transfer_log_lines_suppressed_total 11
+# HELP secrets_transfer_log_write_failures_total Log lines that standard output did not take, in whole or in part.
+# TYPE secrets_transfer_log_write_failures_total counter
+secrets_transfer_log_write_failures_total 14
 "#;
 
     const GOLDEN_MEMORY_STORE: &str = r#"# HELP secrets_transfer_memory_store_bytes Bytes charged against the memory store quota.

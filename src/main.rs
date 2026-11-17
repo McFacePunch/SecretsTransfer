@@ -2039,7 +2039,12 @@ mod tests {
     ///
     /// Here the server takes two seconds to answer a take. One reveal is
     /// with the server and a second one waits for its turn when the service
-    /// ends, and the clients of both are gone.
+    /// ends. The client of the first is gone. The client of the second is
+    /// still there, as the client of a request is that outlasted the time
+    /// its listener gave it. That is what makes this a test of the end: a
+    /// take whose client has gone is not sent when its turn comes, whatever
+    /// the end of a service does (`StoreError::Abandoned`), so only a take
+    /// that somebody still waits for shows that the end holds it back.
     ///
     /// This test takes those two seconds.
     #[test]
@@ -2053,7 +2058,7 @@ mod tests {
             .unwrap();
         // The takes that have reached the server.
         let takes = Arc::new(AtomicUsize::new(0));
-        let state = runtime.block_on(async {
+        let (state, second) = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("redis://{}", listener.local_addr().unwrap());
             tokio::spawn({
@@ -2117,13 +2122,12 @@ mod tests {
             // there.
             let second = reveal("101112131415161718191a1b1c1d1e1f");
             tokio::time::sleep(Duration::from_millis(300)).await;
-            // Both clients go away, and their requests with them. The store
-            // operations are tasks of their own, and go on.
-            for revealing in [first, second] {
-                revealing.abort();
-                assert!(revealing.await.unwrap_err().is_cancelled());
-            }
-            state
+            // The client of the first goes away, and its request with it.
+            // The store operation is a task of its own, and goes on. The
+            // client of the second stays.
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            (state, second)
         });
         assert_eq!(takes.load(SeqCst), 1);
 
@@ -2133,8 +2137,22 @@ mod tests {
             .expect("the service ends when the take that is on its way has its answer");
         assert_eq!(code, format!("{:?}", ExitCode::SUCCESS));
         assert!(took < STORE_TASKS_GRACE, "{took:?}");
-        // Nothing was handed to the connection after the end had begun.
+        // Nothing was handed to the connection after the end had begun,
+        // though somebody still waited for the second take.
         assert_eq!(takes.load(SeqCst), 1);
+        // And that somebody was told that the store is not available, and
+        // to ask again: the take was not carried out. The request had its
+        // answer before the runtime of the service ended, so the answer is
+        // read on a runtime of this test's own.
+        let late = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let refused = late
+            .block_on(second)
+            .expect("the second reveal has its answer")
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()["retry-after"], "5");
     }
 
     // ----- a service that is asked to stop before it has started -----

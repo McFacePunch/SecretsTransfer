@@ -3349,14 +3349,76 @@ mod tests {
         assert!(!default.create_restricted);
         assert_eq!(default.store, Backend::Memory);
         assert!(!default.store_tls);
+        assert!(default.allow_unlimited_reads);
+        assert!(default.log_client_ip);
         assert!(!default.hsts);
 
-        let hidden = from_env(&[("ST_TRUSTED_PROXIES", "none")])
-            .unwrap()
-            .startup([0; 32]);
-        assert_eq!(hidden.trusted_proxies, ProxyMode::None);
-        assert!(!hidden.per_client_limits);
-        assert!(hidden.hsts);
+        // One setting at a time, against the defaults: the fields of the
+        // record that then differ, and no other. With every setting at
+        // once, as above, a flag that was taken from the setting of another
+        // would not show. A record is compared here as it prints, which is
+        // with every field that it has.
+        let with = |settings: &[(&str, &str)]| from_env(settings).unwrap();
+        let differs_in = |settings: &[(&str, &str)], expected: Startup| {
+            let record = with(settings).startup([0; 32]);
+            assert_eq!(format!("{record:?}"), format!("{expected:?}"));
+        };
+        differs_in(
+            &[("ST_ALLOW_UNLIMITED_READS", "false")],
+            Startup {
+                allow_unlimited_reads: false,
+                ..default
+            },
+        );
+        differs_in(
+            &[("ST_LOG_CLIENT_IP", "false")],
+            Startup {
+                log_client_ip: false,
+                ..default
+            },
+        );
+        differs_in(
+            &[("ST_CREATE_ALLOW_CIDRS", "192.0.2.0/24")],
+            Startup {
+                create_restricted: true,
+                ..default
+            },
+        );
+        differs_in(
+            &[("ST_TRUSTED_PROXIES", "none")],
+            Startup {
+                trusted_proxies: ProxyMode::None,
+                per_client_limits: false,
+                hsts: true,
+                ..default
+            },
+        );
+        differs_in(
+            &[
+                ("ST_TLS_CERT", "/tls/cert.pem"),
+                ("ST_TLS_KEY", "/tls/key.pem"),
+            ],
+            Startup {
+                tls: true,
+                hsts: true,
+                ..default
+            },
+        );
+        // A store on a server has the memory ceiling of such a store, and
+        // whether its connection is encrypted is what the URL says of it.
+        for (url, store_tls) in [
+            ("redis://valkey.internal:6379", false),
+            ("rediss://valkey.internal:6380", true),
+        ] {
+            let settings = [("ST_REDIS_URL", url)];
+            let on_a_server = Startup {
+                store: Backend::Redis,
+                store_tls,
+                memory_ceiling_bytes: with(&settings).worst_case_memory_bytes(),
+                ..default
+            };
+            differs_in(&settings, on_a_server);
+        }
     }
 
     #[test]

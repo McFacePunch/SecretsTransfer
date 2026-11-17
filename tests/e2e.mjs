@@ -4121,7 +4121,7 @@ function nothingHidden() {
   }
   check(found.length === 0, () => found.join('\n      '));
   const scraped = outputs.filter((output) => output.instance).length;
-  return `${hidden.size} values, each in 9 forms and as a whole number where it has 8 or 16 bytes, in ${bytes} bytes: the output of ${outputs.length} processes and the metrics of ${scraped} instances`;
+  return `${hidden.size} values, each in up to 11 forms and as a whole number where it has 8 or 16 bytes, in ${bytes} bytes: the output of ${outputs.length} processes and the metrics of ${scraped} instances`;
 }
 
 /**
@@ -4161,21 +4161,33 @@ function searchFindsWhatIsThere() {
     `{"timestamp":"2026-01-02T03:04:05.678901Z","level":"INFO","event":"request","note":"${text}","target":"secrets_transfer"}`;
   const finds = (text, what) => check(probe.foundIn(line(text)).length > 0, `the search does not find ${what}`);
   const bytes = Buffer.from(canary, 'latin1');
+  // Bytes as they are formatted for debugging, in hex: a list of numbers of two digits.
+  const asHexNumbers = (some) => `[${Array.from(some, (byte) => byte.toString(16).padStart(2, '0')).join(', ')}]`;
   finds(canary, 'a canary as it is');
   finds(canary.toUpperCase(), 'a canary in upper case');
+  finds(canary.toLowerCase(), 'a canary in lower case');
   finds(canary.slice(7, 7 + PIECE), 'a piece of a canary');
+  finds(canary.slice(0, PIECE), 'the first piece of a canary');
+  finds(canary.slice(-PIECE), 'the last piece of a canary');
   finds(canary.match(/.{4}/g).join('-'), 'a canary with dashes in it');
   finds(bytes.toString('hex'), 'a canary in hex');
   finds(bytes.toString('hex').toUpperCase(), 'a canary in upper-case hex');
   finds(Array.from(bytes, (byte) => `%${byte.toString(16)}`).join(''), 'a percent-encoded canary');
   finds(`[${Array.from(bytes).join(', ')}]`, 'the bytes of a canary as decimal numbers');
-  for (const before of ['', 'x', 'xy']) {
+  finds(asHexNumbers(bytes.subarray(0, 10)), 'ten bytes of a canary as hex numbers');
+  for (const before of ['', 'x', 'xy', 'xyz', 'Cookie: session=']) {
     finds(Buffer.from(`${before}${canary}; path=/`).toString('base64'), `a canary in base64, ${before.length} bytes into what was encoded`);
     finds(Buffer.from(`${before}${canary}; path=/`).toString('base64url'), `a canary in URL-safe base64, ${before.length} bytes in`);
   }
   finds(id, 'an id');
+  finds(id.toUpperCase(), 'an id in upper case');
+  finds(id.slice(0, PIECE), 'the first piece of an id');
+  finds(id.slice(-PIECE), 'the last piece of an id');
+  finds([id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join('-'), 'an id that is written like a UUID');
   finds(Buffer.from(id, 'hex').toString('base64'), 'the bytes of an id in base64');
+  finds(Buffer.from(id, 'latin1').toString('base64url'), 'an id in URL-safe base64');
   finds(`[${Array.from(Buffer.from(id, 'hex')).join(', ')}]`, 'the bytes of an id as decimal numbers');
+  finds(asHexNumbers(Buffer.from(id, 'hex')), 'the bytes of an id as hex numbers');
   // Sixteen bytes are also one whole number to a program that holds them as that, read from
   // the first byte on or from the last, and a number is written in decimal.
   finds(BigInt(`0x${id}`).toString(), 'an id as one whole number');
@@ -4242,7 +4254,82 @@ function searchFindsWhatIsThere() {
     backwards.length === 1 && backwards[0] === 'a small number (as one whole number, its last byte first)',
     'the search does not find sixteen bytes as one whole number, the last byte first, where the number is a small one the other way round',
   );
-  return 'raw, hex, decimal, whole-number and base64 forms are found, by any 12 characters';
+
+  // Text. The password, the texts and their spellings below are written out in the test of the
+  // other search as well, which has to find the same, and to call it the same.
+  /** Whether the search for what `kept` holds reports `forms` for `text`, and nothing else. */
+  const only = (kept, text, ...forms) => {
+    const found = kept.foundIn(text);
+    return found.length === forms.length && forms.every((form) => found.includes(form));
+  };
+  const hide = (place, text) => {
+    const kept = new Hidden();
+    kept.hide(place, text);
+    return kept;
+  };
+  // What stands in a URL is percent-encoded there: a password with a character in it that a
+  // URL has another use for, above all. It is found as a URL spells it, in either case of the
+  // hex, in a URL, and by a piece of it from where it was cut off.
+  const password = 'p@ss:w/rd?of#a%server&more=+ok';
+  const encoded = 'p%40ss%3Aw%2Frd%3Fof%23a%25server%26more%3D%2Bok';
+  check(encodeURIComponent(password) === encoded, 'the password of this check is not spelled here as a URL spells it');
+  const secret = hide('a password', password);
+  const asAUrlHasIt = 'a password (percent-encoded)';
+  check(
+    only(secret, line(encoded), asAUrlHasIt) && only(secret, line(encoded.toLowerCase()), asAUrlHasIt),
+    'the search does not find a percent-encoded password, and as that alone, in either case of its hex',
+  );
+  check(only(secret, line(`redis://the-user:${encoded}@valkey.internal:6379/0`), asAUrlHasIt), 'the search does not find a percent-encoded password in a URL');
+  check(only(secret, line(encoded.slice(0, 20)), asAUrlHasIt), 'the search does not find a percent-encoded password by a piece of it');
+  check(only(secret, line(encoded.slice(0, 9))), 'the search reports a percent-encoded password for nine characters of it');
+  // As it is, it is found as that: by its letters and digits, and by its characters as they
+  // are written. In another case it is the same by its letters and digits alone.
+  check(only(secret, line(password), 'a password (as it is)', 'a password (as written)'), 'the search does not find a password as it is and as written');
+  check(only(secret, line(password.toUpperCase()), 'a password (as it is)'), 'the search does not find a password in upper case as it is, and as that alone');
+  // Text of letters and digits is its own percent-encoding, and is found as it is wherever it
+  // is written: it is not reported a second time for either.
+  check(only(probe, line(canary), 'a canary (as it is)'), 'the search does not find a canary as it is, and as that alone');
+  // Text is compared by its letters and digits, and some text has fewer of them than a piece,
+  // or is not ASCII. Such text is found as it is written, character for character, and by
+  // nothing else. One of the texts is as long as a piece and no longer: the shortest that can
+  // be found so.
+  const notAscii = 'p\u00e4ssw\u00f6rter f\u00fcr die \u00dcbergabe';
+  for (const [place, text] of [
+    ['a text of punctuation and few letters', '--a-b-c-d-e-f--'],
+    ['an address with dots', '198.51.100.11'],
+    ['an address of twelve characters', '198.51.100.7'],
+    ['a text that is not ASCII', notAscii],
+  ]) {
+    const kept = hide(place, text);
+    const asWritten = `${place} (as written)`;
+    check(only(kept, line(text), asWritten), `the search does not find ${place} as written, and as that alone`);
+    // By any twelve of its characters, and not by eleven.
+    check(
+      only(kept, line(text.slice(0, PIECE)), asWritten) && only(kept, line(text.slice(-PIECE)), asWritten),
+      `the search does not find ${place} by ${PIECE} of its characters`,
+    );
+    check(only(kept, line(text.slice(0, PIECE - 1))), `the search reports ${place} for ${PIECE - 1} of its characters`);
+  }
+  // Another address that begins with eleven of its characters is not it.
+  check(only(hide('an address with dots', '198.51.100.11'), line('198.51.100.22')), 'the search reports an address for another one that begins with eleven of its characters');
+  // What is not ASCII is found percent-encoded as well, as a URL spells its bytes.
+  const spelled = 'p%C3%A4ssw%C3%B6rter%20f%C3%BCr%20die%20%C3%9Cbergabe';
+  check(encodeURIComponent(notAscii) === spelled, 'the text of this check that is not ASCII is not spelled here as a URL spells it');
+  check(
+    only(hide('a text that is not ASCII', notAscii), line(spelled), 'a text that is not ASCII (percent-encoded)'),
+    'the search does not find percent-encoded text that is not ASCII, and as that alone',
+  );
+  // A text that is not ASCII can have the bytes of a piece in fewer characters than a piece
+  // has. It is taken, and is not looked for as it is written: it is found by its bytes alone,
+  // here as a URL spells them.
+  const fewCharacters = 'J\u00f6rg M\u00fcller';
+  const shortText = hide('a short text that is not ASCII', fewCharacters);
+  check(only(shortText, line(fewCharacters)), 'the search reports a text of eleven characters as written, which has no piece');
+  check(
+    only(shortText, line('J%C3%B6rg%20M%C3%BCller'), 'a short text that is not ASCII (percent-encoded)'),
+    'the search does not find a percent-encoded short text that is not ASCII, and as that alone',
+  );
+  return 'a value is found as it is, as written, in hex, as decimal numbers, percent-encoded, as a whole number and in base64, by any 12 characters';
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4852,6 +4939,33 @@ async function main() {
         });
       }
       return `${fields} fields`;
+    }, always);
+    await step('H  the flags of every startup line say what the settings of its instance say', () => {
+      const said = (value) => (typeof value === 'boolean' ? String(value) : 'something that is neither true nor false');
+      for (const { name, instance } of instances) {
+        // The whole environment that the instance was started in, and the line that it wrote.
+        const { settings, startup } = instance;
+        const on = (setting) => (settings[setting] ?? DEFAULTS_OF_THE_PLAN[setting]) === 'true';
+        const tls = 'ST_TLS_CERT' in settings;
+        const flags = {
+          tls,
+          // One client is told from another unless the instance is told that nothing names them.
+          per_client_limits: settings.ST_TRUSTED_PROXIES !== 'none',
+          create_restricted: 'ST_CREATE_ALLOW_CIDRS' in settings,
+          store_tls: (settings.ST_REDIS_URL ?? '').startsWith('rediss:'),
+          allow_unlimited_reads: on('ST_ALLOW_UNLIMITED_READS'),
+          log_client_ip: on('ST_LOG_CLIENT_IP'),
+          // With TLS of its own, or where it is told what stands in front of it.
+          hsts: tls || 'ST_TRUSTED_PROXIES' in settings,
+        };
+        for (const [flag, set] of Object.entries(flags)) {
+          check(
+            startup[flag] === set,
+            `the startup line of ${name} says "${flag}": ${said(startup[flag])}, and with the settings of the instance that is ${set}`,
+          );
+        }
+      }
+      return `7 flags of each of ${instances.length} instances`;
     }, always);
     await step('H  every answer has its line in the log: one for each request id, with what was answered', () => {
       let compared = 0;

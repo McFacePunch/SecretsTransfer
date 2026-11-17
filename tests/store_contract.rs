@@ -2115,6 +2115,18 @@ mod redis_only {
         (event.to_owned(), op.to_owned(), kind.to_owned())
     }
 
+    /// The tags of the items that the lines of the log name, in the order
+    /// the lines were written. A line that names no item has none here.
+    fn items(log: &Log) -> Vec<String> {
+        log.text()
+            .lines()
+            .filter_map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                line["item"].as_str().map(str::to_owned)
+            })
+            .collect()
+    }
+
     /// Waits until `holds` does, and fails when it has waited in vain.
     async fn until(what: &str, holds: impl Fn() -> bool) {
         let give_up = Instant::now() + PATIENCE;
@@ -2254,6 +2266,9 @@ mod redis_only {
                 [event("store_error", "take", "corrupt")],
                 "{what}"
             );
+            // The line says which value was destroyed, by the tag of its
+            // item: nothing else ever does.
+            assert_eq!(items(&log), [key.item_tag().to_string()], "{what}");
             assert_gives_nothing_away(&log.text(), &[&server], &[BLOB]);
             drop(capturing);
 
@@ -2325,6 +2340,7 @@ mod redis_only {
                     [event("store_error", "take", "corrupt")],
                     "{what}"
                 );
+                assert_eq!(items(&log), [key.item_tag().to_string()], "{what}");
                 drop(capturing);
                 // Destroyed, and its key is free for an item.
                 let left = administrator

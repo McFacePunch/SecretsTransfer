@@ -8,11 +8,26 @@
 //! case, in hex, as the decimal numbers of its bytes, as the one whole
 //! number that eight or sixteen bytes are, in base64 of either alphabet at
 //! any alignment, percent-encoded as a URL has it, and broken up by
-//! punctuation.
+//! punctuation. Most of these are compared by letters and digits alone.
+//! Text that has few of them, such as an address, and text that is not
+//! ASCII would not be found so, and text is therefore also looked for as
+//! it is written, character for character.
+//!
+//! That takes a piece of the text itself, which is twelve characters. A
+//! text that is not ASCII can have the bytes of a piece in fewer characters
+//! than that: such a text is not looked for as it is written, and is found
+//! by its bytes alone, in hex, as their decimal numbers, percent-encoded
+//! and in base64. It cannot be refused for that either, as a text of ten
+//! letters is. Bytes that are no text to whoever hid them can be such a
+//! text by chance, the sixteen bytes of an id about once in three hundred
+//! thousand, and a test would fail for it.
 //!
 //! `tests/support.mjs` has the same search for the tests that are written
 //! in JavaScript, with the same names for what it finds. A form that is
-//! added to one of the two belongs in the other.
+//! added to one of the two belongs in the other. In one count the two
+//! differ: a character outside the Basic Multilingual Plane is one here and
+//! two there, so a run of such characters is found as written there when it
+//! is half as long as it has to be here.
 //!
 //! The test files that share this are each a program of their own, and
 //! each takes from here what it needs. So what one of them does not use is
@@ -127,23 +142,45 @@ pub struct Hidden {
 /// Where a form of a hidden value is looked for.
 #[derive(Clone, Copy)]
 enum Haystack {
-    /// The log as it is. Base64 means something only in its own letters.
+    /// The log as it is: for base64, which means something only in its own
+    /// letters, and for text as it is written.
     AsWritten,
     /// The log after [`squeezed`]: for what is spelled in letters and digits
     /// alone, in either case, and may be broken up by anything else.
     Squeezed,
 }
 
+/// Every run of [`PIECE`] characters of `form`. A form that is shorter than
+/// a piece has none.
+fn pieces(form: &str) -> impl Iterator<Item = &str> {
+    let starts = form.char_indices().map(|(at, _)| at);
+    let bounds: Vec<usize> = starts.chain([form.len()]).collect();
+    (PIECE..bounds.len()).map(move |end| &form[bounds[end - PIECE]..bounds[end]])
+}
+
 /// Every form in which `hidden` could stand in a line, by name, and where
 /// each is looked for.
 fn forms(hidden: &Hidden) -> Vec<(&'static str, String, Haystack)> {
     let mut forms = Vec::new();
+    let text = std::str::from_utf8(&hidden.bytes).ok();
     // A header name is put into lower case by the HTTP library, and hex is
     // written in either case: both are found in the squeezed log.
-    if let Ok(text) = std::str::from_utf8(&hidden.bytes)
-        && text.is_ascii()
-    {
+    if let Some(text) = text.filter(|text| text.is_ascii()) {
         forms.push(("as it is", squeezed(text), Haystack::Squeezed));
+    }
+    // Text is also looked for as it is written, character for character.
+    // That finds what the squeezed log cannot show: text that has fewer
+    // letters and digits than a piece, such as an address, and text that is
+    // not ASCII. Text of letters and digits alone is found as it is
+    // wherever it is written, and is not looked for twice. Text of fewer
+    // characters than a piece has none to be found by, and is not looked
+    // for so: see the top of this file for why it is taken all the same.
+    let as_written = text.filter(|text| {
+        let letters_and_digits = text.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        !letters_and_digits && pieces(text).next().is_some()
+    });
+    if let Some(text) = as_written {
+        forms.push(("as written", text.to_owned(), Haystack::AsWritten));
     }
     forms.push(("in hex", hex(&hidden.bytes), Haystack::Squeezed));
     forms.push((
@@ -155,11 +192,17 @@ fn forms(hidden: &Hidden) -> Vec<(&'static str, String, Haystack)> {
     // from it as that: the password of a server is the case in point. For
     // letters and digits alone that is the text as it is, and where nothing
     // of it stays as it is, it is the hex: neither is looked for twice.
-    if let Ok(text) = std::str::from_utf8(&hidden.bytes) {
+    if let Some(text) = text {
         let encoded = squeezed(&percent_encoded(text.as_bytes()));
         if forms.iter().all(|(_, known, _)| *known != encoded) {
             forms.push(("percent-encoded", encoded, Haystack::Squeezed));
         }
+    }
+    // Text that is looked for as it is written need not have twelve letters
+    // and digits to be found. Where it has fewer, a form above that is made
+    // of them may have no piece, and is then left out.
+    if as_written.is_some() {
+        forms.retain(|(_, form, _)| pieces(form).next().is_some());
     }
     for (name, alphabet) in [("in base64", STANDARD), ("in URL-safe base64", URL_SAFE)] {
         for text in base64_at_any_alignment(&hidden.bytes, alphabet) {
@@ -209,15 +252,12 @@ pub fn found_in(log: &str, hidden: &[Hidden]) -> Vec<String> {
                 Haystack::AsWritten => log,
                 Haystack::Squeezed => squeezed.as_str(),
             };
-            // A form that is shorter than a piece would be looked for
-            // whole, and a few characters are found anywhere.
-            assert!(needle.len() >= PIECE, "{}: too short {form}", value.place);
-            // Every form is ASCII, so any window of it is text.
-            let pieces = needle.as_bytes().windows(PIECE);
-            let leaked = pieces
-                .map(|piece| std::str::from_utf8(piece).unwrap())
-                .any(|piece| haystack.contains(piece));
-            if leaked {
+            // A form that is shorter than a piece has none, and would
+            // never be found: whoever hid the value would take it for
+            // looked for.
+            let mut pieces = pieces(&needle).peekable();
+            assert!(pieces.peek().is_some(), "{}: too short {form}", value.place);
+            if pieces.any(|piece| haystack.contains(piece)) {
                 found.push(format!("{} ({form})", value.place));
             }
         }

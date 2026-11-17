@@ -3116,6 +3116,45 @@ mod tests {
         assert_eq!(server.names(), ["AUTH", "SET", "EVAL", "DEL", "PING"]);
     }
 
+    /// A value that was no item: the script has destroyed it, and says so
+    /// with the number 0. The take reports the item missing, as it reports
+    /// any item that is not there, and writes the one line that a store
+    /// writes about an item. Nobody else gets to see what happened, so the
+    /// line is all that says which value was destroyed, and it says so by
+    /// the tag of the item. The number is an answer of the server like any
+    /// other, so the next command goes out on the same connection.
+    #[tokio::test]
+    async fn a_value_that_was_no_item_is_reported_missing_and_said_once_in_the_log() {
+        fn destroys_what_is_no_item(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"EVAL" => Then::Say(b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(destroys_what_is_no_item).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = key("000102030405060708090a0b0c0d0e0f");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+
+        assert!(matches!(store.take(&key, always).await, Ok(None)));
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "store_error");
+        assert_eq!(lines[0]["level"], "ERROR");
+        assert_eq!(lines[0]["op"], "take");
+        assert_eq!(lines[0]["kind"], "corrupt");
+        assert_eq!(lines[0]["item"], key.item_tag().to_string());
+        // The time, the level, the target and the event, and those three.
+        assert_eq!(lines[0].as_object().unwrap().len(), 7, "{lines:?}");
+
+        store.ping().await.unwrap();
+        // No second login: the ping had the connection of the take.
+        assert_eq!(server.names(), ["AUTH", "EVAL", "PING"]);
+        assert_eq!(server.connections.load(Relaxed), 1);
+    }
+
     /// The server takes the command and hangs up, as a server does that is
     /// stopped, or a network that drops the connection. The store reports
     /// that nothing is known of the command, and sends nothing a second

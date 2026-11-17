@@ -1409,6 +1409,102 @@ fn the_service_serves_and_then_drains_on_sigterm() {
     assert!(!text.contains("ops@example.com"));
 }
 
+/// A service whose log has lost its reader goes on, and counts what it
+/// could not write. Its standard output is a pipe here. The test reads the
+/// two lines of a start from it and then closes its end, and from then on
+/// the service can write no line. It still stores a secret and hands it
+/// out, and says that it is ready. The one sign is in the metrics: four
+/// lines that standard output did not take, which are the line of each of
+/// the two requests and the line of what each did to the secret. Nothing
+/// is written to standard error, and the service ends as ever when it is
+/// asked to.
+///
+/// The pipe is one with a name, of which this test has both ends: it has to
+/// know that the reader is gone before it asks anything of the service, and
+/// it finds that out by writing to the pipe itself. To close an end is not
+/// enough for that: every descriptor of this process is held for a moment
+/// by the child that another test starts just then.
+#[test]
+fn a_service_whose_log_has_lost_its_reader_serves_on_and_counts_the_lines_it_could_not_write() {
+    let scratch = Scratch::new();
+    let pipe = scratch.pipe("log");
+    // The reader of the log: it takes two lines, and goes away.
+    let (read, lines_read) = mpsc::channel();
+    let reader = {
+        let pipe = pipe.clone();
+        thread::spawn(move || {
+            let mut log = BufReader::new(fs::File::open(pipe).unwrap());
+            for _ in 0..2 {
+                let mut line = String::new();
+                log.read_line(&mut line).unwrap();
+                let _ = read.send(line);
+            }
+        })
+    };
+    // A pipe is open for writing once its other end is open for reading.
+    let writing = fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+
+    let mut command = command(
+        &[],
+        &[
+            ("ST_LISTEN", "127.0.0.1:0"),
+            ("ST_METRICS_LISTEN", "127.0.0.1:0"),
+        ],
+    );
+    command.stdout(writing.try_clone().unwrap());
+    let mut child = command.spawn().unwrap();
+    let stderr = collect(child.stderr.take().unwrap());
+    // The service as the other tests have it, but for its log: that is
+    // read above, so no line ever comes here.
+    let (_, lines) = mpsc::channel();
+    let mut service = Service {
+        child,
+        address: SocketAddr::from(([127, 0, 0, 1], 0)),
+        lines,
+        log: Vec::new(),
+        stderr: Some(stderr),
+        exited: None,
+    };
+    let next_line = || {
+        let line = lines_read.recv_timeout(PATIENCE);
+        log_line(&line.expect("the service writes the two lines of a start"))
+    };
+    let startup = next_line();
+    assert_eq!(startup["event"], "startup");
+    service.address = address_in(&startup, "listen");
+    let metrics = address_in(&startup, "metrics_listen");
+    // The second line is the last that a service writes unasked.
+    assert_eq!(next_line()["event"], "store_warning");
+
+    // The reader is gone when a write to the pipe fails for the want of
+    // one. A byte that the pipe still takes is read by nobody.
+    reader.join().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match (&writing).write(b"\n") {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(error) => panic!("the pipe of the log: {:?}", error.kind()),
+            Ok(_) => assert!(Instant::now() < deadline, "the pipe is still read"),
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let secret = blob(1053);
+    let id = create(&service, "?ttl=300", &secret);
+    let revealed = reveal(&service, &id);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == secret);
+    assert_eq!(service.get("/readyz").status, 200);
+    let exposition = String::from_utf8(get(metrics, "/metrics").body).unwrap();
+    assert_eq!(sample(&exposition, "secrets_created_total"), 1);
+    assert_eq!(sample(&exposition, "secrets_revealed_total"), 1);
+    assert_eq!(sample(&exposition, "log_write_failures_total"), 4);
+
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+}
+
 #[test]
 fn the_service_ends_cleanly_on_sigint_as_well() {
     let mut service = Service::start(&[], &[]);
@@ -3922,6 +4018,102 @@ fn a_take_that_the_end_of_the_process_cuts_is_on_record_with_who_asked_for_it() 
     assert_eq!(cut.as_object().unwrap().len(), 9);
     // The server was sent that one take, and nothing after it.
     assert_eq!(server.sent("EVAL"), takes_before + 1);
+}
+
+/// A reveal that still waits for its turn at the store when the service is
+/// told to stop is not sent any more. Sent during the last seconds of the
+/// process, its take would be carried out and cut before its answer came:
+/// a read used up, and the secret handed to nobody. It ends at once as one
+/// that was not carried out, with the line that says so, and its secret is
+/// there for whoever asks the next process.
+///
+/// The server here is the test's own. It carries the take of a first reveal
+/// out and keeps the answer back, a second reveal waits behind that one for
+/// its turn, and the clients of both have gone away. The answer is kept
+/// back until the line of the second take is there, and the settings give a
+/// store operation thirty seconds for its turn: so nothing but the end of
+/// the process has ended that take. Its turn has not come, and its time has
+/// not run out.
+///
+/// This test takes the second that it gives the second reveal to get to
+/// its place.
+#[test]
+fn a_reveal_that_still_waits_for_its_turn_at_the_store_is_not_sent_when_the_process_ends() {
+    let server = OwnServer::start();
+    let url = server.url();
+    // Room in flight for two reveals at a time: each holds room for the
+    // largest secret until its take has said how large its own is.
+    let settings = [
+        ("ST_REDIS_URL", url.as_str()),
+        ("ST_MAX_SECRET_BYTES", "104857600"),
+        ("ST_MAX_INFLIGHT_BYTES", "419430400"),
+    ];
+    let mut service = Service::start(&[], &settings);
+    let (sent, kept) = (blob(1053), blob(2077));
+    let on_its_way = create(&service, "?reads=1", &sent);
+    let waiting = create(&service, "?reads=1", &kept);
+    let created: Vec<Value> = (0..2)
+        .map(|_| service.wait_for("secret_created")["item"].clone())
+        .collect();
+
+    let takes_before = server.sent("EVAL");
+    server.hold_the_answer_to_the_next_take();
+    let ask_for = |id: &str| {
+        let mut client = connect(service.address);
+        let request = post_request(REVEAL, "application/json", id_body(id).as_bytes());
+        client.write_all(&request).unwrap();
+        client
+    };
+    let first = ask_for(&on_its_way);
+    server.wait_until_sent("EVAL", takes_before + 1);
+    // The second one waits for the turn that the first one has. Nothing
+    // shows from outside that it does, so it is given a moment to get
+    // there.
+    let second = ask_for(&waiting);
+    thread::sleep(Duration::from_secs(1));
+    // Both clients go away, and the service gives their requests up.
+    drop((first, second));
+    for _ in 0..2 {
+        service.wait_until("the line of a reveal that was given up", |line| {
+            line["route"] == REVEAL && line["error"] == "cancelled"
+        });
+    }
+
+    service.signal("TERM");
+    service.wait_for("shutdown_started");
+    // At once, while the answer to the first take is still kept back.
+    let never_sent = service.wait_until("the line of the take that was never sent", |line| {
+        line["event"] == "store_error" && line["op"] == "take"
+    });
+    assert_eq!(never_sent["level"], "ERROR");
+    assert_eq!(never_sent["kind"], "timeout");
+    assert_eq!(never_sent["item"], created[1]);
+    assert_eq!(server.sent("EVAL"), takes_before + 1);
+
+    server.let_go();
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(server.sent("EVAL"), takes_before + 1);
+    // The one take that the server carried out is on record, as a read
+    // that nobody received, and there is no other.
+    let revealed: Vec<&Value> = log
+        .iter()
+        .filter(|line| line["event"] == "secret_revealed")
+        .collect();
+    assert_eq!(revealed.len(), 1);
+    assert_eq!(revealed[0]["item"], created[0]);
+    assert_eq!(revealed[0]["delivered"], false);
+    assert_eq!(log[log.len() - 1]["event"], "shutdown_complete");
+
+    // The secret of the reveal that waited has its read still.
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", url.as_str())]);
+    assert_eq!(reveal(&service, &on_its_way).status, 404);
+    let revealed = reveal(&service, &waiting);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == kept);
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
 }
 
 // ---------------------------------------------------------------------------

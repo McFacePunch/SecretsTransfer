@@ -197,6 +197,9 @@ fn the_search_finds_a_hidden_value_in_every_form() {
     }
     // A piece that is too short to mean anything is not reported.
     assert_eq!(found(&line(&canary[..11])), [] as [&str; 0]);
+    // What is reported is where a value was put and the form that it was
+    // found in, and never the value.
+    assert!(!found(&line(&canary)).concat().contains(&canary[..PIECE]));
     // Broken up by something that is neither a letter nor a digit.
     let dashed: Vec<&str> = (0..canary.len())
         .step_by(4)
@@ -390,17 +393,88 @@ fn the_search_finds_a_hidden_value_in_every_form() {
         ["a password (percent-encoded)"]
     );
     assert_eq!(found(&line(&encoded[..9])), [] as [&str; 0]);
-    // As it is, it is found as that. No piece of twelve letters and digits
+    // As it is, it is found as that: by its letters and digits, and by its
+    // characters as they are written. No piece of twelve letters and digits
     // is the same in both spellings here, so each is found by its own.
-    assert_eq!(found(&line(password)), ["a password (as it is)"]);
+    assert_eq!(
+        found(&line(password)),
+        ["a password (as it is)", "a password (as written)"]
+    );
+    // In another case it is the same by its letters and digits alone.
+    assert_eq!(
+        found(&line(&password.to_uppercase())),
+        ["a password (as it is)"]
+    );
     assert_eq!(found(innocent), [] as [&str; 0]);
-    // Text of letters and digits is its own percent-encoding, and is not
-    // reported a second time for it. Nor is what is no text at all.
+    // Text of letters and digits is its own percent-encoding, and is found
+    // as it is wherever it is written: it is not reported a second time
+    // for either. Nor is what is no text at all.
     assert_eq!(
         found_in(&line(&canary), &secrets.0),
         ["a header (as it is)"]
     );
     assert!(std::str::from_utf8(&unhex(&id)).is_err());
+
+    // Text is compared by its letters and digits, and some text has fewer
+    // of them than a piece, or is not ASCII. Such text is found as it is
+    // written, character for character, and by nothing else. One of the
+    // texts is as long as a piece and no longer: the shortest that can be
+    // found so. These texts are written out in the test of the other
+    // search as well.
+    let not_ascii = "p\u{e4}ssw\u{f6}rter f\u{fc}r die \u{dc}bergabe";
+    let hide = |place: &str, text: &str| {
+        [Hidden {
+            place: place.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        }]
+    };
+    for (place, text) in [
+        ("a text of punctuation and few letters", "--a-b-c-d-e-f--"),
+        ("an address with dots", "198.51.100.11"),
+        ("an address of twelve characters", "198.51.100.7"),
+        ("a text that is not ASCII", not_ascii),
+    ] {
+        let hidden = hide(place, text);
+        let found = |text: &str| found_in(text, &hidden);
+        let as_written = [format!("{place} (as written)")];
+        assert_eq!(found(&line(text)), as_written);
+        // By any twelve of its characters, and not by eleven.
+        let characters: Vec<char> = text.chars().collect();
+        let run = |characters: &[char]| line(&characters.iter().collect::<String>());
+        let last_twelve = &characters[characters.len() - 12..];
+        assert_eq!(found(&run(&characters[..12])), as_written);
+        assert_eq!(found(&run(last_twelve)), as_written);
+        assert_eq!(found(&run(&characters[..11])), [] as [&str; 0]);
+        assert_eq!(found(innocent), [] as [&str; 0]);
+    }
+    // Another address that begins with eleven of its characters is not it.
+    let address = hide("an address with dots", "198.51.100.11");
+    assert_eq!(found_in(&line("198.51.100.22"), &address), [] as [&str; 0]);
+    // What is not ASCII is found percent-encoded as well, as a URL spells
+    // its bytes.
+    let encoded = "p%C3%A4ssw%C3%B6rter%20f%C3%BCr%20die%20%C3%9Cbergabe";
+    assert_eq!(percent_encoded(not_ascii.as_bytes()), encoded);
+    assert_eq!(
+        found_in(&line(encoded), &hide("a text that is not ASCII", not_ascii)),
+        ["a text that is not ASCII (percent-encoded)"]
+    );
+    // A text that is not ASCII can have the bytes of a piece in fewer
+    // characters than a piece has. It is taken, and is not looked for as it
+    // is written: it is found by its bytes alone, here as a URL spells
+    // them. Nor is it refused, as the ten letters below are: the sixteen
+    // bytes of an id are such a text once in a long while, and a search
+    // that refused them would fail a test for no fault of the service.
+    let short = "J\u{f6}rg M\u{fc}ller";
+    let hidden = hide("a short text that is not ASCII", short);
+    assert_eq!(found_in(&line(short), &hidden), [] as [&str; 0]);
+    assert_eq!(
+        found_in(&line("J%C3%B6rg%20M%C3%BCller"), &hidden),
+        ["a short text that is not ASCII (percent-encoded)"]
+    );
+    // A text that is too short to be told apart is not passed over for
+    // that: to hide ten letters is a fault of the test that does.
+    let ten_letters = hide("ten letters", "abcdefghij");
+    assert!(std::panic::catch_unwind(|| found_in(innocent, &ten_letters)).is_err());
 }
 
 // ---------------------------------------------------------------------------
