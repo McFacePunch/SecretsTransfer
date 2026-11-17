@@ -120,7 +120,7 @@ a:hover {
   white-space: nowrap;
 }
 
-/* Header and footer: the same on every page. */
+/* Header and footer: the same on every page, but for the footer's contact line. */
 
 .site-header {
   display: flex;

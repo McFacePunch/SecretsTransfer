@@ -74,11 +74,15 @@
 		# sends nothing for a minute is cut off (read_body_idle, a default of
 		# Caddy), with that answer or without it.
 		# An answer of the app may be replaced by a 502 of Caddy's own
-		# over HTTP/1.1: the 413 for an upload that is larger than the app
-		# allows and is sent all the same. The app refuses it from the head
-		# and closes the connection with the body unread, as it does an
-		# upload of another media type (415), one without a length (411)
-		# and one that its rules against other sites turn away (403).
+		# over HTTP/1.1: any refusal from the head of a request whose body
+		# is sent all the same. The app closes the connection with the body
+		# unread then (docs/PROTOCOL.md, section 8, lists these refusals).
+		# That was seen for the 413 of an upload that is larger than the
+		# app allows, and for that one only. A create that was announced
+		# with "Expect: 100-continue" and is refused after the checks of
+		# the head stands in the same place, by Caddy's documentation, which
+		# was read and not run: Caddy passes the header on and sends the
+		# body at once, because no "expect_continue_timeout" is set below.
 		# "enable_full_duplex" would pass such an answer on at once over
 		# HTTP/1.1 as well, and is left out on purpose: with it Caddy no
 		# longer cuts off a client that then sends nothing, and the

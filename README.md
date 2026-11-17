@@ -119,7 +119,7 @@ ST_TRUSTED_PROXIES=127.0.0.1
 
 Leaving the setting out on the same host is the mistake to avoid. The server starts, because plain HTTP on loopback needs no setting, and then takes the proxy for its one client: all users share one rate limit, and no HSTS is sent.
 
-The proxy has work to do as well: write `X-Forwarded-For` itself, pass responses through unchanged, open a connection for each request, and allow bodies of `ST_MAX_SECRET_BYTES`. [What a proxy in front must do](docs/OPERATIONS.md#what-a-proxy-in-front-must-do) has the list and a command that checks the result. The [Compose stack](#the-compose-stack) is this recipe complete, with Caddy as the proxy: its [`Caddyfile`](deploy/compose/Caddyfile) does all of it and says where.
+The proxy has work to do as well: write `X-Forwarded-For` itself, pass responses through unchanged, open a connection for each request, and allow bodies of `ST_MAX_SECRET_BYTES`. [What a proxy in front must do](docs/OPERATIONS.md#what-a-proxy-in-front-must-do) has the list and a command that checks the result. The [Compose stack](#the-compose-stack) is this recipe complete, with Caddy as the proxy: its [`Caddyfile`](deploy/compose/Caddyfile) does all of it but the point about `Expect: 100-continue`, and says where.
 
 ### Behind a layer-4 balancer
 

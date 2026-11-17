@@ -298,6 +298,8 @@ test('the about page speaks of the log of the service itself, and of the one a p
       paragraphs[id].startsWith('This service keeps a log line for requests, for connections that it turns away or cuts off, and for each secret that is created, opened or destroyed: '),
       id,
     );
+    // The lines about a secret also hold how long it may live and how often it opens.
+    assert.ok(paragraphs[id].includes(', sizes and durations, the lifetime and the number of views of a secret, '), id);
     assert.ok(paragraphs[id].includes(' Its logs never contain secrets, links, keys or file names. '), id);
     assert.ok(paragraphs[id].endsWith(` ${PROXY}`), `${id}: its last sentence is about the log that the service cannot see`);
     assert.doesNotMatch(paragraphs[id], /[Tt]his instance|\. Logs never|\. It is set up/, `${id}: nothing is claimed for the instance as a whole`);
