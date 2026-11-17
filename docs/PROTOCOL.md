@@ -14,7 +14,7 @@ Version 1 has three parts. Each has its own version marker, so one part can chan
 | Blob, with the frame inside it (sections [4](#4-the-blob) to [7](#7-file-names)) | The first byte is `0x01`. | Do not decrypt or interpret it. `crypto.mjs` gives this a code of its own, `bad_version`, so that the user can be told that the secret is in a format this client cannot read, and not that it is damaged. The server of this version does not store such a blob. |
 | HTTP API ([section 8](#8-the-http-api)) | Every path starts with `/api/v1`. | The server answers unknown paths under `/api/` with `404 not_found`. |
 
-How the server stores items, what it logs and how it is deployed is not part of the protocol. It belongs in `docs/OPERATIONS.md`, which is not written yet. What the design protects, and what it does not, is in [SECURITY.md](../SECURITY.md).
+How the server stores items, what it logs and how it is deployed is not part of the protocol. It is in [OPERATIONS.md](OPERATIONS.md). What the design protects, and what it does not, is in [SECURITY.md](../SECURITY.md).
 
 ## 2. Overview
 

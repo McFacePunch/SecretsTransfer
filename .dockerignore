@@ -11,4 +11,7 @@ examples
 **/*.key
 .env
 .env.*
+# A filled-in copy of deploy/systemd/config.env.example holds the store's
+# password, wherever it was put.
+**/config.env
 *.md

@@ -6,9 +6,13 @@
 # - No "header": the app sends every security header itself (CSP, HSTS and the
 #   rest), on errors too. Caddy passes them through and adds none of them.
 # - No "log": no access log is written. To get one, add "log" to the site
-#   block; links never appear in it, because ids travel only in request bodies.
-#   Caddy's own error log (for example when the app is down) does name the
-#   client address of the failed request, whatever ST_LOG_CLIENT_IP says.
+#   block. It records the path, the query and the headers of every request,
+#   with the client address. The id and the key of a link are among them only
+#   if some program has mangled the link, so that what stood after the "#"
+#   arrives as a part of the path (an encoded "#", for one): ids travel only
+#   in request bodies, and browsers do not send what follows a "#". Caddy's
+#   own error log (for example when the app is down) records the same of
+#   each failed request, whatever ST_LOG_CLIENT_IP says.
 #
 # Client address: Caddy sets X-Forwarded-For itself. No "trusted_proxies" are
 # configured here, so it discards any X-Forwarded-For (and X-Forwarded-Proto,
@@ -45,6 +49,21 @@
 			# Uploads are not buffered here and the app enforces their deadlines.
 			write 30m
 		}
+		# What the app answers before the body of a request has arrived (a
+		# refusal from the head of the request, or "timeout" for an upload
+		# that has stalled) is passed on at once over HTTP/2. Over HTTP/1.1
+		# Caddy may hold it back until it has read the body that the client
+		# sends, unless the client said "Connection: close". A client that
+		# sends nothing for a minute is cut off (read_body_idle, a default of
+		# Caddy), with that answer or without it.
+		# One answer of the app may be replaced by a 502 of Caddy's own
+		# over HTTP/1.1: the 413 for an upload that is larger than the app
+		# allows and is sent all the same. The app refuses it from the head
+		# and closes the connection with the body unread.
+		# "enable_full_duplex" would pass such an answer on at once over
+		# HTTP/1.1 as well, and is left out on purpose: with it Caddy no
+		# longer cuts off a client that then sends nothing, and the
+		# connection stays for as long as that client keeps it.
 	}
 }
 

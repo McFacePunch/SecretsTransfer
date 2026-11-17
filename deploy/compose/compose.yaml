@@ -44,6 +44,10 @@
 #   cannot reach the internet or the host, and the host cannot reach them
 #   either. To look at Valkey:
 #   docker compose exec valkey valkey-cli --user st-app info memory
+# - Caddy is on an ordinary Docker network. Besides the internet it reaches
+#   every service of this host that listens on all addresses (a database, a
+#   Docker API on TCP) and the networks that the host is on. Bind such
+#   services to 127.0.0.1, or firewall them against Docker's bridges.
 # - The app trusts exactly one proxy address, Caddy's fixed one on the "edge"
 #   network. If that subnet is taken on your host, change it in the four
 #   places marked "edge address".
@@ -59,7 +63,10 @@
 # - Sizing: if you raise ST_MAX_SECRET_BYTES, ST_MAX_INFLIGHT_BYTES or
 #   ST_MAX_CONNECTIONS, raise the memory limits below as their comments say.
 # - A wrong setting makes the app exit with code 2 and Docker restart it in a
-#   loop: "docker compose logs app" names the setting.
+#   loop: "docker compose logs app" names the setting. A name that is no
+#   setting (a typing error) is the exception: the log does not repeat it and
+#   says only "unknown setting", and "docker compose run --rm app check"
+#   prints the name.
 # - "restart: always" brings the stack back after a reboot and after a crash
 #   of the Docker daemon. It also brings back containers that were stopped
 #   with "docker compose stop" the next time the daemon starts: use "docker
@@ -67,6 +74,14 @@
 # - Monitoring: GET /healthz (alive) and /readyz (503 while Valkey is down)
 #   through Caddy. The app container has no health check because its image has
 #   no shell or HTTP client to run one with.
+# - Metrics: the stack has no way in for a scraper. The app serves GET
+#   /metrics only on a listener of its own (ST_METRICS_LISTEN), and it is on
+#   two internal networks that the host is kept off. With
+#   ST_METRICS_LISTEN=0.0.0.0:9090 in secrets/app.env that listener is there,
+#   and only Caddy and Valkey can reach it. Run your scraper as one more
+#   service, on a further internal network that it shares with the app
+#   alone. Never publish that port and never route /metrics through Caddy:
+#   the listener has no login.
 # - "docker compose config" and "docker inspect" print the Valkey password,
 #   because it reaches the containers as environment. Remove it before you
 #   share their output.
@@ -77,6 +92,12 @@
 
 name: secrets-transfer
 
+# Docker keeps five files of 10 MB at the most of each service's log and
+# removes the oldest. The app writes up to 100 lines a second about requests
+# (its budget): a client that keeps that in use fills the five files in about
+# 25 minutes, and the lines about secrets that were older are gone with the
+# rest. Ship the logs elsewhere, or raise max-file, to keep more
+# (docs/OPERATIONS.md, section 8).
 x-logging: &logging
   driver: json-file
   options:
@@ -195,9 +216,12 @@ services:
     security_opt:
       - no-new-privileges
     # maxmemory (256 MiB in valkey.conf) is only the stored data. On top come
-    # client buffers for transfers in flight (up to ST_MAX_INFLIGHT_BYTES,
-    # 128 MiB), the Lua copy of a secret being read (about 3 x
-    # ST_MAX_SECRET_BYTES) and the server itself: 512 MiB with the defaults.
+    # the copies of the one item that is being stored or read (the app sends
+    # one command at a time, so ST_MAX_INFLIGHT_BYTES does not come into it;
+    # measured, twice the size of the item) and the server itself (about
+    # 11 MiB). maxmemory plus 3 x ST_MAX_SECRET_BYTES leaves a margin
+    # (docs/OPERATIONS.md, section 6): 512 MiB is well above that with the
+    # defaults.
     # If this limit is hit, Valkey is killed and every pending secret is lost.
     # No swap and no core dump, so stored secrets never reach a disk.
     mem_limit: 512m

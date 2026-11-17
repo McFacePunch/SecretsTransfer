@@ -33,7 +33,10 @@ jobs:
           persist-credentials: false
       # Installs the toolchain named in rust-toolchain.toml and caches builds.
       # It also sets CARGO_BUILD_WARNINGS=deny: in every job that uses it, a
-      # compiler or Cargo warning (an unused dependency, say) fails the build.
+      # warning of the compiler in this crate (an unused import, say) fails
+      # cargo test and cargo build as well, where a build without that
+      # variable only prints it. A warning of Cargo itself, such as a key in
+      # Cargo.toml that it does not know, fails nothing.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

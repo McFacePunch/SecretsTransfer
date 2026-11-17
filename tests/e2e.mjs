@@ -950,13 +950,20 @@ const announced = (bytes) => () => (bytes <= LARGEST_SECOND_TRY ? blobOf(bytes) 
  * the body that `whole()` gives (the headers stay as they are), and what that was answered
  * goes into the message of the failure.
  *
+ * Against E2E_ORIGIN the head says "Connection: close". A proxy may stand in between there,
+ * and one that speaks HTTP/1.1 to its clients may hold an answer back until the body has come
+ * that the head announced, unless the client has said that it will not use the connection
+ * again (Caddy does: deploy/compose/Caddyfile). The answer then still shows what it is to
+ * show: the server gave it from the head, and no body was ever sent.
+ *
  * @param {() => Uint8Array | string | null} whole the body that the head announces, made only
  *   if it is needed; null where it is too large to be sent just to say what became of it
  */
 async function refusedFromItsHead(target, request, status, code, whole) {
   let answer;
   try {
-    answer = await ask(target, { timeout: HEAD_PATIENCE, ...request });
+    const head = target.own ? request : { ...request, headers: [...(request.headers ?? []), ['Connection', 'close']] };
+    answer = await ask(target, { timeout: HEAD_PATIENCE, ...head });
   } catch (error) {
     if (!(error instanceof TimedOut)) throw error;
     let outcome = 'the body it announces is too large to send it a second time';

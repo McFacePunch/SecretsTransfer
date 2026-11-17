@@ -4,7 +4,11 @@
 #
 #   sh deploy/compose/init.sh
 #
-# It is safe to run again: files that exist are never overwritten.
+# It is safe to run again: files that exist are never overwritten. Where the
+# modes of the three files below or of their directory are no longer what this
+# script gave them (after a copy that was made without modes, or a restore),
+# it sets them again and says so: the password may have been readable for
+# other users of the host meanwhile.
 #
 # First it makes Caddyfile and valkey.conf readable for everyone. They hold no
 # secrets, and Caddy and Valkey read them inside their containers as users
@@ -56,6 +60,19 @@ fail() {
 	exit 1
 }
 
+# keep_mode <mode in digits> <the same as ls prints it> <file>
+# Gives the file that mode, unless it has it: in what ls prints, the nine
+# characters after the first are the mode.
+keep_mode() {
+	case $(ls -dLl "$3") in
+	?"$2"*) ;;
+	*)
+		chmod "$1" "$3" || fail "could not set the mode of $3."
+		repaired=yes
+		;;
+	esac
+}
+
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 dir=$here/secrets
 app_env=$dir/app.env
@@ -84,7 +101,19 @@ for file in "$app_env" "$valkey_env" "$acl"; do
 	fi
 done
 if [ "$found" -eq 3 ]; then
+	# What the files hold is never changed. Their modes are put back where
+	# they are not what this script gave them: with the directory and a .env
+	# file open, every user of the host can read the password. Only a file
+	# that needs it is changed.
+	repaired=no
+	keep_mode 700 rwx------ "$dir"
+	keep_mode 600 rw------- "$app_env"
+	keep_mode 600 rw------- "$valkey_env"
+	keep_mode 644 rw-r--r-- "$acl"
 	echo "init.sh: the credentials in $dir exist and were not changed."
+	if [ "$repaired" = yes ]; then
+		echo "init.sh: their modes were not as this script sets them, and were set again. If other users of this host could read app.env or valkey.env meanwhile, rotate the password: the top of this script says how."
+	fi
 	exit 0
 fi
 if [ "$found" -ne 0 ]; then
