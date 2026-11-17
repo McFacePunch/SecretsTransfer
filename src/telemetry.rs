@@ -945,7 +945,9 @@ pub fn tls_reload_failed(reason: TlsFailure) {
     emit!(ERROR, "tls_reload_failed", reason = reason.label());
 }
 
-/// `accept` failed. Call once per episode, not once per failure.
+/// `accept` failed for want of a resource. The accept loop writes this once
+/// a minute for each listener at the most (`ACCEPT_ERROR_EVERY` in
+/// `server.rs`), not once per failure.
 pub fn accept_error() {
     emit!(ERROR, "accept_error");
 }

@@ -268,8 +268,9 @@ impl Service {
     }
 
     /// The same, in a process that may have `limit` file descriptors open.
-    fn start_with_descriptors(limit: u32) -> Self {
-        let environment = [("ST_LISTEN", "127.0.0.1:0")];
+    fn start_with_descriptors(limit: u32, environment: &[(&str, &str)]) -> Self {
+        let mut environment = environment.to_vec();
+        environment.push(("ST_LISTEN", "127.0.0.1:0"));
         Self::started(command_with_descriptors(limit, &environment))
     }
 
@@ -1461,26 +1462,112 @@ fn the_service_stores_as_much_as_its_quota_holds() {
     assert_eq!(log[log.len() - 1]["items_dropped"], 1);
 }
 
+/// What a read of `stream` finds at this moment, without waiting for more:
+/// a byte, the end of the connection, or an error, which is `WouldBlock`
+/// when there is nothing to read yet.
+fn look(mut stream: &TcpStream) -> Result<usize, io::ErrorKind> {
+    stream.set_nonblocking(true).unwrap();
+    let found = stream.read(&mut [0]).map_err(|error| error.kind());
+    stream.set_nonblocking(false).unwrap();
+    found
+}
+
+/// How much processor time the process `pid` has used so far, in the
+/// hundredths of a second in which Linux counts it. No other system is
+/// asked: there this is `None`.
+fn processor_time(pid: u32) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // The name of the program stands in brackets and may hold anything, so
+    // the fields are counted from the bracket that closes it: the time in
+    // user mode and the time in the kernel are the twelfth and the
+    // thirteenth after it.
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let times: Vec<u64> = fields
+        .split_whitespace()
+        .skip(11)
+        .take(2)
+        .map(|time| time.parse().unwrap())
+        .collect();
+    assert_eq!(times.len(), 2, "{stat}");
+    Some(times.iter().sum())
+}
+
 /// A process that is out of file descriptors cannot accept. It must not spin
 /// on the connection that it cannot take, and not write a line for every
-/// attempt: it waits, says so once, and serves again as soon as it can.
+/// attempt, nor for every time that it runs out: it waits, says so once in
+/// a minute, and serves again as soon as it can.
 #[test]
 fn a_service_out_of_file_descriptors_says_so_once_and_recovers() {
     // The process may have 32 descriptors open. It needs about ten for
     // itself, so it is out of them well before it has taken 32 connections.
     const DESCRIPTORS: u32 = 32;
-    let mut service = Service::start_with_descriptors(DESCRIPTORS);
+    let mut service = Service::start_with_descriptors(DESCRIPTORS, &[]);
+    let pid = service.child.id();
+    let began = Instant::now();
 
-    for _ in 0..2 {
-        let held: Vec<TcpStream> = (0..DESCRIPTORS).map(|_| connect(service.address)).collect();
-        service.wait_for("accept_error");
+    for shortage in 1..=2 {
+        let since = Instant::now();
+        // Connections are taken in the order in which they were made, and
+        // the process cannot have all of these at once. So the one that was
+        // made last is not taken for as long as the others are held, and
+        // the request that it carries is not answered. (The others say
+        // nothing, and the server keeps such a connection for ten seconds:
+        // far longer than any of this takes.)
+        let mut held: Vec<TcpStream> = (0..DESCRIPTORS).map(|_| connect(service.address)).collect();
+        let mut last = held.pop().unwrap();
+        last.write_all(b"GET /healthz HTTP/1.1\r\nHost: test\r\n\r\n")
+            .unwrap();
+        // The first time, the service says that it cannot accept. The
+        // second time is within a minute of that line, so it says nothing,
+        // and there is nothing to wait for but the shortage itself.
+        if shortage == 1 {
+            service.wait_for("accept_error");
+        }
         // The loop asks again every tenth of a second for as long as this
         // lasts, and here it lasts for a few of those attempts.
+        let used_before = processor_time(pid);
         thread::sleep(Duration::from_millis(350));
+
+        // That the loop waits before it asks again is seen by what the
+        // system does with a connection that cannot be taken. Linux leaves
+        // it in the queue. A loop that did not wait would ask for it again
+        // and again and do nothing else: it would have used a processor for
+        // 35 hundredths of a second by now, and the loop that waits has
+        // used next to nothing.
+        if let Some((before, now)) = used_before.zip(processor_time(pid)) {
+            let used = now - before;
+            assert!(used < 10, "{used} hundredths of a second: the loop spins");
+        }
+        // macOS closes it, one connection at every attempt and the oldest
+        // first. A read finds the end of such a connection, and on one that
+        // is open it finds nothing yet. A loop that waits has let a tenth
+        // of a second pass between every two that are closed by now, and a
+        // loop that did not wait would have had all that it could not take
+        // closed at once.
+        let nothing_yet = Err(io::ErrorKind::WouldBlock);
+        let closed = held
+            .iter()
+            .filter(|stream| look(stream) != nothing_yet)
+            .count();
+        let waits = u32::try_from(closed.saturating_sub(1)).unwrap();
+        let took = since.elapsed();
+        assert!(
+            took >= Duration::from_millis(100) * waits,
+            "{closed} connections were closed within {took:?}"
+        );
+        // No byte has come back in that time: the request that waits has
+        // not been answered, whether its connection is among the closed or
+        // not.
+        let answered = matches!(look(&last), Ok(1..));
+        assert!(!answered, "served without a descriptor to serve it with");
+
         // The clients say that they are done, and each waits until the
         // server has closed its side: first those that were taken, and then
         // those that could only be taken once there was a descriptor for
-        // them. After the last one the process has every descriptor back.
+        // them.
         for stream in &held {
             // An error here is a connection that the server has closed.
             let _ = stream.shutdown(Shutdown::Write);
@@ -1490,16 +1577,92 @@ fn a_service_out_of_file_descriptors_says_so_once_and_recovers() {
             stream.read_to_end(&mut sent).unwrap();
             assert_eq!(sent, b"");
         }
+        // The request that waited is answered now, unless macOS closed its
+        // connection before the shortage was over.
+        let mut answer = Vec::new();
+        // An error is a connection that the system has reset.
+        let _ = last.read_to_end(&mut answer);
+        assert!(
+            answer.is_empty() || answer.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{answer:?}"
+        );
         // The shortage is over, and the next connection is served.
         let health = service.get("/healthz");
         assert_eq!((health.status, &health.body[..]), (200, &b"ok\n"[..]));
     }
+    // All of this was within a minute of the line. The test takes about a
+    // second: should it ever take a minute, a second line would be right,
+    // and nothing would have been learnt here.
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "too slow to tell"
+    );
 
     service.signal("TERM");
     let (code, log, stderr) = service.ended();
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    // One line for each of the two times it happened, whatever the number
-    // of attempts that failed, and nothing else in between.
+    // One line for the two times that it happened, whatever the number of
+    // attempts that failed and of connections that were taken in between,
+    // and nothing else.
+    assert_eq!(
+        events(&log),
+        [
+            "startup",
+            "store_warning",
+            "accept_error",
+            "shutdown_started",
+            "shutdown_complete"
+        ]
+    );
+    assert_eq!(log[2]["level"], "ERROR");
+}
+
+/// The file descriptors are those of the process. When they are used up,
+/// none of its listeners can accept: not the one whose connections took
+/// them, and not the others. Each of them says so itself, in a line of its
+/// own, also when another has said so within the same minute: the minute in
+/// which a listener says nothing more is that listener's alone.
+#[test]
+fn every_listener_of_a_service_out_of_file_descriptors_says_so_itself() {
+    // As in the test above. With three listeners the process needs about a
+    // dozen of its descriptors for itself.
+    const DESCRIPTORS: u32 = 32;
+    // This test and the one above hold more than sixty connections between
+    // them when they run at the same moment, so this one takes a turn with
+    // the tests that open as many.
+    let _turn = many_connections();
+    let mut service = Service::start_with_descriptors(DESCRIPTORS, &BOTH_LISTENERS);
+    let redirect = address_in(&service.log[0], "redirect_listen");
+    let metrics = address_in(&service.log[0], "metrics_listen");
+    let began = Instant::now();
+
+    // The listener of the application takes connections until the process
+    // has no descriptor left, and says that it cannot take the next one.
+    // The connections say nothing, and the server keeps such a connection
+    // for ten seconds, which is far longer than any of this takes: so the
+    // process stays without a descriptor from here on.
+    let held: Vec<TcpStream> = (0..DESCRIPTORS).map(|_| connect(service.address)).collect();
+    service.wait_for("accept_error");
+    // Then the two other listeners get a connection, one after the other.
+    // Neither can take it, and each says so: the line that was written a
+    // moment ago was another listener's, and does not count for this one.
+    let mut waiting = Vec::new();
+    for address in [redirect, metrics] {
+        waiting.push(connect(address));
+        service.wait_for("accept_error");
+    }
+    // All of this was within a minute of the first line, and in a minute no
+    // listener writes a second one: the three lines are one from each.
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "too slow to tell"
+    );
+
+    drop((held, waiting));
+    service.signal("TERM");
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    // A line from each of the three listeners, and nothing else.
     assert_eq!(
         events(&log),
         [
@@ -1507,11 +1670,11 @@ fn a_service_out_of_file_descriptors_says_so_once_and_recovers() {
             "store_warning",
             "accept_error",
             "accept_error",
+            "accept_error",
             "shutdown_started",
             "shutdown_complete"
         ]
     );
-    assert_eq!(log[2]["level"], "ERROR");
 }
 
 // ---------------------------------------------------------------------------

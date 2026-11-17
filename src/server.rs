@@ -51,6 +51,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
+    time::Instant,
 };
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service as _;
@@ -77,6 +78,19 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the loop waits after `accept` has failed for want of a resource,
 /// before it asks again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long a listener says nothing more of an `accept` that fails for want
+/// of a resource, once it has logged one: it writes one `accept_error` line
+/// in this time at the most, whatever it accepts in between.
+///
+/// The line is held to a time, and not to a run of failures, because a
+/// process at its descriptor limit does not fail in one run. Every
+/// descriptor that a closing connection gives back goes to the next
+/// connection of the queue: that `accept` succeeds, and the one after it
+/// fails again. A line for every such turn would be ten lines a second for
+/// as long as the process stays at its limit. Once a minute is often enough
+/// to show that a shortage lasts, and fills no disk.
+const ACCEPT_ERROR_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a connection of those two listeners may take once its request
 /// head has arrived. Neither reads a request body, and what they answer is
@@ -202,20 +216,20 @@ fn is_about_one_connection(error: &io::Error) -> bool {
     )
 }
 
-/// Whether `accept` is failing at the moment. A run of failures is one
-/// episode: it is waited out, and it gets one log line, not one for every
-/// attempt. An episode ends with the next connection that is accepted.
-/// Every listener has its own.
+/// What a listener remembers of the times that `accept` failed for want of
+/// a resource: when it last said so. Every such failure is waited out. It
+/// is logged unless this listener logged one less than
+/// [`ACCEPT_ERROR_EVERY`] before it, so a shortage that lasts is said once
+/// a minute. A connection that is accepted in between changes nothing about
+/// that: the loop reports its failures here, and nothing else. Every
+/// listener has its own.
 #[derive(Debug, Default)]
 struct Accepting {
-    failing: bool,
+    /// When this listener last wrote an `accept_error` line.
+    logged: Option<Instant>,
 }
 
 impl Accepting {
-    fn succeeded(&mut self) {
-        self.failing = false;
-    }
-
     /// Deals with an `accept` that failed, and returns when the loop may ask
     /// again.
     async fn failed(&mut self, error: &io::Error) {
@@ -223,11 +237,15 @@ impl Accepting {
             return;
         }
         // Typically EMFILE or ENFILE: this process or the host is out of
-        // file descriptors. The connection stays in the queue, so asking
-        // again at once would spin, and logging every attempt would fill
-        // the disk at ten lines a second.
-        if !self.failing {
-            self.failing = true;
+        // file descriptors. Linux leaves the connection in the queue, so
+        // asking again at once would spin. macOS closes the connection that
+        // it had no descriptor for, so every attempt there ends one that
+        // was waiting. Either way the loop waits, and it does not log every
+        // attempt, which would fill the disk at ten lines a second.
+        let now = Instant::now();
+        let due = |logged| now.duration_since(logged) >= ACCEPT_ERROR_EVERY;
+        if self.logged.is_none_or(due) {
+            self.logged = Some(now);
             telemetry::accept_error();
         }
         tokio::time::sleep(ACCEPT_BACKOFF).await;
@@ -430,10 +448,7 @@ async fn accept(
             biased;
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
-                Ok(connection) => {
-                    accepting.succeeded();
-                    connection
-                }
+                Ok(connection) => connection,
                 Err(error) => {
                     accepting.failed(&error).await;
                     continue;
@@ -855,73 +870,213 @@ mod tests {
         }
     }
 
-    /// What the loop does about each failed `accept`: a run of failures is
-    /// waited out, a tenth of a second at a time, and logged once.
-    #[tokio::test(start_paused = true)]
-    async fn a_run_of_accept_failures_is_waited_out_and_logged_once() {
-        // Every line that is logged on this thread, which is the thread of
-        // everything this test does.
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = telemetry::capture(move || writer.clone(), u32::MAX);
-        let _logging = tracing::subscriber::set_default(subscriber);
-        let started = Instant::now();
-        // How many `accept_error` lines there are, and how long the loop
-        // has been made to wait, in tenths of a second.
-        let so_far = || {
-            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    /// What one of the tests below has seen so far: the lines that were
+    /// logged, and the time that has passed on the paused clock.
+    struct Seen {
+        log: Log,
+        began: Instant,
+        _logging: tracing::subscriber::DefaultGuard,
+    }
+
+    impl Seen {
+        /// From here on every line that is logged on this thread is caught,
+        /// which is the thread of everything that such a test does.
+        fn begin() -> Self {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = telemetry::capture(move || writer.clone(), u32::MAX);
+            Self {
+                log,
+                began: Instant::now(),
+                _logging: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        /// How many `accept_error` lines there are, and how many
+        /// milliseconds have passed: those that the loop was made to wait,
+        /// and those that the test let pass besides.
+        fn so_far(&self) -> (usize, u128) {
+            let text = String::from_utf8(self.log.0.lock().unwrap().clone()).unwrap();
             for line in text.lines() {
                 assert!(line.contains(r#""event":"accept_error""#), "{line}");
                 assert!(line.contains(r#""level":"ERROR""#), "{line}");
             }
-            (text.lines().count(), started.elapsed().as_millis() / 100)
-        };
-        let out_of_descriptors = || io::Error::from_raw_os_error(24);
-        let peer_gave_up = [
-            io::ErrorKind::ConnectionAborted,
-            io::ErrorKind::ConnectionReset,
-            io::ErrorKind::ConnectionRefused,
-        ];
+            (text.lines().count(), self.began.elapsed().as_millis())
+        }
+    }
 
-        // The first failure of a run is logged and waited out. Every
-        // further one is waited out like the first, and says nothing.
+    /// EMFILE: this process has no descriptor for the connection.
+    fn out_of_descriptors() -> io::Error {
+        io::Error::from_raw_os_error(24)
+    }
+
+    /// Every failure of `accept` that is about one connection, one after
+    /// the other.
+    async fn peers_give_up(accepting: &mut Accepting) {
+        use io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+        for kind in [ConnectionAborted, ConnectionReset, ConnectionRefused] {
+            accepting.failed(&io::Error::from(kind)).await;
+        }
+    }
+
+    /// What the loop does about an `accept` that fails for want of a
+    /// resource: it waits a tenth of a second, every time, and it says so
+    /// once a minute.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_is_waited_out_every_time_and_logged_once_a_minute() {
+        let seen = Seen::begin();
         let mut accepting = Accepting::default();
-        accepting.failed(&out_of_descriptors()).await;
-        assert_eq!(so_far(), (1, 1));
-        assert_eq!(started.elapsed(), Duration::from_millis(100));
-        for errno in [24, 23, 24, 24] {
+
+        // The first failure is logged at once, and then waited out: its
+        // line is there when the wait has only begun.
+        {
+            let error = out_of_descriptors();
+            let mut failed = pin!(accepting.failed(&error));
+            std::future::poll_fn(|context| {
+                assert!(failed.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(seen.so_far(), (1, 0));
+            failed.await;
+        }
+        assert_eq!(seen.so_far(), (1, 100));
+
+        // Every further one is waited out like the first, and for a minute
+        // none is logged: here 599 of them without a pause, of the host
+        // (ENFILE) and of this process (EMFILE), the last one a tenth of a
+        // second before the minute is over.
+        for errno in [23, 24].into_iter().cycle().take(599) {
             accepting.failed(&io::Error::from_raw_os_error(errno)).await;
         }
-        assert_eq!(so_far(), (1, 5));
-        // A peer that gave up is neither waited for nor logged, and it does
-        // not end the run: the process is as short of descriptors as before.
-        for kind in peer_gave_up {
-            accepting.failed(&io::Error::from(kind)).await;
-        }
-        assert_eq!(so_far(), (1, 5));
-        accepting.failed(&out_of_descriptors()).await;
-        assert_eq!(so_far(), (1, 6));
+        assert_eq!(seen.so_far(), (1, 60_000));
 
-        // A connection that is accepted ends the run, and the next failure
-        // begins another one, with a line of its own.
-        accepting.succeeded();
+        // A shortage that lasts is said once a minute: sixty seconds after
+        // the line, the next failure is logged like the first.
         accepting.failed(&out_of_descriptors()).await;
-        accepting.failed(&out_of_descriptors()).await;
-        assert_eq!(so_far(), (2, 8));
-        accepting.succeeded();
-        accepting.succeeded();
-        accepting.failed(&out_of_descriptors()).await;
-        assert_eq!(so_far(), (3, 9));
+        assert_eq!(seen.so_far(), (2, 60_100));
 
-        // Peers that give up begin no run, however many of them there are.
+        // Connections that are accepted in between change nothing. The loop
+        // tells this state of a failed `accept` and of nothing else, so
+        // there is nothing to call here for a connection that it took: all
+        // that the state has of twenty seconds of them is that no failure
+        // came. (In `tests/cli.rs` the loop itself takes connections
+        // between two shortages.)
+        tokio::time::sleep(Duration::from_millis(19_900)).await;
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (2, 80_100));
+
+        // The minute is counted from the line, to the millisecond, and not
+        // from the failure that came last. One millisecond before it is
+        // over, a failure is not logged.
+        tokio::time::sleep(Duration::from_millis(39_899)).await;
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (2, 120_099));
+        // The next one is, a tenth of a second after that one.
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (3, 120_199));
+
+        // The minute begins with the line as it was written, and not at
+        // the moment that a line was due. Most of the time no `accept`
+        // fails, and here none does until the last line is two and a half
+        // minutes old: the next failure is logged, and the one after it is
+        // not. Counted from when a line was due, the silence would leave
+        // lines owing, and every failure would be logged until they were
+        // made up for: ten lines a second.
+        tokio::time::sleep(Duration::from_millis(149_900)).await;
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (4, 270_199));
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (4, 270_299));
+        // Nor are the minutes those of a clock that began with the first
+        // line. Half a minute after the late line the fifth of those is
+        // over, and a failure is not logged.
+        tokio::time::sleep(Duration::from_millis(30_000)).await;
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (4, 300_399));
+        // The late line has its minute like every other. A tenth of a
+        // second before that is over a failure is not logged, and the next
+        // one is, sixty seconds after the line.
+        tokio::time::sleep(Duration::from_millis(29_600)).await;
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (4, 330_099));
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (5, 330_199));
+    }
+
+    /// A failure that is about one connection says nothing about this
+    /// process. It is neither logged nor waited for, and the minute of the
+    /// line neither begins nor ends with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_gave_up_is_neither_logged_nor_waited_for_nor_counted() {
+        let seen = Seen::begin();
         let mut accepting = Accepting::default();
-        for kind in peer_gave_up {
-            accepting.failed(&io::Error::from(kind)).await;
-        }
-        assert_eq!(so_far(), (3, 9));
+
+        // Neither logged nor waited for, however many of them there are.
+        peers_give_up(&mut accepting).await;
+        assert_eq!(seen.so_far(), (0, 0));
+        // And no minute has begun with them: the first failure for want of
+        // a resource is logged.
         accepting.failed(&out_of_descriptors()).await;
-        assert_eq!(so_far(), (4, 10));
-        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(seen.so_far(), (1, 100));
+
+        // They do not end the minute: the process is as short of
+        // descriptors as before, and has said so.
+        peers_give_up(&mut accepting).await;
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (1, 200));
+
+        // Nor do they begin it anew. Those that come a tenth of a second
+        // before the minute is over do not keep the next failure from being
+        // logged, sixty seconds after the line.
+        tokio::time::sleep(Duration::from_millis(59_700)).await;
+        peers_give_up(&mut accepting).await;
+        assert_eq!(seen.so_far(), (1, 59_900));
+        // When the minute is over, the next line is for the next failure
+        // for want of a resource, and for no other. A peer that gives up
+        // then is passed over as before, and the line is still to come.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peers_give_up(&mut accepting).await;
+        assert_eq!(seen.so_far(), (1, 60_000));
+        accepting.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (2, 60_100));
+    }
+
+    /// Every listener says for itself that it cannot accept, and counts a
+    /// minute of its own from its own line: what one of these states has
+    /// logged is nothing to another. (That the loop of every listener has
+    /// such a state of its own is seen in `tests/cli.rs`, where the three
+    /// listeners of one process are out of descriptors together.)
+    #[tokio::test(start_paused = true)]
+    async fn every_listener_has_a_minute_of_its_own() {
+        let seen = Seen::begin();
+        let (mut one, mut other) = (Accepting::default(), Accepting::default());
+
+        one.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (1, 100));
+        // Half a minute later the other listener fails for the first time.
+        // That is its own first failure, and is logged.
+        tokio::time::sleep(Duration::from_millis(29_900)).await;
+        other.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (2, 30_100));
+        // From then on each has said so, and neither says it again.
+        one.failed(&out_of_descriptors()).await;
+        other.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (2, 30_300));
+
+        // A minute after the first line, the minute of the one listener is
+        // over, and that of the other is not.
+        tokio::time::sleep(Duration::from_millis(29_700)).await;
+        other.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (2, 60_100));
+        one.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (3, 60_200));
+        // And half a minute later it is the other way round.
+        tokio::time::sleep(Duration::from_millis(29_800)).await;
+        one.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (3, 90_100));
+        other.failed(&out_of_descriptors()).await;
+        assert_eq!(seen.so_far(), (4, 90_200));
     }
 
     // ----- one connection, over a pipe within this process -----
