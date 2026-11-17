@@ -1,0 +1,13 @@
+# Every build that Cargo starts in this checkout compiles the AWS-LC that
+# Cargo.lock pins by its checksum: the TLS library, and the random numbers
+# behind every id. Without this setting the build script of aws-lc-sys first
+# looks for an AWS-LC that is installed on the build host (OPENSSL_DIR, then
+# pkg-config) and links that one in its place, without a word.
+#
+# Two things this file cannot do. Cargo reads it from the directory that a
+# build is started in and from those above it, so a build that is started
+# outside the checkout (--manifest-path) does not see it. And a value that
+# is already in the environment wins over this one. The Containerfile copies
+# no file of this directory and sets the variable itself.
+[env]
+AWS_LC_SYS_USE_SYSTEM = "0"

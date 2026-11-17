@@ -190,10 +190,15 @@ export async function copyField(field, doneMessage, text = field.value) {
   }
 }
 
-/** Fills the footer's contact line when the operator configured one. */
+/**
+ * Fills the footer's contact line when the operator configured one. The server takes a contact
+ * of up to 200 characters, and what is shown is cut by characters as well. A string counts in
+ * units of which a character outside the basic plane has two: cut by those, such a contact
+ * would be shown shorter than it was set, and the cut could fall inside a character.
+ */
 export function showContact(config) {
   const line = byId('contact');
-  const contact = typeof config?.contact === 'string' ? config.contact.trim().slice(0, 200) : '';
+  const contact = typeof config?.contact === 'string' ? Array.from(config.contact.trim()).slice(0, 200).join('') : '';
   if (!line || contact === '') return;
   line.textContent = `Operator contact: ${contact}`;
   line.hidden = false;

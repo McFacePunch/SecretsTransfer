@@ -3,7 +3,7 @@
 // them only moves values between the form and those functions.
 
 import { createApi } from './api.mjs';
-import { CryptoError, makeLink, maxPlaintextBytes, sanitizeFileName, seal } from './crypto.mjs';
+import { CryptoError, makeLink, maxPlaintextBytes, sanitizeFileName, seal, utf8Length } from './crypto.mjs';
 import {
   byId,
   copyField,
@@ -70,7 +70,6 @@ export function readsFromForm(choice, countText, choices) {
  * @param {number} limit from maxPlaintextBytes()
  */
 export function contentProblem(content, limit) {
-  const utf8Length = (text) => new TextEncoder().encode(text).length;
   if (content.kind === 'text') {
     if (content.text.trim() === '') return 'Enter the text you want to share.';
     if (content.text.length > limit || utf8Length(content.text) > limit) {

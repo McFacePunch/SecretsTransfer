@@ -48,6 +48,11 @@
 #   3. sh init.sh, then add your lines to the new secrets/app.env
 #   4. docker compose up -d
 #
+# Save those lines outside the checkout, and keep no copy of the three files
+# or of the directory inside it. The repository ignores secrets/ and the
+# usual names of such copies (secrets.bak, app.env.saved), but no rule knows
+# every name, and a copy that is committed carries the password.
+#
 # The containers must be created anew: one that was only stopped and started
 # keeps the old password. Valkey restarts on the way, so the secrets that are
 # still waiting are discarded.
@@ -127,8 +132,10 @@ fi
 #   get pttl setrange del  called from inside that script, and Valkey checks
 #                          them against this list too; del also destroys a secret
 #   ping                   health monitor
-#   info                   startup check of maxmemory and maxmemory-policy
-#   config|get             startup warning about persistence settings (read-only)
+#   info                   check of maxmemory and maxmemory-policy, at startup
+#                          and while running; replicas; a restart of Valkey
+#   config|get             warning about persistence settings, at startup and
+#                          while running (read-only)
 #
 # This limits keys and commands, not memory. Whoever has this password and can
 # reach Valkey can make it use more memory than its container may have (one

@@ -1003,6 +1003,87 @@ fn a_listener_serves_no_more_connections_at_a_time_than_its_limit() {
     });
 }
 
+/// The cap for one client turns nobody away where a client's share is every
+/// place of the listener, which it is with eight places or fewer: a client
+/// that holds them all has no more than its share, and what it opens beyond
+/// them waits to be taken, as at the limit of any listener. Behind a proxy
+/// the same holds for the requests of one client: the one beyond the places
+/// is no request yet, and is not answered `busy`.
+#[test]
+fn where_a_clients_share_is_every_place_nobody_is_turned_away_at_the_cap() {
+    in_turn(async {
+        const PLACES: u64 = 8;
+        let (log, _logging) = Log::capture();
+        let idle = open_connections();
+        let before = turned_away();
+
+        // This host is a client that connects itself.
+        let instance = Instance::new(&[("ST_MAX_CONNECTIONS", "8")]);
+        let patient = Limits {
+            request_head: NEVER,
+            connection_total: NEVER,
+            ..instance.limits()
+        };
+        assert_eq!(patient.max_connections, 8);
+        let clients = Some(instance.clients());
+        let listening = listen(instance.router(), None, clients, patient).await;
+        let held = saying_nothing(listening.address, PLACES).await;
+        until("every place is taken", || {
+            open_connections() == idle + PLACES
+        })
+        .await;
+        // Three more of the same client, each with a whole request. A
+        // connection that is turned away at the cap is closed without an
+        // answer: these are left where they are, and answered once the
+        // places are free.
+        let mut waiting = saying_nothing(listening.address, 3).await;
+        for connection in &mut waiting {
+            connection.write_all(HEALTH_CHECK).await.unwrap();
+        }
+        assert_eq!(open_connections(), idle + PLACES);
+        drop(held);
+        for connection in &mut waiting {
+            assert_eq!(Wire::parse(&read_to_close(connection).await).status, 200);
+        }
+        listening.stop().await;
+
+        // This host is the proxy, and names one client in every request:
+        // uploads that are refused for their lifetime and then read away
+        // while their bodies do not come, one on every place.
+        let instance = Instance::new(&[
+            ("ST_MAX_CONNECTIONS", "8"),
+            ("ST_TRUSTED_PROXIES", "127.0.0.1"),
+        ]);
+        let clients = Some(instance.clients());
+        let listening = listen(instance.router(), None, clients, patient).await;
+        let named = "X-Forwarded-For: 192.0.2.1\r\n";
+        let mut held = saying_nothing(listening.address, PLACES).await;
+        for connection in &mut held {
+            let head = upload_head("?ttl=1", 1000, named);
+            connection.write_all(head.as_bytes()).await.unwrap();
+        }
+        until("every place is taken", || {
+            open_connections() == idle + PLACES
+        })
+        .await;
+        // One request more of that client waits for a place like any other
+        // connection, and is served when one of the eight has gone.
+        let asking = format!("GET /healthz HTTP/1.1\r\nHost: test\r\n{named}\r\n");
+        let mut ninth = TcpStream::connect(listening.address).await.unwrap();
+        ninth.write_all(asking.as_bytes()).await.unwrap();
+        assert_eq!(open_connections(), idle + PLACES);
+        drop(held.pop());
+        assert_eq!(Wire::parse(&read_to_close(&mut ninth).await).status, 200);
+        drop(held);
+        listening.stop().await;
+
+        // Nobody was turned away, on either listener, and no line says so.
+        assert_eq!(turned_away(), before);
+        assert_eq!(log.dropped(), []);
+        assert_eq!(open_connections(), idle);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The connections of one client
 // ---------------------------------------------------------------------------
@@ -1010,8 +1091,13 @@ fn a_listener_serves_no_more_connections_at_a_time_than_its_limit() {
 /// As many connections to `address` as one client may have, which say
 /// nothing.
 async fn connections(address: SocketAddr) -> Vec<TcpStream> {
+    saying_nothing(address, CAP).await
+}
+
+/// `count` connections to `address`, which say nothing.
+async fn saying_nothing(address: SocketAddr, count: u64) -> Vec<TcpStream> {
     let mut opened = Vec::new();
-    for _ in 0..CAP {
+    for _ in 0..count {
         opened.push(TcpStream::connect(address).await.unwrap());
     }
     opened
@@ -1418,8 +1504,10 @@ fn behind_a_balancer_that_names_nobody_no_client_is_held_to_64() {
 fn a_connection_that_held_a_place_for_nothing_is_logged_with_its_reason_and_its_peer() {
     in_turn(async {
         const A_MOMENT: Duration = Duration::from_millis(200);
+        /// What one client may hold of sixteen places: an eighth of them
+        /// would be two, and a client is never given fewer than eight.
+        const SHARE: u64 = 8;
         let (log, logging) = Log::capture();
-        // Sixteen places, of which one client may hold two.
         let instance = Instance::new(&[("ST_MAX_CONNECTIONS", "16")]);
         let identity = Identity::new();
         let idle = open_connections();
@@ -1443,22 +1531,19 @@ fn a_connection_that_held_a_place_for_nothing_is_logged_with_its_reason_and_its_
         let turned_away_before = turned_away();
         let listening = plain(patient).await;
         let address = listening.address;
-        let held = [
-            TcpStream::connect(address).await.unwrap(),
-            TcpStream::connect(address).await.unwrap(),
-        ];
-        until("the two of the client are taken", || {
-            open_connections() == idle + 2
+        let held = saying_nothing(address, SHARE).await;
+        until("the eight of the client are taken", || {
+            open_connections() == idle + SHARE
         })
         .await;
         // A connection that is taken and kept has no line.
         assert_eq!(log.text(), "");
-        let mut third = TcpStream::connect(address).await.unwrap();
-        assert_eq!(read_to_close(&mut third).await, b"");
+        let mut ninth = TcpStream::connect(address).await.unwrap();
+        assert_eq!(read_to_close(&mut ninth).await, b"");
         assert_eq!(turned_away(), turned_away_before + 1);
         assert_eq!(log.dropped(), [from_this_host("client_cap")]);
         drop(held);
-        until("the two are gone", || open_connections() == idle).await;
+        until("the eight are gone", || open_connections() == idle).await;
 
         // ----- counted and not written -----
         let (malformed, too_large, left) = (
@@ -1477,7 +1562,7 @@ fn a_connection_that_held_a_place_for_nothing_is_logged_with_its_reason_and_its_
         })
         .await;
         // A client that goes away in the middle of its head, and one that
-        // goes away without a word: the two that this client may have.
+        // goes away without a word.
         let mut halfway = TcpStream::connect(address).await.unwrap();
         halfway.write_all(b"GET /healthz HT").await.unwrap();
         drop(halfway);
@@ -1574,12 +1659,9 @@ fn a_connection_that_held_a_place_for_nothing_is_logged_with_its_reason_and_its_
         let unnamed =
             |limits: Limits| listen(private.router(), None, Some(private.clients()), limits);
         let listening = unnamed(patient).await;
-        let held = [
-            TcpStream::connect(listening.address).await.unwrap(),
-            TcpStream::connect(listening.address).await.unwrap(),
-        ];
-        let mut third = TcpStream::connect(listening.address).await.unwrap();
-        assert_eq!(read_to_close(&mut third).await, b"");
+        let held = saying_nothing(listening.address, SHARE).await;
+        let mut ninth = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut ninth).await, b"");
         assert_eq!(turned_away(), turned_away_before + 1);
         drop(held);
         listening.stop().await;
@@ -1607,12 +1689,9 @@ fn a_connection_that_held_a_place_for_nothing_is_logged_with_its_reason_and_its_
         let (log, _logging) = Log::capture_within(0);
         let turned_away_before = turned_away();
         let listening = plain(patient).await;
-        let held = [
-            TcpStream::connect(listening.address).await.unwrap(),
-            TcpStream::connect(listening.address).await.unwrap(),
-        ];
-        let mut third = TcpStream::connect(listening.address).await.unwrap();
-        assert_eq!(read_to_close(&mut third).await, b"");
+        let held = saying_nothing(listening.address, SHARE).await;
+        let mut ninth = TcpStream::connect(listening.address).await.unwrap();
+        assert_eq!(read_to_close(&mut ninth).await, b"");
         assert_eq!(turned_away(), turned_away_before + 1);
         drop(held);
         listening.stop().await;
@@ -2515,7 +2594,7 @@ fn over_tls_shutdown_finishes_the_request_in_progress_and_closes_the_rest() {
 /// The two listeners that an operator can add run on the same accept loop,
 /// in plain HTTP, each with limits of its own. What they answer on a socket
 /// is what their routers answer, and each serves its own small number of
-/// connections at a time, of which one client may hold an eighth.
+/// connections at a time, of which one client may hold eight.
 #[test]
 fn the_listeners_for_redirects_and_metrics_answer_on_sockets_within_their_own_limits() {
     in_turn(async {
@@ -2611,14 +2690,16 @@ fn the_listeners_for_redirects_and_metrics_answer_on_sockets_within_their_own_li
 
         // That was behind a balancer that names nobody, where no client can
         // be told from another. Where this host is one client, it may hold
-        // an eighth of each listener's places, and no more: 8 of the 64 and
-        // 2 of the 16. The connection after those is closed as soon as it is
-        // accepted, without a byte, is counted and is in the log, and the
-        // rest of the listener's places stay free for everybody else. Nothing
-        // here ends for want of a request.
+        // its share of each listener's places, and no more: 8 of the 64,
+        // which are an eighth, and 8 of the 16, because a client is never
+        // given fewer where a listener has as many. The connection after
+        // those is closed as soon as it is accepted, without a byte, is
+        // counted and is in the log, and the rest of the listener's places
+        // stay free for everybody else. Nothing here ends for want of a
+        // request.
         for (app, of_the_service, share) in [
             (listeners::redirect(ORIGIN), Limits::redirect(), 8),
-            (listeners::metrics(), Limits::metrics(), 2),
+            (listeners::metrics(), Limits::metrics(), 8),
         ] {
             let limits = Limits {
                 request_head: NEVER,

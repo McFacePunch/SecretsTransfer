@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import * as cryptoModule from '../../web/assets/crypto.mjs';
-import { CryptoError, maxPlaintextBytes, open, seal } from '../../web/assets/crypto.mjs';
+import { CryptoError, maxPlaintextBytes, open, seal, utf8Length } from '../../web/assets/crypto.mjs';
 import { b64url, buildFrame, hex, newKey, nodeOpen, nodeSeal, unb64url, unhex, utf8 } from './helpers.mjs';
 
 const vectors = JSON.parse(readFileSync(new URL('./vectors.json', import.meta.url), 'utf8'));
@@ -35,6 +35,7 @@ test('the module exports exactly its documented interface', () => {
     'parseLink',
     'sanitizeFileName',
     'seal',
+    'utf8Length',
   ]);
 });
 
@@ -481,5 +482,23 @@ test('maxPlaintextBytes() is the largest content that still fits the blob limit'
     assert.ok(fileFits.blob.length <= limit);
     const fileTooBig = await seal({ kind: 'file', name, data: new Uint8Array(most - name.length + 1) });
     assert.ok(fileTooBig.blob.length > limit);
+  }
+});
+
+test('utf8Length() is the number of bytes that a text takes in a frame', () => {
+  // One, two, three and four bytes for a character, and three for half of a pair, which is
+  // encoded as the replacement character.
+  for (const [text, bytes] of [
+    ['', 0],
+    ['hunter2', 7],
+    ['\u{E9}', 2],
+    ['\u{6587}', 3],
+    ['\u{1F510}', 4],
+    ['\u{D83D}', 3],
+    ['p\u{E4}ssw\u{F6}rd \u{2713} \u{79D8}\u{5BC6} \u{1F510}', 26],
+    ['a'.repeat(5000), 5000],
+  ]) {
+    assert.equal(utf8Length(text), bytes, JSON.stringify(text).slice(0, 40));
+    assert.equal(utf8Length(text), utf8(text).length);
   }
 });

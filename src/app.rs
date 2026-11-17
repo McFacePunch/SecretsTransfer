@@ -7,7 +7,7 @@
 
 use std::{
     any::Any,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{
@@ -75,9 +75,10 @@ pub struct AppState {
     /// this comment to the code.
     pub(crate) transfers: ClientCounters,
     pub(crate) inflight: Inflight,
-    /// Connections in progress, counted per client. One client may have an
-    /// eighth of the `ST_MAX_CONNECTIONS` that the listener of the
-    /// application serves at a time, which is 64 with the default settings
+    /// Connections in progress, counted per client. One client may have its
+    /// share of the `ST_MAX_CONNECTIONS` that the listener of the
+    /// application serves at a time: an eighth, which is 64 with the default
+    /// settings, and never fewer than 8 where the listener has as many
     /// (`limits::connections_per_client`).
     ///
     /// Two places count with this one instance, so that the number is the
@@ -219,10 +220,12 @@ impl AppState {
     ///
     /// A request from a peer that is no proxy takes nothing here: its
     /// connection was counted when it was accepted, and a client is never
-    /// counted twice. Nor does a request that names no client, or any
-    /// request under `ST_TRUSTED_PROXIES=none`: there is nobody to count it
-    /// for. Where the proxy's header cannot be read, the request is counted
-    /// for the proxy itself, as every other limit of that request is
+    /// counted twice. Nor does a request that a proxy passes on without an
+    /// `X-Forwarded-For`, or any request under `ST_TRUSTED_PROXIES=none`:
+    /// there is nobody to count it for. Where the proxy's header is there
+    /// and names no client, because it cannot be read or names only trusted
+    /// proxies, the request is counted for the address inside their list
+    /// that every other limit of that request falls on
     /// (`limits::resolve_client`).
     fn proxied_slot(&self, peer: IpAddr, client: &Resolved) -> Option<CounterGuard> {
         let counted = match self.config.trusted_proxies.peer_client(peer) {
@@ -617,18 +620,113 @@ async fn deadline(State(state): State<Arc<AppState>>, request: Request, next: Ne
 /// no such header and is not held back: the header protects a browser's
 /// user, and such a client has none. Reading is never refused, because a
 /// link to this site has to work from anywhere.
+///
+/// That header says nothing where a browser reaches this service over plain
+/// HTTP: the quick start on loopback, or an application port that can be
+/// reached beside its proxy. A page of another site can make its own name
+/// resolve to such an instance once the page is loaded (DNS rebinding). Its
+/// requests are then same-origin for the browser, which marks them
+/// `same-origin`, or does not mark them at all. Nothing here reads `Host`
+/// to tell, by design: links are built in the browser, and a balancer in
+/// front adds no header. But a browser also names, in `Origin`, the page
+/// that a request which changes state comes from, and such a page still has
+/// the name it was loaded under. So every `Origin` line has to pass
+/// [`may_change_state`] as well. A request without the header passes: a
+/// client that is no browser sends none.
+///
+/// The pages of this service pass wherever they work. Over plain HTTP a
+/// browser lets a page encrypt at a loopback address and under `localhost`
+/// only, and both pass. And what they send is their real origin: they ask
+/// through `fetch` in its default mode (`web/assets/api.mjs` sets none),
+/// in which a browser names the origin of the page whatever its referrer
+/// policy is.
+///
+/// What stays open to a page that has rebound its name is reading: `GET`,
+/// and with it the configuration, which is public.
 async fn cross_site_gate(request: Request, next: Next) -> Response {
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
-    let own_pages = request
-        .headers()
+    let headers = request.headers();
+    let own_pages = headers
         .get_all("sec-fetch-site")
         .iter()
         .all(|site| site == "same-origin" || site == "none");
-    if reads || own_pages {
+    let own_name = headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .all(|origin| may_change_state(origin.as_bytes()));
+    if reads || (own_pages && own_name) {
         next.run(request).await
     } else {
         ApiError::from(ErrorCode::Forbidden).into_response()
     }
+}
+
+/// Whether a request with this `Origin` may change state.
+///
+/// Refused is an origin over plain HTTP whose host is a DNS name: such a
+/// name is what a page of another site can make point here. An origin over
+/// HTTPS cannot be rebound past the certificate. A host that is an IP
+/// address has no name to rebind, and `localhost` and the names under it
+/// are the browser's own machine. Anything else that does not begin with
+/// `http://` is no page of this kind.
+///
+/// `null` is refused too, because a page can have its browser send that in
+/// the place of its origin. By the Fetch standard a request in a mode other
+/// than `cors` with the referrer policy `no-referrer` carries `Origin: null`
+/// also when it stays on the page's own origin, and Firefox sends it so. A
+/// rule that let it pass would hold nobody.
+fn may_change_state(origin: &[u8]) -> bool {
+    const PLAIN_HTTP: &[u8] = b"http://";
+    // The HTTP library hands a value over without the blanks around it.
+    // This rule does not rest on that: a value that it did not know for
+    // what it is would pass.
+    let origin = origin.trim_ascii();
+    if origin == b"null" {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.split_at_checked(PLAIN_HTTP.len()) else {
+        return true;
+    };
+    if !scheme.eq_ignore_ascii_case(PLAIN_HTTP) {
+        return true;
+    }
+    std::str::from_utf8(authority)
+        .is_ok_and(|authority| is_address(authority) || is_under_localhost(authority))
+}
+
+/// Whether `authority`, the `host` or `host:port` of an origin, gives the
+/// host as an address: IPv4 in dotted form, or IPv6 in brackets.
+fn is_address(authority: &str) -> bool {
+    let in_brackets = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    authority.parse::<Ipv4Addr>().is_ok()
+        || authority.parse::<SocketAddr>().is_ok()
+        || in_brackets.is_some_and(|address| address.parse::<Ipv6Addr>().is_ok())
+}
+
+/// Whether `authority` gives the host as `localhost` or as a name under it,
+/// in any mix of upper and lower case, with or without the one dot that may
+/// end a name.
+fn is_under_localhost(authority: &str) -> bool {
+    let (name, port) = match authority.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (authority, None),
+    };
+    // What follows the name is a port, and a port is a number in digits:
+    // the parser of the number alone would also take a sign.
+    let nothing_else_follows = port.is_none_or(|port| {
+        port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    });
+    // A name is letters, digits, hyphens, underscores and dots. What has
+    // anything else in it (a slash, a question mark, an at sign, a blank)
+    // gives no host by its last label, whatever that label is.
+    let nothing_else_within = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let last_label = name.rsplit('.').next().unwrap_or(name);
+    nothing_else_follows && nothing_else_within && last_label.eq_ignore_ascii_case("localhost")
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,11 +1197,11 @@ mod tests {
     ///
     /// How many that is follows the places of the application's listener,
     /// as it does for a client that connects itself: an eighth of
-    /// `ST_MAX_CONNECTIONS`, which is 64 with the default settings and 3
-    /// of 24.
+    /// `ST_MAX_CONNECTIONS`, which is 64 with the default settings and 9
+    /// of 72, and never fewer than 8, which it is of 16.
     #[tokio::test(start_paused = true)]
     async fn a_request_beyond_its_clients_connections_is_answered_at_once_and_logged() {
-        for (places, cap) in [("512", 64), ("24", 3)] {
+        for (places, cap) in [("512", 64), ("72", 9), ("16", 8)] {
             let mut settings = BEHIND_A_PROXY.to_vec();
             settings.push(("ST_MAX_CONNECTIONS", places));
             let router = app(&settings);
@@ -1485,6 +1583,14 @@ mod tests {
             ("10.0.0.1", Some("::ffff:192.0.2.44"), "192.0.2.44"),
             ("10.0.0.1", Some("192.0.2.44, CANARY"), "10.0.0.1"),
             ("10.0.0.1", None, "10.0.0.1"),
+            // A header of trusted proxies only: the leftmost of them.
+            ("10.0.0.1", Some("10.0.0.2"), "10.0.0.2"),
+            (
+                "10.0.0.1",
+                Some("10.1.2.3 , 10.0.0.3, 10.0.0.2"),
+                "10.1.2.3",
+            ),
+            ("10.0.0.1", Some("CANARY, 10.0.0.3, 10.0.0.2"), "10.0.0.3"),
             ("::ffff:10.0.0.1", Some("192.0.2.44"), "192.0.2.44"),
             ("198.51.100.1", Some("192.0.2.44"), "198.51.100.1"),
             ("::ffff:198.51.100.1", None, "198.51.100.1"),
@@ -1535,6 +1641,12 @@ mod tests {
                 .unwrap()
         };
         let health = |peer: &str| from(peer, "GET", "/healthz").body(Body::empty()).unwrap();
+        // A request whose header names nobody but trusted proxies.
+        let naming_proxies = |mut request: Request| {
+            let proxies = HeaderValue::from_static("10.0.0.3, 10.0.0.2");
+            request.headers_mut().insert("x-forwarded-for", proxies);
+            request
+        };
         let page = |peer: &str| from(peer, "GET", "/").body(Body::empty()).unwrap();
         let missing = |peer: &str| {
             from(peer, "GET", "/no-such-page")
@@ -1543,7 +1655,7 @@ mod tests {
         };
 
         // (the settings, the request from the proxy, whether it is reported)
-        let cases: [(Settings, Request, bool); 13] = [
+        let cases: [(Settings, Request, bool); 17] = [
             // A balancer's probes and the pages ask nothing about the client.
             (&settings, health(proxy), false),
             (&settings, page(proxy), false),
@@ -1560,6 +1672,17 @@ mod tests {
             (&settings, create(proxy, "?ttl=1", 64), false),
             (&settings, create(proxy, "", 20), false),
             (&settings, delete(proxy, "{}"), false),
+            // A header that names only trusted proxies names no client
+            // either. Its request is held to the limits of one of them, and
+            // is reported like the request without a header.
+            (&settings, naming_proxies(health(proxy)), false),
+            (&settings, naming_proxies(create(proxy, "", 64)), true),
+            (
+                &settings,
+                naming_proxies(reveal_of(proxy, NO_SUCH_ID)),
+                true,
+            ),
+            (&restricted, naming_proxies(config(proxy)), true),
             // A peer that is no proxy is the client, and that is known.
             (&settings, reveal_of("198.51.100.1", NO_SUCH_ID), false),
         ];

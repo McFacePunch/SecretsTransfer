@@ -37,11 +37,12 @@
 //! that the service drew, and every user of a test has a name of its own,
 //! so the server can be shared.
 //!
-//! Three tests are about what no real server does when a test would like it
-//! to: to be started anew between two pings of the service, and to carry a
-//! take out and never answer it. They bring a server of their own
-//! (`OwnServer`), which speaks as much of the protocol as the service
-//! asks for, and they need no variable.
+//! Six tests are about what no real server does when a test would like it
+//! to: to be started anew between two pings of the service, to keep the
+//! answer to a take back until the test lets it go, and to carry a take out
+//! and never answer it. They bring a server of their own (`OwnServer`),
+//! which speaks as much of the protocol as the service asks for, and they
+//! need no variable.
 
 mod hidden;
 
@@ -886,11 +887,11 @@ fn check_never_prints_a_credential() {
         let shown = format!("ST_REDIS_URL=redis://valkey.internal:6379 ({source})");
         assert!(lines.contains(&shown.as_str()), "{}", ended.stdout);
         assert_eq!(lines[23], "storage backend: redis");
-        // 424 MiB. The store is elsewhere, and what it takes here is its
-        // one connection: 40 MiB, four times the largest secret. Then of
+        // 454 MiB. The store is elsewhere, and what it takes here is its
+        // one connection: 70 MiB, seven times the largest secret. Then of
         // the 128 MiB in flight the upload half twice and the reveal half
         // once, and 384 KiB for each of the 512 connections.
-        assert_eq!(lines[24], "memory ceiling: 444596224 bytes");
+        assert_eq!(lines[24], "memory ceiling: 476053504 bytes");
         assert_holds_none(&ended.stdout, &[canary()]);
         assert!(!ended.stdout.contains("app-"), "{}", ended.stdout);
     }
@@ -905,6 +906,49 @@ fn check_never_prints_a_credential() {
         "ST_REDIS_URL: holds credentials in a config file that every local user can read; \
          make the file mode 600\n"
     );
+}
+
+/// The quota of the memory store has to hold one item of the largest size
+/// where the memory store is the store. Where a server is, nothing reads
+/// the quota: `check` passes, prints it as it was set, and works out the
+/// same ceiling as without it. A quota that is no number is a mistake with
+/// either store.
+#[test]
+fn check_holds_the_memory_quota_to_an_item_with_the_memory_store_only() {
+    let quota = ("ST_MEMORY_MAX_BYTES", "1048576");
+    let server = ("ST_REDIS_URL", "redis://127.0.0.1:0");
+
+    let ended = run(&["check"], &[quota]);
+    assert_eq!(ended.code, Some(2));
+    assert_eq!(ended.stdout, "");
+    assert_eq!(
+        ended.stderr,
+        "ST_MEMORY_MAX_BYTES: must hold at least one item of ST_MAX_SECRET_BYTES: an item is \
+         kept in pieces of 2016 bytes and takes 2024 bytes for each piece\n"
+    );
+
+    let ended = run(&["check"], &[quota, server]);
+    assert_eq!((ended.code, ended.stderr.as_str()), (Some(0), ""));
+    let lines = ended.stdout_lines();
+    assert_eq!(lines.len(), 25);
+    assert_eq!(lines[8], "ST_REDIS_URL=redis://127.0.0.1:0 (env)");
+    assert_eq!(lines[10], "ST_MEMORY_MAX_BYTES=1048576 (env)");
+    assert_eq!(lines[23], "storage backend: redis");
+    let without_the_quota = run(&["check"], &[server]);
+    assert_eq!(without_the_quota.code, Some(0));
+    assert_eq!(lines[24], without_the_quota.stdout_lines()[24]);
+
+    for store in [&[][..], &[server]] {
+        let mut settings = vec![("ST_MEMORY_MAX_BYTES", "1048576 bytes")];
+        settings.extend(store);
+        let ended = run(&["check"], &settings);
+        assert_eq!(ended.code, Some(2));
+        assert_eq!(ended.stdout, "");
+        assert_eq!(
+            ended.stderr,
+            "environment: ST_MEMORY_MAX_BYTES: must be a whole number\n"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2505,10 +2549,11 @@ fn a_request_that_outlasts_the_wait_at_shutdown_is_cut_and_is_on_record() {
 /// another has gone.
 ///
 /// All the connections of this test come from one host, and one client may
-/// hold no more than an eighth of a listener's connections. So the service
-/// is told here that it stands behind a balancer which names nobody: no
-/// client can then be told from another, and nobody is held to a share, on
-/// any of the three listeners.
+/// hold no more than its share of a listener's connections, which is eight
+/// of the 64 and eight of the 16. So the service is told here that it
+/// stands behind a balancer which names nobody: no client can then be told
+/// from another, and nobody is held to a share, on any of the three
+/// listeners.
 #[test]
 fn every_listener_serves_its_own_number_of_connections_at_a_time() {
     let _turn = many_connections();
@@ -2669,35 +2714,36 @@ fn served_once_there_is_a_place(address: SocketAddr, path: &str) -> u16 {
     }
 }
 
-/// One client may have an eighth of the connections that a listener serves
-/// at a time, at least 1 and at most 64, on each of the three listeners.
-/// One more is closed as soon as it is accepted, with nothing sent on it,
-/// is counted, and has a line in the log that says from where. The counts
-/// are exact here: this process has no other clients.
+/// One client may have its share of the connections that a listener serves
+/// at a time, on each of the three listeners: an eighth of them, at least 8
+/// and at most 64. One more is closed as soon as it is accepted, with
+/// nothing sent on it, is counted, and has a line in the log that says from
+/// where. The counts are exact here: this process has no other clients.
 ///
 /// The listener of the application has what `ST_MAX_CONNECTIONS` says: 512
-/// by default, of which a client has 64, and 64 and 16 here as well, of
-/// which a client has 8 and 2. With a cap of 64 whatever the listener has,
+/// by default, of which a client has 64, and 72 and 16 here as well, of
+/// which a client has 9 and 8. With a cap of 64 whatever the listener has,
 /// one address held every place of such a listener with connections that
-/// say nothing, and nobody was ever turned away. The two smaller listeners
-/// always have 64 and 16, of which a client has 8 and 2, and each of the
-/// three counts for itself: what a client has open on one is not held
-/// against it on another.
+/// say nothing, and nobody was ever turned away; and with an eighth of 16,
+/// which is 2, a browser lost files of a page that it loads over six
+/// connections at a time. The two smaller listeners always have 64 and 16,
+/// of which a client has 8 on either, and each of the three counts for
+/// itself: what a client has open on one is not held against it on another.
 ///
 /// Whose connections are counted is the same on all three: everybody's but
 /// those of the proxies that the service is told of. So a service that is
 /// told of proxies, of which this host is none, holds this host to its
 /// share on each listener like a service that is told of none.
 #[test]
-fn one_client_has_an_eighth_of_the_connections_of_each_listener_and_no_more() {
+fn one_client_has_its_share_of_the_connections_of_each_listener_and_no_more() {
     let _turn = many_connections();
     // What `ST_MAX_CONNECTIONS` says, what one client has of that, whether
     // the log may name an address (`ST_LOG_CLIENT_IP`), and the proxies
     // that the service is told of, if any (`ST_TRUSTED_PROXIES`).
     for (places, share, addresses, proxies) in [
         ("512", 64, "true", None),
-        ("64", 8, "true", Some("10.0.0.0/8")),
-        ("16", 2, "false", None),
+        ("72", 9, "true", Some("10.0.0.0/8")),
+        ("16", 8, "false", None),
     ] {
         let mut settings = BOTH_LISTENERS.to_vec();
         settings.push(("ST_MAX_CONNECTIONS", places));
@@ -2742,18 +2788,18 @@ fn one_client_has_an_eighth_of_the_connections_of_each_listener_and_no_more() {
         turned_away(&mut service);
 
         // ----- the listener for the metrics -----
-        // Two of its 16, and a third.
-        let mut first = connect(metrics);
-        let second = connect(metrics);
+        // Eight of its 16, and a ninth.
+        let mut on_metrics: Vec<TcpStream> = (0..8).map(|_| connect(metrics)).collect();
         closed_without_a_byte(connect(metrics));
         turned_away(&mut service);
         // This host cannot ask for the metrics on a new connection now. It
-        // asks on one of the two that it has. Five connections were turned
-        // away, and each was counted when its line was written.
-        first
+        // asks on one of the eight that it has. Five connections were
+        // turned away, and each was counted when its line was written.
+        let mut asking = on_metrics.pop().unwrap();
+        asking
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n")
             .unwrap();
-        let exposition = String::from_utf8(read_reply(&mut first).body).unwrap();
+        let exposition = String::from_utf8(read_reply(&mut asking).body).unwrap();
         assert_eq!(sample(&exposition, "connections_rejected_total"), 5);
 
         // ----- a connection that goes gives its place back -----
@@ -2766,7 +2812,7 @@ fn one_client_has_an_eighth_of_the_connections_of_each_listener_and_no_more() {
         let sent_on = served_once_there_is_a_place(redirect, "/s");
         assert_eq!(sent_on, 308, "{places}");
 
-        drop((held, on_redirect, second));
+        drop((held, on_redirect, on_metrics));
         service.signal("TERM");
         let (code, log, stderr) = service.ended();
         assert_eq!((code, stderr.as_str()), (Some(0), ""));
@@ -4404,6 +4450,63 @@ impl Drop for Rearranged {
 const APPLICATION: &str =
     "~st1:* resetchannels -@all +set +get +pttl +setrange +del +eval +ping +info +config|get";
 
+/// The ACL file of the reference stack, as `deploy/compose/init.sh` writes
+/// it, is two rules. The first switches the default user off and gives it
+/// nothing: no password, no key and no command. Whoever reaches the store
+/// without the application's login is that user, and can then do nothing.
+/// The second makes the application's user, with the rules that the tests
+/// of this file give their own users.
+///
+/// This is a rule about the text of the script. It starts no server: what
+/// a server does with a stranger once it has loaded the file is not shown
+/// here.
+#[test]
+fn the_acl_of_the_reference_stack_switches_the_default_user_off() {
+    let script = include_str!("../deploy/compose/init.sh");
+    // What the script sets a variable of that name to, wherever it does.
+    let assigned = |name: &str| -> Vec<&str> {
+        let assignment = format!("{name}=");
+        let lines = script.lines();
+        lines
+            .filter_map(|line| line.strip_prefix(assignment.as_str()))
+            .collect()
+    };
+    // Every line of the script, outside its comments, that names the
+    // variable of the ACL file: where the variable is set, where the three
+    // files are looked for, where a file that exists gets its mode back,
+    // where the file is written, and where it is given its mode. So the
+    // file is written in one place, by one `printf`, and no other line
+    // that names the variable adds to it. A line that reached the file
+    // under another name would not be seen here.
+    let naming: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| line.starts_with("acl=") || line.contains("$acl") || line.contains("${acl"))
+        .collect();
+    let [set, looked_for, mode_kept, written, mode_given] = naming[..] else {
+        panic!("the lines that name the ACL file: {naming:?}");
+    };
+    assert_eq!(set, "acl=$dir/users.acl");
+    assert_eq!(
+        looked_for,
+        r#"for file in "$app_env" "$valkey_env" "$acl"; do"#
+    );
+    assert_eq!(mode_kept, r#"keep_mode 644 rw-r--r-- "$acl""#);
+    assert_eq!(mode_given, r#"chmod 644 "$acl""#);
+    let (format, values) = written
+        .strip_prefix("printf '")
+        .and_then(|rest| rest.split_once("' "))
+        .expect("the ACL file is written by a printf with its format in single quotes");
+    let rules: Vec<&str> = format.split("\\n").collect();
+    assert_eq!(rules, ["user default off", "user %s on #%s %s", ""]);
+    // The second rule is about another user than the first, and gives that
+    // one the hash of a password and the rules of the application.
+    assert_eq!(values, r#""$user" "$hash" "$rules" >"$acl""#);
+    assert_eq!(assigned("user"), ["st-app"]);
+    assert_eq!(assigned("rules"), [format!("'{APPLICATION}'")]);
+}
+
 /// A user of one test's own on the tests' server, which is removed again
 /// when the test is over.
 struct User {
@@ -4647,11 +4750,11 @@ fn the_service_keeps_its_secrets_on_the_server_of_its_settings() {
     let startup = service.log[0].clone();
     assert_eq!(startup["store"], "redis");
     assert_eq!(startup["store_tls"], false);
-    // The store is elsewhere: four times the largest secret for the one
-    // connection to it, which is 256 KiB here. Then 2 copies and 1 of the
+    // The store is elsewhere: seven times the largest secret for the one
+    // connection to it, which is 448 KiB here. Then 2 copies and 1 of the
     // two halves of the 128 MiB in flight, and 384 KiB for each of the 512
     // connections.
-    assert_eq!(startup["memory_ceiling_bytes"], 402_915_328_u64);
+    assert_eq!(startup["memory_ceiling_bytes"], 403_111_936_u64);
     assert_eq!(service.store_warnings(), server.warnings());
     assert_eq!(service.get("/readyz").status, 200);
 

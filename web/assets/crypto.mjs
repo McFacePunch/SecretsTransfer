@@ -224,6 +224,23 @@ export function maxPlaintextBytes(maxBlobBytes) {
   return Math.min(Math.max(0, frameBytes - FRAME_HEADER), CONTENT_MAX_BYTES);
 }
 
+/**
+ * The length of a text in UTF-8, in bytes, for a text that is secret: the text of a secret, or
+ * the name of a file, which is encrypted with the file and is as secret as the file. Measuring
+ * makes an encoded copy of the text, and that copy is overwritten here before it is let go.
+ * The pages and the reference client measure through this function: none of them has an
+ * encoder of its own, whose copy would stay.
+ *
+ * @param {string} text
+ * @returns {number}
+ */
+export function utf8Length(text) {
+  const bytes = utf8.encode(text);
+  const { length } = bytes;
+  bytes.fill(0);
+  return length;
+}
+
 function buildFrame(item) {
   let kind;
   let name;
@@ -296,15 +313,6 @@ function capFileName(name) {
   const stem = Array.from(name.slice(0, name.length - extension.length)).slice(0, NAME_MAX_CHARS - Array.from(extension).length);
   while (stem.length > 1 && utf8Length(stem.join('') + extension) > NAME_MAX_BYTES) stem.pop();
   return trimName(stem.join('')) + extension;
-}
-
-// The length of a file name in UTF-8. The name is encrypted with the file and is as secret as
-// the file, so the encoded copy that this measuring makes is overwritten before it is let go.
-function utf8Length(text) {
-  const bytes = utf8.encode(text);
-  const { length } = bytes;
-  bytes.fill(0);
-  return length;
 }
 
 // True for a name Windows would open as a device: "nul", "NUL.txt", "con .tar.gz", "COM1".

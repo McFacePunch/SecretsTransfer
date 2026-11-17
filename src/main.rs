@@ -1627,19 +1627,19 @@ mod tests {
     /// open, which the accept loop counted, and the application is then
     /// handed a request that a proxy passes on for that client.
     ///
-    /// The number is an eighth of the places that the settings give the
-    /// listener: 5 of 40 here, where it would be 64 of the 512 of the
-    /// default settings. Both have to count to that number.
+    /// The number is a share of the places that the settings give the
+    /// listener: an eighth, which is 9 of 72 here, where it would be 64 of
+    /// the 512 of the default settings. Both have to count to that number.
     #[tokio::test]
     async fn the_accept_loop_and_the_application_count_a_clients_connections_together() {
         // The proxy is elsewhere. This host, which connects below, is a
         // client like any other.
         let (config, state) = instance(&[
             ("ST_TRUSTED_PROXIES", "10.0.0.0/8"),
-            ("ST_MAX_CONNECTIONS", "40"),
+            ("ST_MAX_CONNECTIONS", "72"),
         ]);
         let cap = connections_per_client(config.max_connections);
-        assert_eq!(cap, 5);
+        assert_eq!(cap, 9);
         let listening = Listeners::bind(&config).await.unwrap();
         let address = listening.main.local_addr().unwrap();
         let (ask, asked) = oneshot::channel::<()>();
@@ -1674,7 +1674,7 @@ mod tests {
                 held.push(TcpStream::connect(address).await.unwrap());
             }
             // One more is closed as soon as it is taken. Connections are
-            // taken in the order they arrive, so the five before it have
+            // taken in the order they arrive, so the nine before it have
             // been taken and counted by then.
             let mut one_more = TcpStream::connect(address).await.unwrap();
             let mut sent = Vec::new();

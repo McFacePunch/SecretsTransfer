@@ -34,7 +34,7 @@ use tokio::sync::oneshot;
 use crate::{
     app::{self, AppState, RequestContext},
     assets,
-    config::{Config, MIN_SECRET_BYTES, MIN_TTL_SECS},
+    config::{Config, MIN_SECRET_BYTES, MIN_TTL_SECS, TRANSFER_BUFFER_MIN_BYTES},
     limits::{CounterGuard, InflightPermit, RetryAfter, UploadReservation},
     store::StoreError,
     telemetry::{self, ErrorCode, Flow, Requester, StoreErrorKind, StoreOp},
@@ -215,13 +215,21 @@ async fn next_chunk(body: &mut Body, context: &RequestContext) -> Result<Option<
     Ok(None)
 }
 
-/// Reads a body of exactly `declared` bytes into one buffer of exactly that
-/// size.
+/// Reads a body of exactly `declared` bytes into one buffer of its own,
+/// which nobody else has a hold on.
 ///
-/// The store keeps the buffer it is given and charges its length. A piece as
-/// hyper hands it out is a slice of a much larger read buffer, and keeping
-/// one would hold all of that buffer for as long as the secret lives. Hence
-/// one copy, into an allocation that is as long as the blob.
+/// That is one copy of the body, and it is needed. A piece as hyper hands
+/// it out is a slice of a read buffer of the connection, and one that was
+/// passed on would hold all of that buffer until the store was done with
+/// it. No store keeps the buffer that it is given: the memory backend
+/// copies it into its chunks and the Redis backend into its command, and
+/// each lets go of it then.
+///
+/// The buffer has room for the declared length, and for
+/// [`TRANSFER_BUFFER_MIN_BYTES`] where that is more: the constant says why
+/// a short upload is not given a short buffer. What is written of it is the
+/// declared length, which the in-flight budget has counted for this upload
+/// and which the memory ceiling counts the buffer as.
 ///
 /// The declared length is not taken on trust: a body that ends early, goes
 /// on for longer or fails is refused.
@@ -236,7 +244,8 @@ async fn read_exactly(
     // problem and not the end of the process.
     usize::try_from(declared)
         .ok()
-        .and_then(|declared| buffer.try_reserve_exact(declared).ok())
+        .map(|declared| declared.max(TRANSFER_BUFFER_MIN_BYTES))
+        .and_then(|room| buffer.try_reserve_exact(room).ok())
         .ok_or(ErrorCode::Busy)?;
     let mut missing = declared;
     while let Some(chunk) = next_chunk(&mut body, context).await? {
@@ -248,8 +257,9 @@ async fn read_exactly(
     if missing != 0 {
         return Err(ErrorCode::BadRequest.into());
     }
-    // A boxed slice has no spare capacity, whatever the allocator gave.
-    Ok(Bytes::from(buffer.into_boxed_slice()))
+    // The buffer keeps the room that it was given. Cut down to a short
+    // blob, it would be moved into a small block of the allocator's.
+    Ok(Bytes::from(buffer))
 }
 
 /// Reads a body of at most [`MAX_ID_BODY_BYTES`], whatever length was
@@ -1381,46 +1391,58 @@ mod tests {
         }
     }
 
-    /// What a create hands to the store is one buffer of exactly the length
-    /// that the upload declared, and nobody else has a hold on any of it.
-    /// That length is what the in-flight budget has counted for the upload,
-    /// and what the memory ceiling counts its buffer as: a buffer with room
-    /// to spare would be more than either knows of. Nor is it a piece of
-    /// the request body. A piece is a slice of a read buffer of the
-    /// connection, and would keep all of that buffer for as long as the
-    /// store takes.
+    /// What a create hands to the store is one buffer that nobody else has
+    /// a hold on, with room for the length that the upload declared, and
+    /// for `TRANSFER_BUFFER_MIN_BYTES` where that is more. That room is
+    /// what keeps the buffer of a short upload out of the allocator's
+    /// groups of small blocks: a buffer that never had it, or that was cut
+    /// down to its blob afterwards, would lie in one. And a long upload has
+    /// no more room than its length, which is what the in-flight budget
+    /// has counted for it. Nor is the buffer a piece of the request body. A
+    /// piece is a slice of a read buffer of the connection, and would keep
+    /// all of that buffer for as long as the store takes.
     ///
     /// Only a store without a backend lets a test see that buffer. The
     /// real ones copy the blob out of it and let go of it.
     #[tokio::test]
-    async fn the_store_is_handed_one_buffer_of_exactly_the_declared_length() {
+    async fn the_store_is_handed_one_buffer_with_the_room_of_a_transfer() {
         let state = state(&[], Some(Failure::Error(StoreError::Full)));
         let app = router(Arc::clone(&state));
-        // Every piece of a body is a slice of this one buffer, as the
-        // pieces of a real body are slices of a read buffer. The test keeps
-        // its hold on it, so a piece that was handed on would be shared.
-        let sent = Bytes::from(blob(1000));
-        // In one piece, in two, and in many.
-        for piece_len in [1000, 999, 500, 7] {
-            let cuts = (0..sent.len()).step_by(piece_len);
-            let pieces = cuts.map(|from| sent.slice(from..sent.len().min(from + piece_len)));
-            let peer = SocketAddr::new(PEER.parse().unwrap(), 40_000);
-            let request = Request::builder()
-                .method("POST")
-                .uri("/api/v1/secrets")
-                .extension(ConnectInfo(peer))
-                .header("content-type", OCTET_STREAM)
-                .header("content-length", sent.len())
-                .body(Body::new(Pieces(pieces.collect())))
-                .unwrap();
-            send(&app, request).await.assert_error(507, "storage_full");
+        assert_eq!(TRANSFER_BUFFER_MIN_BYTES, 131_072);
+        // The shortest blob there is, one byte below the least room, the
+        // least room, and far more than that.
+        for declared in [29, 131_071, 131_072, 1_048_576] {
+            // Every piece of a body is a slice of this one buffer, as the
+            // pieces of a real body are slices of a read buffer. The test
+            // keeps its hold on it, so a piece that was handed on would be
+            // shared.
+            let sent = Bytes::from(blob(declared));
+            // In one piece, in two, and in many.
+            for piece_len in [declared, declared - 1, 4099, 7] {
+                let cuts = (0..sent.len()).step_by(piece_len);
+                let pieces = cuts.map(|from| sent.slice(from..sent.len().min(from + piece_len)));
+                let peer = SocketAddr::new(PEER.parse().unwrap(), 40_000);
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets")
+                    .extension(ConnectInfo(peer))
+                    .header("content-type", OCTET_STREAM)
+                    .header("content-length", sent.len())
+                    .body(Body::new(Pieces(pieces.collect())))
+                    .unwrap();
+                send(&app, request).await.assert_error(507, "storage_full");
 
-            let handed = state.store().buffer_of_the_last_put().unwrap();
-            assert!(handed == sent, "{piece_len}");
-            let buffer = handed
-                .try_into_mut()
-                .expect("the buffer of an upload is shared with nobody");
-            assert_eq!(buffer.capacity(), sent.len(), "{piece_len}");
+                let handed = state.store().buffer_of_the_last_put().unwrap();
+                assert!(handed == sent, "{declared} in pieces of {piece_len}");
+                let buffer = handed
+                    .try_into_mut()
+                    .expect("the buffer of an upload is shared with nobody");
+                assert_eq!(
+                    buffer.capacity(),
+                    declared.max(131_072),
+                    "{declared} in pieces of {piece_len}"
+                );
+            }
         }
     }
 

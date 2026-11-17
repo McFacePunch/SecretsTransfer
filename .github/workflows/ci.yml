@@ -186,6 +186,12 @@ jobs:
         run: |
           file dist/secrets-transfer
           file dist/secrets-transfer | grep -q 'static-pie linked'
+      # These two images are named by tag on purpose, unlike the images of
+      # the build (Containerfile) and of the reference stack (compose.yaml),
+      # which are pinned by digest. They are only where the binary is run:
+      # nothing of them gets into what is built, and the step is to show
+      # that the binary runs on Debian 13 and on Alpine 3 as they are on the
+      # day of the run. Dependabot does not see a name inside a script.
       - name: Run the binary in bare Debian and Alpine containers
         run: |
           for image in debian:13-slim alpine:3; do

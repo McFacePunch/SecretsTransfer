@@ -1802,7 +1802,10 @@ test('about: says what this instance records, from its configuration', async () 
   assert.ok(withIp.byId('records-with-ip').visible);
   assert.ok(!withIp.byId('records-without-ip').visible);
   // It speaks of the log of the service itself, and ends with the one that it cannot see.
-  assert.match(withIp.byId('records-with-ip').textContent, /^This service keeps a log line for requests .* which this page cannot describe\.$/);
+  assert.match(
+    withIp.byId('records-with-ip').textContent,
+    /^This service keeps a log line for requests, for connections that it turns away or cuts off, and for each secret .* which this page cannot describe\.$/,
+  );
   assert.ok(!withIp.byId('instance-loading').visible);
   assert.ok(!withIp.byId('instance-error').visible);
   assert.equal(withIp.byId('fact-size').textContent, '9.9 MB');
@@ -1819,7 +1822,10 @@ test('about: says what this instance records, from its configuration', async () 
   await until(() => withoutIp.byId('instance-facts').visible, 'the instance facts');
   assert.ok(withoutIp.byId('records-without-ip').visible);
   assert.ok(!withoutIp.byId('records-with-ip').visible);
-  assert.match(withoutIp.byId('records-without-ip').textContent, /^This service keeps a log line for requests .* The service itself is set up .* which this page cannot describe\.$/);
+  assert.match(
+    withoutIp.byId('records-without-ip').textContent,
+    /^This service keeps a log line for requests, for connections that it turns away or cuts off, and for each secret .* The service itself is set up .* which this page cannot describe\.$/,
+  );
   assert.equal(withoutIp.byId('fact-views').textContent, '5');
   assert.ok(!withoutIp.byId('fact-version-row').visible, 'a version that does not look like one is not shown');
   assert.ok(!withoutIp.byId('fact-assets-row').visible);
@@ -1839,17 +1845,30 @@ test('about: says so when the configuration cannot be loaded', async () => {
 test('a contact is shown cut to 200 characters, on each page that shows one', async () => {
   // The server refuses a contact of more than 200 characters when it starts. The pages do not
   // rely on that: they take the blanks off the ends of what they are given and cut it to 200.
-  const contact = `  ${'a'.repeat(199)}b${'c'.repeat(100)}  `;
+  // They count as the server does, in characters: one outside the basic plane is two units
+  // of a string and one character. 200 of those are shown whole, and of 201 the last is cut.
+  const key = '\u{1F511}';
+  assert.equal(key.length, 2);
+  const contacts = [
+    [`  ${'a'.repeat(199)}b${'c'.repeat(100)}  `, `${'a'.repeat(199)}b`],
+    [key.repeat(200), key.repeat(200)],
+    [key.repeat(201), key.repeat(200)],
+    // The cut falls between two characters, wherever the units of a string would put it.
+    [`a${key.repeat(200)}`, `a${key.repeat(199)}`],
+  ];
   const pages = [
     ['index.html', '/', 'web/assets/create.mjs'],
     ['generate.html', '/generate', 'web/assets/generate.mjs'],
     ['about.html', '/about', 'web/assets/ui.mjs'],
   ];
   for (const [file, path, script] of pages) {
-    const page = loadPage(file, { path, fetch: fakeServer({ contact }).fetch });
-    await freshImport(script);
-    await until(() => page.byId('contact').visible, `${file}: the contact line`);
-    assert.equal(page.byId('contact').textContent, `Operator contact: ${'a'.repeat(199)}b`, file);
+    for (const [contact, shown] of contacts) {
+      const page = loadPage(file, { path, fetch: fakeServer({ contact }).fetch });
+      await freshImport(script);
+      await until(() => page.byId('contact').visible, `${file}: the contact line`);
+      const what = `${file}: a contact of ${Array.from(contact.trim()).length} characters`;
+      assert.equal(page.byId('contact').textContent, `Operator contact: ${shown}`, what);
+    }
   }
 });
 

@@ -85,7 +85,7 @@ use tokio::{
 
 use super::{StoreError, Taken};
 use crate::{
-    config::RedisConfig,
+    config::{RedisConfig, TRANSFER_BUFFER_MIN_BYTES},
     telemetry::{self, StoreErrorKind, StoreOp, StoreWarning},
     tls::{self, Unread},
     types::{Consumed, ReadCount, Reads, SecretId, StoreKey},
@@ -798,15 +798,35 @@ fn found(reply: Value) -> Result<Found, StoreError> {
     };
     let millis = u64::try_from(millis).map_err(|_| unreadable)?;
     Ok(Found::Item(Taken {
-        // The value becomes the blob without being copied: the counter
-        // byte stays in front of it, out of sight.
-        blob: Bytes::from(value).slice(1..),
+        blob: blob_of(value),
         remaining,
         // The server counts in whole milliseconds, and says 0 of an item
         // in its last one. An item that was just read is not one with no
         // time left.
         expires_in: Duration::from_millis(millis.max(1)),
     }))
+}
+
+/// The blob of a read, out of the value that the server replied with: the
+/// value without the counter in its first byte.
+///
+/// The value is an allocation of the client library's, of the length of
+/// the value, and the blob lives for as long as its reveal is on its way to
+/// a client. A value of [`TRANSFER_BUFFER_MIN_BYTES`] or more becomes the
+/// blob as it is: nothing is copied, and the counter stays in front of the
+/// blob, out of sight. A shorter value would be a short buffer with a life
+/// that a client chooses, and the constant says why there is to be none. So
+/// its blob is copied into a buffer with that much room, and the value is
+/// given back here, at once.
+fn blob_of(value: Vec<u8>) -> Bytes {
+    if value.len() >= TRANSFER_BUFFER_MIN_BYTES {
+        return Bytes::from(value).slice(1..);
+    }
+    let mut blob = Vec::with_capacity(TRANSFER_BUFFER_MIN_BYTES);
+    // A value without a counter has no blob either.
+    blob.extend_from_slice(value.get(1..).unwrap_or_default());
+    // The buffer keeps its room: see `TRANSFER_BUFFER_MIN_BYTES`.
+    Bytes::from(blob)
 }
 
 /// The reply to the `DEL` of a delete: how many keys were removed.
@@ -1096,15 +1116,18 @@ pub struct RedisStore {
     /// connection that has gone silent is used once and no more.
     ///
     /// A connection that is kept keeps what the library has allocated for
-    /// it: a buffer for what is sent, as large as the largest command that
-    /// it has carried, and a buffer for what is read, of up to twice the
-    /// largest reply. Neither is given back while the connection lives, and
-    /// on a server that works that is for as long as the process does. So
-    /// a process that has stored and handed out a blob of the largest size
-    /// holds two to three times that size while it does nothing at all,
-    /// with the bytes of the last blob that it stored and of the last one
-    /// that it read still in them. The memory ceiling counts these buffers
-    /// (`Config::worst_case_memory_bytes`).
+    /// it: a buffer for what is sent, of up to twice the largest command
+    /// that it has carried, and a buffer for what is read, of up to four
+    /// times the largest reply. Neither is made smaller or emptied while
+    /// the connection lives, and on a server that works that is for as long
+    /// as the process does. So a process that has stored and handed out
+    /// blobs of the largest size can hold six times that size while it does
+    /// nothing at all. What its two buffers hold then is the ciphertext of
+    /// the blobs that it stored and of the blobs that it read last, as many
+    /// of them as fit: a command or a reply overwrites what lay in its
+    /// place before, and nothing else ever does. The memory ceiling counts
+    /// both buffers as large as they can become
+    /// (`Config::worst_case_memory_bytes`, which says how they grow).
     link: tokio::sync::Mutex<Option<MultiplexedConnection>>,
     /// How many attempts to connect have come to nothing so far. That is
     /// what says which address of the server's name the next attempt
@@ -2430,20 +2453,60 @@ mod tests {
         assert_eq!(seen(reply(script)), Err(REFUSED_FOR_GOOD));
     }
 
-    /// The blob of a read is the reply's own buffer, one byte in. A blob
-    /// may be megabytes, and each copy of it is that much more memory for
-    /// every read in progress.
+    /// The blob of a read lies in a buffer that nobody else has a hold on,
+    /// with room for `TRANSFER_BUFFER_MIN_BYTES` at the least: it lives for
+    /// as long as its reveal is on its way to a client, and a shorter
+    /// buffer would lie in a group of small blocks of the allocator's.
+    ///
+    /// A value of that length or more is such a buffer already. It is the
+    /// reply's own, and the blob is that buffer, one byte in: a blob may be
+    /// megabytes, and each copy of it is that much more memory for every
+    /// read in progress. A shorter value is a buffer of its own length. Its
+    /// blob is a copy, in a buffer with that much room and no more.
     #[test]
-    fn the_blob_of_a_read_is_the_buffer_of_the_reply_and_not_a_copy() {
-        let mut value = vec![2];
-        value.extend_from_slice(&[0xA5; 4096]);
-        let in_the_reply = value.as_ptr();
-        let reply = Value::Array(vec![Value::BulkString(value), Value::Int(60_000)]);
-        let Ok(Found::Item(taken)) = found(reply) else {
-            panic!("a read");
+    fn the_blob_of_a_read_is_the_buffer_of_the_reply_or_a_copy_with_the_room_of_a_transfer() {
+        assert_eq!(TRANSFER_BUFFER_MIN_BYTES, 131_072);
+        // The value of a reply: a counter, and a blob of which no byte
+        // repeats its neighbour.
+        let value = |len: usize| -> Vec<u8> {
+            let mut value: Vec<u8> = (0..=250).cycle().take(len).collect();
+            value[0] = 2;
+            value
         };
-        assert_eq!(taken.blob.len(), 4096);
-        assert_eq!(taken.blob.as_ptr(), in_the_reply.wrapping_add(1));
+        let read = |value: Vec<u8>| {
+            let reply = Value::Array(vec![Value::BulkString(value), Value::Int(60_000)]);
+            let Ok(Found::Item(taken)) = found(reply) else {
+                panic!("a read");
+            };
+            taken.blob
+        };
+
+        // The counter alone, a short value, and one byte below the room.
+        for len in [1, 30, 4097, 131_071] {
+            let value = value(len);
+            let (sent, in_the_reply) = (value.clone(), value.as_ptr());
+            let blob = read(value);
+            assert!(blob == sent[1..], "{len}");
+            assert_ne!(blob.as_ptr(), in_the_reply.wrapping_add(1), "{len}");
+            let buffer = blob
+                .try_into_mut()
+                .expect("the buffer of a read is shared with nobody");
+            assert_eq!(buffer.capacity(), 131_072, "{len}");
+        }
+        // A value of exactly that room, and one of far more.
+        for len in [131_072, 1_048_577] {
+            let value = value(len);
+            let (sent, in_the_reply, room) = (value.clone(), value.as_ptr(), value.capacity());
+            let blob = read(value);
+            assert!(blob == sent[1..], "{len}");
+            assert_eq!(blob.as_ptr(), in_the_reply.wrapping_add(1), "{len}");
+            // All of the value's buffer behind the counter is the blob's,
+            // and nobody else's.
+            let buffer = blob
+                .try_into_mut()
+                .expect("the buffer of a read is shared with nobody");
+            assert_eq!(buffer.capacity(), room - 1, "{len}");
+        }
     }
 
     #[test]
@@ -3060,6 +3123,53 @@ mod tests {
                 words(&["DEL", &name]),
             ]
         );
+    }
+
+    /// The blob of a take as the library and a server make it: from the
+    /// bytes of a reply to the buffer that is handed out. That buffer is
+    /// nobody else's and has the room of a transfer, whatever the length of
+    /// the value. And what the library makes of a long value is an
+    /// allocation of exactly its length: the blob is that allocation behind
+    /// the counter, and has no more room than the in-flight budget counts
+    /// for its reveal.
+    #[tokio::test]
+    async fn a_take_hands_out_a_buffer_with_the_room_of_a_transfer() {
+        static VALUE_LEN: AtomicUsize = AtomicUsize::new(0);
+        fn holds_an_item(command: &[Vec<u8>]) -> Then {
+            if command[0] != b"EVAL" {
+                return obliging(command);
+            }
+            // The stored value, a counter and a blob, and what it has left.
+            let mut value = vec![0xA5; VALUE_LEN.load(Relaxed)];
+            value[0] = 2;
+            let mut reply = format!("*2\r\n${}\r\n", value.len()).into_bytes();
+            reply.extend_from_slice(&value);
+            reply.extend_from_slice(b"\r\n:60000\r\n");
+            Then::Reply(reply)
+        }
+        let server = Scripted::new(holds_an_item).await;
+        let store = server.store("", "");
+        // The length of a value, and the room of the buffer of its blob:
+        // the counter alone, a short value, one byte below the least room,
+        // exactly that room, and far more.
+        for (len, room) in [
+            (1, 131_072),
+            (4097, 131_072),
+            (131_071, 131_072),
+            (131_072, 131_071),
+            (1_048_577, 1_048_576),
+        ] {
+            VALUE_LEN.store(len, Relaxed);
+            let taken = store.take(&fresh_key(), always).await.unwrap().unwrap();
+            assert_eq!(taken.blob.len(), len - 1);
+            assert!(taken.blob.iter().all(|byte| *byte == 0xA5), "{len}");
+            assert_eq!(taken.remaining, Some(ONCE));
+            let buffer = taken
+                .blob
+                .try_into_mut()
+                .expect("the buffer of a read is shared with nobody");
+            assert_eq!(buffer.capacity(), room, "{len}");
+        }
     }
 
     /// A connection without a login is greeted with a `PING`, so that it

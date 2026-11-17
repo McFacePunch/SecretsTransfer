@@ -91,7 +91,7 @@ use tokio::time::Instant;
 
 use super::{StoreError, Taken};
 use crate::{
-    config::MAX_SECRET_BYTES_CEILING,
+    config::{MAX_SECRET_BYTES_CEILING, TRANSFER_BUFFER_MIN_BYTES},
     telemetry::{self, Metrics, StoreErrorKind, StoreOp},
     types::{Consumed, Reads, StoreKey},
 };
@@ -352,11 +352,14 @@ impl Item {
         !self.deadline.has_passed(now)
     }
 
-    /// The blob, copied out of its chunks into one buffer of its length.
+    /// The blob, copied out of its chunks into one buffer of its own. The
+    /// buffer has room for the blob, and for [`TRANSFER_BUFFER_MIN_BYTES`]
+    /// where that is more: it lives for as long as the reveal that it is
+    /// made for, and the constant says why no such buffer is a short one.
     fn blob(&self) -> Bytes {
         // The length was that of a buffer, so there is a `usize` for it.
         let len = usize::try_from(self.len).unwrap_or(usize::MAX);
-        let mut blob = Vec::with_capacity(len);
+        let mut blob = Vec::with_capacity(len.max(TRANSFER_BUFFER_MIN_BYTES));
         let mut chunk = Some(&*self.head);
         while let Some(this) = chunk {
             // What is still missing of the blob, or all of this chunk if
@@ -365,8 +368,9 @@ impl Item {
             blob.extend_from_slice(this.data.get(..missing).unwrap_or(&this.data));
             chunk = this.next.as_deref();
         }
-        // A boxed slice has no spare capacity, whatever the allocator gave.
-        Bytes::from(blob.into_boxed_slice())
+        // The buffer keeps the room that it was given. Cut down to a short
+        // blob, it would be moved into a small block of the allocator's.
+        Bytes::from(blob)
     }
 }
 
@@ -1429,6 +1433,38 @@ mod tests {
                 assert!(!taken.contains(&LEFT_BEHIND), "{len}");
             }
             assert_eq!(chunks(&store), (0, 3));
+        }
+    }
+
+    /// A read hands the blob out in a buffer that nobody else has a hold
+    /// on, with room for the blob, and for `TRANSFER_BUFFER_MIN_BYTES`
+    /// where that is more. The buffer lives for as long as its reveal is on
+    /// its way to a client, and with that much room it lies in no group of
+    /// small blocks of the allocator's: a buffer as short as its blob
+    /// would, and so would one that was cut down to its blob afterwards. A
+    /// longer blob has no more room than its length, which is what the
+    /// in-flight budget counts a reveal as.
+    #[test]
+    fn a_read_hands_out_a_buffer_with_the_room_of_a_transfer() {
+        assert_eq!(TRANSFER_BUFFER_MIN_BYTES, 131_072);
+        let (store, _) = isolated(2 * 1024 * 1024);
+        // An empty blob, the shortest that the service takes, one byte
+        // below the least room, the least room, one byte above it, and far
+        // more than that.
+        for len in [0, 29, 131_071, 131_072, 131_073, 1_048_576] {
+            let stored = pattern(len, 3);
+            store
+                .put(&key(1), stored.clone(), limited(2), HOUR)
+                .unwrap();
+            // A read that leaves the item, and the read that takes it out.
+            for _ in 0..2 {
+                let taken = store.take(&key(1)).unwrap().blob;
+                assert!(taken == stored, "{len}");
+                let buffer = taken
+                    .try_into_mut()
+                    .expect("the buffer of a read is shared with nobody");
+                assert_eq!(buffer.capacity(), len.max(131_072), "{len}");
+            }
         }
     }
 

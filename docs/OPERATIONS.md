@@ -72,7 +72,7 @@ runuser -u secrets-transfer -- /usr/local/bin/secrets-transfer check --config /e
 | `ST_METRICS_LISTEN` | unset | An IP address and a port. | The address of the metrics listener. |
 | `ST_REDIS_URL` | unset: memory store | `redis://` or `rediss://`, then `user:password@` (or `:password@`) if the server wants a login, the host, and optionally `:port` and `/database`. `@`, `/`, `?` and `#` inside the user name or the password are percent-encoded. No query, no fragment, no user name without a password. | The Redis or Valkey server that holds the items ([section 5](#5-storage)). |
 | `ST_REDIS_CA_FILE` | unset | A path. Only with a `rediss://` URL. | The authorities that may have signed the server's certificate, in place of the public ones. |
-| `ST_MEMORY_MAX_BYTES` | 268435456 (256 MiB) | At least `ST_MAX_SECRET_BYTES` plus 1024. | The quota of the memory store. |
+| `ST_MEMORY_MAX_BYTES` | 268435456 (256 MiB) | With the memory store, at least what one item of `ST_MAX_SECRET_BYTES` takes: 2024 bytes for every 2016 bytes of it, or part of them, which is 10528848 with the default size. With Redis or Valkey, any number: nothing reads it there. | The quota of the memory store ([section 5](#the-memory-store)). |
 | `ST_MAX_SECRET_BYTES` | 10485760 (10 MiB) | 29 to 104857600 (100 MiB). | The largest item the server stores. That is the encrypted blob: the largest secret or file is about 1 KiB smaller ([PROTOCOL.md](PROTOCOL.md#5-the-frame) has the exact rule). |
 | `ST_MAX_INFLIGHT_BYTES` | 134217728 (128 MiB) | At least twice `ST_MAX_SECRET_BYTES`. | The room for blobs that are on their way, half for uploads and half for reveals ([section 6](#6-sizing)). |
 | `ST_DEFAULT_TTL_SECS` | 86400 (1 day) | 60 to `ST_MAX_TTL_SECS`. | The lifetime that the create page preselects, and that the API gives an item created without `ttl`. |
@@ -82,9 +82,9 @@ runuser -u secrets-transfer -- /usr/local/bin/secrets-transfer check --config /e
 | `ST_ALLOW_UNLIMITED_READS` | `true` | `true` or `false`. | Whether a sender may ask for any number of views until the item expires. |
 | `ST_UPLOAD_BYTES_PER_HOUR` | 41943040: four times the larger of `ST_MAX_SECRET_BYTES` and 65536 | 0 (off), or at least the larger of `ST_MAX_SECRET_BYTES` and 65536. | The upload allowance of one client ([section 7](#7-limits-and-abuse)). |
 | `ST_REVEALS_PER_MIN` | 60 | 0 (off) to 4294967295. | The reveals and deletes one client may send in a minute. |
-| `ST_MAX_CONNECTIONS` | 512 | 1 to 65535. | The connections the application serves at the same time. |
+| `ST_MAX_CONNECTIONS` | 512 | 1 to 65535. | The connections the application serves at the same time. One client may hold an eighth of them, at least 8 and at most 64, and never more than there are ([section 3](#connections)). |
 | `ST_LOG_CLIENT_IP` | `true` | `true` or `false`. | Whether log lines carry client addresses. The `/about` page tells users which. |
-| `ST_CONTACT` | unset | At most 200 characters. | A contact for the people who use the instance. The pages show it in their footer. |
+| `ST_CONTACT` | unset | At most 200 characters. | A contact for the people who use the instance. The create page, the generator and `/about` show it in their footer. The reveal page and the 404 page do not: their footers link to `/about`. |
 
 **What is refused at start.** Besides the bounds above:
 
@@ -111,19 +111,20 @@ Browsers offer the encryption functions only over HTTPS or on the local machine,
 
 Two mistakes are easy to make here, and the service cannot see either of them:
 
-- **A proxy on the same host without `ST_TRUSTED_PROXIES`.** Plain HTTP on a loopback address needs no setting, so the service starts. It then takes the proxy for its one client: every user shares one rate limit and one allowance of 64 connections, and no HSTS header is sent. Set `ST_TRUSTED_PROXIES=127.0.0.1` (and `::1` if the proxy connects over IPv6). The sign of this mistake is a log in which every `client` is the proxy's address.
-- **A layer-4 balancer without `ST_TRUSTED_PROXIES=none`.** The balancer is then one client like any other and is cut off at 64 connections.
+- **A proxy on the same host without `ST_TRUSTED_PROXIES`.** Plain HTTP on a loopback address needs no setting, so the service starts. It then takes the proxy for its one client: every user shares one rate limit and one client's share of the connections, and no HSTS header is sent. Set `ST_TRUSTED_PROXIES=127.0.0.1` (and `::1` if the proxy connects over IPv6). The sign of this mistake is a log in which every `client` is the proxy's address.
+- **A layer-4 balancer without `ST_TRUSTED_PROXIES=none`.** The balancer is then one client like any other and is cut off at one client's share of the connections, which is 64 with the defaults ([Connections](#connections) has the rule).
 
 ### How the client address is worked out
 
 1. The peer of the connection is taken. An IPv4 address that arrives in IPv6 form on a dual-stack listener counts as IPv4.
 2. If the peer is not inside `ST_TRUSTED_PROXIES`, it is the client. Its `X-Forwarded-For` is ignored: the client wrote it.
 3. Otherwise all `X-Forwarded-For` lines are read as one list, from right to left. The first entry that is not a trusted proxy is the client. Everything left of it was supplied by that client and is not looked at. An entry may carry a port (`203.0.113.7:4711`, `[2001:db8::1]:4711`).
-4. If an entry cannot be read, the walk stops and the limits apply to the address of the last trusted hop, which is a proxy: garbage in the header must not switch the limits off. If there is no header, or it names only proxies, no client is known and the limits per client are not applied to that request.
+4. A header that names no client does not switch the limits off. If an entry cannot be read, the walk stops, and the limits apply to the last entry that it had read, or to the peer if it had read none. An empty header line is such an entry. If every entry is a trusted proxy, the limits apply to the last one that the walk reached, which is the leftmost. Either way that address is one inside the list, and everyone whose requests arrive this way shares it as one client. The create allow-list never admits it: nobody vouches for an address inside the list.
+5. A request that comes through a trusted proxy without any `X-Forwarded-For` line has no client. The limits per client are not applied to it, and the create allow-list does not admit it.
 
-In both cases of step 4 the request is counted in `secrets_transfer_client_ip_unresolved_total`, and `client_ip_unresolved` is logged, at most once an hour. Only requests that needed the client address count: a balancer's health probes do not. `Host`, `Forwarded` and `X-Forwarded-Host` are never read.
+In the cases of steps 4 and 5 the request is counted in `secrets_transfer_client_ip_unresolved_total`, and `client_ip_unresolved` is logged, at most once an hour. Only requests that needed the client address count: a balancer's health probes do not. `Host`, `Forwarded` and `X-Forwarded-Host` are never read.
 
-The rate limits, the caps on transfers and connections per client, the create allow-list and the `client` field of the log all rest on this address. [SECURITY.md](../SECURITY.md#for-operators) says what a list that is too wide or too narrow costs.
+The rate limits, the caps on transfers and connections per client, the create allow-list and the `client` field of the log all rest on this address. Two things follow from the rules. A proxy that is itself fed by a balancer which hides the clients can name only that balancer: all its users are then one client, with one allowance and one share of the transfers and the connections. `ST_TRUSTED_PROXIES=none` is the setting for that case. And step 4 does not make a wide list safe: a client whose own address is inside the list, and whose header the proxy appends to, still chooses the address that it is taken for. List the addresses that your proxies connect from, and nothing else. [SECURITY.md](../SECURITY.md#for-operators) says what a list that is too wide or too narrow costs.
 
 ### What a proxy in front must do
 
@@ -138,6 +139,7 @@ The rate limits, the caps on transfers and connections per client, the create al
 - **Wait as long as the application does.** Its limits are in [section 6](#time-limits): with the default settings a connection may last 250 seconds, with the largest items 1735. A proxy that cuts earlier breaks slow transfers, and one that has no limit of its own leaves the cutting to the application, which is fine. Its limit on request bodies has to be at least `ST_MAX_SECRET_BYTES`.
 - **Keep bodies off its disk.** A proxy that buffers the bodies of requests or responses in temporary files writes the ciphertext of secrets to its disk, where it can outlast the item: a file that was removed leaves its blocks behind. nginx does so by default, by its documentation: it writes a request body that is larger than a buffer of 8 or 16 KiB to a temporary file, and may do the same with a response that does not fit into its buffers (`proxy_request_buffering` and `proxy_buffering` are `on`). Switch that buffering off, or give it a directory that is in memory only.
 - **Reach the application over a path you control.** The hop from the proxy to the application is plain HTTP: keep it on the same host or a private network.
+- **Pass each request on exactly once.** A reveal that reaches the application twice uses two views, and a create that reaches it twice stores two items. So a proxy must not send a `POST` a second time, neither after a timeout or a reset nor on an answer such as `503`, and must not take a `POST` as TLS early data (0-RTT), which someone on the network path can replay. The application carries out whatever it is sent: it does not look for an `Early-Data` header and never answers `425`. Its own TLS takes no early data. Check both settings in a proxy. nginx, by its documentation, does neither unless it is told to: a `POST` that it has sent to one server goes to no other without `non_idempotent` in `proxy_next_upstream`, and it takes no early data without `ssl_early_data on`.
 
 The [`Caddyfile`](../deploy/compose/Caddyfile) of the reference stack does this and says where, with two differences in the waiting that it names. Caddy cuts off a client that has sent nothing for a minute, where the application gives an upload a time for the whole of it ([section 6](#time-limits)), which is longer for all but small uploads. And over HTTP/1.1 Caddy may hold back an answer that the application gave before the body of the request had arrived, a refusal from the head of a request for one, until the body has come or that minute is over. The file also says where a client may get a `502` of Caddy's own in place of the application's `413`: for an upload that is larger than `ST_MAX_SECRET_BYTES` and is sent all the same, which the application refuses from its head without reading the body.
 
@@ -153,13 +155,15 @@ The listener holds its port for good. A certificate client that wants to answer 
 
 ### The metrics listener
 
-It serves `GET` and `HEAD` of `/metrics` and nothing else, without TLS and without a login. The numbers say how much an instance is used: keep the listener on loopback or a private network. The application's own listener has no `/metrics`.
+It serves `GET` and `HEAD` of `/metrics` and nothing else, without TLS and without a login. The numbers say how much an instance is used, and when: each create, view and delete as it is counted, with a memory store how many items wait and what they take, and how many bytes of blobs are on their way, which is the size of a transfer that is alone ([SECURITY.md](../SECURITY.md#what-a-compromise-exposes) has the list). Keep the listener on loopback or a private network, on an address that only your monitoring reaches. A browser that reaches it is enough for a stranger to read the numbers: a page of another site in that browser can do so through DNS rebinding ("Other websites" in [SECURITY.md](../SECURITY.md#what-the-design-protects-and-how)). The application's own listener has no `/metrics`.
 
 ### Connections
 
 The application serves `ST_MAX_CONNECTIONS` connections at once. When all are in use it stops accepting, and further clients wait in the system's queue until one is free. The redirect listener has 64 connections of its own and the metrics listener 16.
 
-One client may have 64 connections open, which is 64 requests, because a connection carries one. A client that connects directly has its 65th connection closed as soon as it is accepted, without an answer. Behind a proxy the proxy's own connections are not counted. The requests are, for the client the proxy names: the 65th request of one client that is in progress at the same time is answered `503 busy` at once, and its body is not read. Both cases count in `secrets_transfer_connections_rejected_total`. With `ST_TRUSTED_PROXIES=none` nobody is counted.
+On each listener one client may hold a share of the connections: an eighth of them, at least 8 and at most 64, and never more than the listener has. With the defaults that is 64 of the application's 512, 8 of the redirect listener's 64 and 8 of the metrics listener's 16. Each listener counts for itself. On the application's listener a connection is a request, because a connection carries one. A client that connects directly has every connection beyond its share closed as soon as it is accepted, without an answer, and logged as `connection_dropped` ([section 8](#requests)). Behind a proxy the proxy's own connections are not counted. The requests are, for the client the proxy names: a request beyond its client's share that is in progress at the same time is answered `503 busy` at once, and its body is not read. Both cases count in `secrets_transfer_connections_rejected_total`. With `ST_TRUSTED_PROXIES=none` nobody is counted. The redirect and the metrics listener read no `X-Forwarded-For`: they count every peer that is not a listed proxy, and nobody who comes through one.
+
+The share is never less than 8 because a browser loads a page over up to six connections at a time, and what it opens beyond its client's share is turned away. A small listener pays for that. With 56 connections or fewer it takes fewer than eight addresses to hold every one of them, and two for the 16 of the metrics listener. With an `ST_MAX_CONNECTIONS` of 8 or less the share is every connection of the listener: one address can hold them all, nobody is turned away, and connections wait for a place as they do at the listener's own limit. People who share an address share its number.
 
 ## 4. Certificates for built-in TLS
 
@@ -265,7 +269,7 @@ The service stores each item under a hash of its id, with its view counter and i
 
 It is the store when `ST_REDIS_URL` is not set. Everything is in the memory of the process.
 
-- **Quota.** `ST_MEMORY_MAX_BYTES`, 256 MiB by default. Each item is charged its length plus 1024 bytes, so the default holds 25 items of the largest size, or about 129,000 of the smallest that the pages make (1053 bytes). A client of its own may store blobs from 29 bytes, and of those the default holds about 255,000. The quota counts what the items are charged. The process can take up to a quarter more for them, because an allocator hands out more than it is asked for: the memory ceiling of [section 6](#6-sizing) has that in.
+- **Quota.** `ST_MEMORY_MAX_BYTES`, 256 MiB by default. The store keeps a blob in chunks of 2016 bytes, which it allocates and recycles itself. An item is charged 2024 bytes for each chunk and takes at least one, and the quota is a number of whole chunks: 132,626 with the default. That is 25 items of the largest size, or 132,626 small ones: an item of up to 2016 bytes takes one chunk, and the smallest that the pages make has 1053. A chunk that an item gives up is kept for the next item. The store frees chunks only when it holds no item at all, in the sweep that runs every 30 seconds: until then the process keeps the chunks of its fullest moment, however little is stored. Whether the system gets that memory back then is the allocator's doing. That has not been measured with the Linux binary. In one run on macOS, a process that took 275 MiB with a full store still took 265 MiB a minute after the store was empty. The memory ceiling of [section 6](#6-sizing) counts every chunk that the quota allows, with what the allocator and the index take for it. For the moment in which that sweep frees the chunks of an emptied store, a create that arrives makes new chunks beside those that are not freed yet, so for some milliseconds the store can have more chunks than its quota. The room that the process has for itself is there for that ([section 6](#the-memory-ceiling)).
 - **When it is full.** A create that does not fit is answered `507 storage_full`, `store_full` is logged and `secrets_transfer_store_full_total` counts it. Reveals and deletes work as before, and every last view and every delete makes room. Expired items are removed when room is needed and by a sweep every 30 seconds. `/readyz` stays 200: a full store is working.
 - **Lifetimes.** An item is gone when its lifetime is over, counted both on the running time of the process and on the date and time of the host, whichever ends first ("Views and lifetime" in [SECURITY.md](../SECURITY.md#what-the-design-protects-and-how)).
 - **A restart loses everything.** Every start logs `store_warning` with the reason `lost_on_restart` as a reminder. The last line of a process that shuts down, `shutdown_complete`, says in `items_dropped` how many unexpired items went with it.
@@ -273,11 +277,11 @@ It is the store when `ST_REDIS_URL` is not set. Everything is in the memory of t
 
 ### Redis and Valkey
 
-With `ST_REDIS_URL` set, the items are kept by a server. An item is one key, `st1:` followed by 64 hex characters, with a lifetime that the server counts. Its value is one counter byte followed by the blob. Items outlive the service process, and several instances can use one server. The service holds one connection to it and sends one command at a time: an operation waits for its turn, and the command of a request is never sent a second time. The service does repeat questions of its own, which belong to no request. At start-up that is the `PING` of the first check, while it waits for the server. While it runs, it is a `PING` and the question for the server's limit.
+With `ST_REDIS_URL` set, the items are kept by a server. An item is one key, `st1:` followed by 64 hex characters, with a lifetime that the server counts. Its value is one counter byte followed by the blob. Items outlive the service process, and several instances can use one server. The service holds one connection to it and sends one command at a time: an operation waits for its turn, and the command of a request is never sent a second time. The service does repeat questions of its own, which belong to no request. At start-up that is the `PING` of the first check, while it waits for the server. While it runs, it is a `PING`, the question for the server's limit, and behind that the questions of the [warnings](#warnings).
 
 **The connection.** The service makes it when an operation needs one, and it makes one attempt. If the attempt fails, the operation fails, and the next operation makes the next attempt. Between requests that is the `PING` that a monitor sends every 5 seconds ([An outage](#an-outage)). Where the host in the URL is a name with several addresses, as `localhost` is on most hosts, an attempt goes to one of them. The service takes the addresses in ascending order, IPv4 before IPv6, whatever order the lookup of the name gives them in. The first attempt takes the first address. An attempt after one that failed takes the next address, and after the last address the first again. An attempt has succeeded only when its connection was made and the server gave the right answer to what the service says first on it. That is the login and the choice of a database other than 0 where the URL has them, and a `PING` where it has neither. An attempt after one that succeeded takes the same address again, as long as the name still has the same addresses. An address at which the server does not listen therefore costs the attempt that took it: at start the next attempt follows half a second later, and while the service runs one request or one ping fails. Name the server by an address, or by a name whose every address leads to it.
 
-**Supported servers.** Those that were tested: Valkey 9.1 and 8.1, Redis 7.2 and 8. The reference stack runs Valkey 9.1.3. [SECURITY.md](../SECURITY.md#for-reviewers) says which tests run on which. For this guide, Valkey 9.1.3 and 8.1.11 and Redis 7.2.17 and 8.10.3 were each started with the reference configuration and ACL and taken through the start-up checks, a round trip, a full store and a restart of the service. The service speaks to one server and follows no cluster redirects.
+**Supported servers.** Those that were tested: Valkey 9.1 and 8.1, Redis 7.2 and 8. The reference stack runs Valkey 9.1.3. [SECURITY.md](../SECURITY.md#for-reviewers) says which tests run on which. For this guide, Valkey 9.1.3 and 8.1.11 and Redis 7.2.17 and 8.10.3 were each started with the reference configuration and ACL and taken through the start-up checks, a round trip, a full store and a restart of the service. Two things have been answered by scripted servers only, and not by these four: the questions that the monitor asks while the service runs, other than the one for the limit ([Warnings](#warnings)), and three of the settings that the persistence warning looks at (`no-appendfsync-on-rewrite`, `shutdown-on-sigterm`, `shutdown-on-sigint`). The service speaks to one server and follows no cluster redirects.
 
 **Lifetimes are counted by the server**, on the date and time of its host. A server whose clock is set back hands items out for that much longer. Keep its clock right.
 
@@ -295,20 +299,23 @@ Exit code 2 comes with one `config_error` line whose `key` is `ST_REDIS_URL`. An
 
 #### Warnings
 
-A service that starts says what its operator should know of the store, in `store_warning` lines after the `startup` line.
+A service that starts says what its operator should know of the store, in `store_warning` lines after the `startup` line. While it runs it says what has changed. Behind every new connection to the server, and once a minute, the monitor asks for the server's limit again ([What ends the process](#what-ends-the-process)), and behind that for its persistence settings and its replicas. Behind a new connection it also asks for the run id, a name that a server draws for itself at every start. It writes `server_restarted` when the run id is not the one of the answer before, and a warning about persistence or replication when an answer gives a reason that the answer before did not give. Unlike the question for the limit, these further questions cannot end the service: a server that refuses one of them is a server that does not say.
+
+A server that answers every ping and the question for its limit, and never answers one of the others, costs a connection with every ping: the service waits 2 seconds for the answer, gives the connection up, and the next ping makes a new one. Nothing is logged for it and `/readyz` stays at 200, and a request that arrives in those 2 seconds waits for its turn behind the question.
 
 | `reason` | What it means | What to do |
 |---|---|---|
 | `lost_on_restart` | The memory store is in use. | Expected there. |
 | `full` | The server had no room for the probe. Creates are refused until reads and expiries make room. | See [the store is full](#the-store-is-full). |
-| `persistence_can_restore` | The server takes snapshots, or keeps an append-only file that is not synced with every command. After a restart of the server, a secret that was already read or destroyed can be back. | Switch persistence off, or to the form described below. |
-| `persistence_unknown` | The service could not ask: the ACL lacks `+config\|get`, or no answer came. | Add `+config\|get`, or accept not being told. |
+| `persistence_can_restore` | The server takes snapshots, or keeps an append-only file that is not synced with every command, or not while the file is rewritten (`no-appendfsync-on-rewrite yes`), or it takes a snapshot when it is told to stop (`save` in `shutdown-on-sigterm` or `shutdown-on-sigint`). After a restart of the server, a secret that was already read or destroyed can be back. | Switch persistence off, or to the form described below. |
+| `persistence_unknown` | The service could not find out: the ACL lacks `+config\|get`, no answer came, or the server left one of the six settings out of its answer. | Add `+config\|get`, or accept not being told. |
 | `plaintext` | The URL is `redis://` and the host is not this one: the password and the stored blobs cross a network unencrypted. | Use `rediss://`, unless the network is yours alone. The Compose stack reaches Valkey by a service name on a network that only the two containers are on, so there this warning is expected at every start. |
 | `replication` | The server has replicas, or is one, or did not say. A replica that takes over may not have heard of a read, and hands the secret out again. | Run one server without replicas. |
+| `server_restarted` | The server behind a new connection has another run id than the one before: it was started anew, or another server has taken its place. Without persistence every secret that was waiting is gone. Written only while the service runs, never at its start. | Step 5 of [the store is down](#the-store-is-down). |
 
 #### The ACL
 
-Give the service a user of its own and switch the `default` user off. This is the line that [`init.sh`](../deploy/compose/init.sh) writes for the user `st-app`:
+Give the service a user of its own and switch the `default` user off. The service does not insist on either: it takes an `ST_REDIS_URL` without a login, and no warning says so. A server that lets such a connection in is open to whoever reaches its port: they can read the ciphertext of every item, destroy items, change their counters and fill the store. This is the line that [`init.sh`](../deploy/compose/init.sh) writes for the user `st-app`, after one that switches the `default` user off:
 
 ```text
 ~st1:* resetchannels -@all +set +get +pttl +setrange +del +eval +ping +info +config|get
@@ -322,8 +329,8 @@ Give the service a user of its own and switch the `default` user off. This is th
 | `+eval` | The one script that hands an item out and counts the view in one step. |
 | `+get`, `+pttl`, `+setrange`, `+del` | What the script calls. The server checks them against the ACL too. `+del` also destroys an item. |
 | `+ping` | The first step at start, and the monitor that asks every 5 seconds whether the server is there. |
-| `+info` | `maxmemory` and `maxmemory-policy`, at start and again while the service runs, and the replication warning. |
-| `+config\|get` | The persistence warning. Without it the service starts and logs `persistence_unknown`. |
+| `+info` | `maxmemory` and `maxmemory-policy`, at start and again while the service runs, the replication warning, and the run id that shows a restart of the server. |
+| `+config\|get` | The persistence warning, at start and again while the service runs. Without it the service starts and logs `persistence_unknown` once. |
 
 Leave any of the others out and the service does not start. `init.sh` adds a warning that belongs here too: the line limits keys and commands, not memory. Whoever has the password and can reach the server can make it use more memory than its container may have. What protects the stack is that only the service can reach the server.
 
@@ -337,18 +344,20 @@ Leave any of the others out and the service does not start. `init.sh` adds a war
 
 The reference [`valkey.conf`](../deploy/compose/valkey.conf) has none: no snapshots, no append-only file, and a memory file system where the data directory would be. Nothing reaches a disk or a backup, and a secret that was read or destroyed cannot come back. Waiting secrets survive a restart of the service and are lost with a restart of the server.
 
-To keep them across a restart of the server, the only form the service does not warn about is an append-only file that is synced with every command (`appendonly yes`, `appendfsync always`) and no snapshots. `valkey.conf` says what that costs: the ciphertext of secrets that were already read stays in that file, and in backups of it, until the server rewrites the file.
+To keep them across a restart of the server, there is one form that the service does not warn about. It is an append-only file that is synced with every command, also while the file is rewritten (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`), and no snapshots: no `save` rule, and no `save` among the words of `shutdown-on-sigterm` and `shutdown-on-sigint`. By the configuration file that Valkey ships, a server has `no-appendfsync-on-rewrite no` and shutdown settings without `save` unless they were changed. `valkey.conf` says what that form costs: the ciphertext of secrets that were already read stays in that file, and in backups of it, until the server rewrites the file.
+
+The warnings are about settings, and they do not see a snapshot file that is already there. A server that keeps no append-only file loads the snapshot that lies in its data directory when it starts, whatever its settings say by then. So a file from a manual `SAVE` or `BGSAVE`, or from an earlier configuration, brings back what it holds, secrets that were read since among it. Before you start a server that is to keep nothing, delete that file: `dump.rdb` in the directory that `dir` names, unless `dbfilename` names another. The reference stack has none, because its data directory is a memory file system. This is from the server's documentation: no server was started with such a file for this guide.
 
 #### An outage
 
 When the server cannot be reached, the service keeps running and says so request by request:
 
-- **Answers.** Create, reveal and delete get `503 unavailable` with `Retry-After: 5`. Pages, `/api/v1/config` and `/healthz` are served as before. No request is held back: each is tried and fails by itself.
+- **Answers.** Create, reveal and delete get `503 unavailable` with `Retry-After: 5`. One answer comes without `Retry-After`: that of a reveal whose take was sent and not answered. Its view may have been used, so neither a client nor a proxy is to send it again by itself ([PROTOCOL.md](PROTOCOL.md#views-and-retries)). Pages, `/api/v1/config` and `/healthz` are served as before. No request is held back: each is tried and fails by itself.
 - **`/readyz`.** A monitor sends a `PING` every 5 seconds and gives it 2 seconds. After two failures in a row `/readyz` answers 503. It answers 200 again with the first ping that the server answers, or before that when the store operation of a request succeeds within 2 seconds. A ping waits for its turn behind the commands of requests, as every store operation does: for 7.5 seconds with the defaults ([section 6](#time-limits)). A ping whose turn did not come in that time is no failure if the server answered another command meanwhile: a server that is busy and answers is not called down. Measured against Valkey 9.1.3 that was paused, so that it accepted connections and said nothing: 503 after 11.7 seconds on an idle instance, and after 18.8 seconds with two reveals a second.
-- **The log.** `store_error` with `op` `ping` for each failed ping, `store_down` once, and `store_up` once when the server answers again. Each refused request has a line of its own with its `item`: `store_error` when the operation was not carried out, `store_unanswered` when it was sent and nothing says what became of it ([section 8](#8-logs)).
+- **The log.** `store_error` with `op` `ping` for each failed ping, `store_down` once, and `store_up` once when the server answers again. Each refused request has a line of its own with its `item`: `store_error` when the operation was not carried out, `store_unanswered` when it was sent and nothing says what became of it ([section 8](#8-logs)). A create or a reveal whose client has left before its turn at the server came is not sent at all. It writes no line of the store and counts as no error: the `cancelled` line of its request is the record. A delete is always sent.
 - **Metrics.** `secrets_transfer_store_up` is 0, and `secrets_transfer_store_errors_total` counts by `op` and `kind`.
 
-The service recovers by itself and needs no restart: after an operation that failed, the next one makes a new connection. A server that was restarted between two pings is met by a request first. That one request is answered `503 unavailable` although `/readyz` said 200 all the time, and the request after it has its new connection.
+The service recovers by itself and needs no restart: after an operation that failed, the next one makes a new connection. A server that was restarted between two pings is met by a request first. That one request is answered `503 unavailable` although `/readyz` said 200 all the time, and the request after it has its new connection. `store_warning` with the reason `server_restarted` marks such a restart: the monitor writes it behind its next ping that is answered.
 
 #### What ends the process
 
@@ -364,39 +373,51 @@ A supervisor then starts the service again. After the first two, the start-up ch
 
 ### The memory ceiling
 
-`check` prints it and the `startup` line carries it as `memory_ceiling_bytes`. It is an upper estimate of what the process needs for the store, for blobs on their way and for its connections. It is not a limit that the process enforces: give the process this much, and at least 128 MiB more for itself. The Compose file gives the app 768 MiB, which is above that with the defaults: 424 MiB and 128 MiB are 552 MiB.
+`check` prints it and the `startup` line carries it as `memory_ceiling_bytes`. It is an upper estimate of what the process needs for the store, for blobs on their way and for its connections. It is not a limit that the process enforces: give the process this much, and at least 128 MiB more for itself. The Compose file gives the app 768 MiB, which is above that with the defaults: 454 MiB and 128 MiB are 582 MiB.
 
 ```text
-memory store:  ST_MEMORY_MAX_BYTES x 5/4  +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  ST_MAX_INFLIGHT_BYTES/2 x 1  +  connections x 384 KiB
-Redis/Valkey:  ST_MAX_SECRET_BYTES x 4    +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  ST_MAX_INFLIGHT_BYTES/2 x 1  +  connections x 384 KiB
+memory store:  ST_MEMORY_MAX_BYTES / 2024 x 2304  +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  ST_MAX_INFLIGHT_BYTES/2 x 1  +  connections x 384 KiB
+Redis/Valkey:  ST_MAX_SECRET_BYTES x 7            +  ST_MAX_INFLIGHT_BYTES/2 x 2  +  ST_MAX_INFLIGHT_BYTES/2 x 1  +  connections x 384 KiB
 ```
 
-The first term is what the store takes in the process. With the memory store that is the items. With Redis or Valkey it is the one connection to the server: the command that is on its way and the two buffers of the connection, which exist for one item at a time. The first half of the budget is for uploads and the second for reveals, and the factor is the number of copies of a blob that exist at the worst moment. `connections` is `ST_MAX_CONNECTIONS`, plus 64 with the redirect listener and 16 with the metrics listener.
+The first term is what the store takes in the process. With the memory store that is every chunk that the quota allows, which is `ST_MEMORY_MAX_BYTES` / 2024 rounded down. Each chunk is counted with 2304 bytes: 2024 for the chunk, 32 for the allocator, and 248 for the index, because an item can be as small as one chunk. With Redis or Valkey it is the one connection to the server, which carries one item at a time: the command that is on its way, once, the buffer for what is sent, twice, and the buffer for what is read, four times. That is each of the two buffers as large as it can become. The first half of the budget is for uploads and the second for reveals, and the factor is the number of copies of a blob that exist at the worst moment. `connections` is `ST_MAX_CONNECTIONS`, plus 64 with the redirect listener and 16 with the metrics listener.
+
+The two terms for blobs on their way count the bytes of the blobs. The buffer that an upload is read into, and the buffer that a reveal is handed out in, are made with room for 128 KiB at the least, however short the blob, and only the part that is written takes memory. A block of that size is one that the allocator of the released binary takes from the system by itself and gives back when the transfer is over. Smaller blocks it keeps in groups, and it gives a group back only when every block of it is free. So the buffer of a transfer that a client keeps open holds back no group. A request does keep smaller blocks for as long as it lasts, and its client chooses their sizes: one for each header name that is no standard one, of which a head of 16 KiB can hold up to 100, and the buffers that its connection is read into, of 8 KiB to under 32 KiB each. The ceiling counts their bytes with the connection, and not what the allocator keeps because of them. That is how the source of the allocator reads. None of it has been measured with the Linux binary, and what it comes to has to fit into the room that the process is given beyond the ceiling.
 
 | Settings | Memory store | Redis/Valkey |
 |---|---|---|
-| Defaults | 738197504 (704 MiB) | 444596224 (424 MiB) |
-| Defaults with both extra listeners | 769654784 | 476053504 |
-| `ST_MAX_SECRET_BYTES=104857600`, `ST_MAX_INFLIGHT_BYTES=209715200` | 851443712 (812 MiB) | 935329792 (892 MiB) |
+| Defaults | 708223488 (675 MiB) | 476053504 (454 MiB) |
+| Defaults with both extra listeners | 739680768 | 507510784 |
+| `ST_MAX_SECRET_BYTES=104857600`, `ST_MAX_INFLIGHT_BYTES=209715200` | 821469696 (783 MiB) | 1249902592 (1192 MiB) |
 
-**What the process holds at rest with Redis or Valkey.** The connection to the server keeps its two buffers for as long as it lives, and with a server that works that is for as long as the process runs. Neither buffer becomes smaller. The buffer for what is sent is at least as large as the largest command so far, and can be up to twice as large. The buffer for what is read is at least as large as the largest reply so far, and can be up to four times as large. Measured after round trips of items of one size, a process at rest took about 2.3 to 2.7 times that size more than after its start. The Linux binary took 6.8 MiB after the start and 33.5 MiB at rest after round trips of items of 10 MiB. In another run it took 3.3 MiB after the start and 232.1 MiB at rest after a round trip of an item of 100 MiB. The ceiling counts the two buffers with three times `ST_MAX_SECRET_BYTES`: that is more than was measured, and less than the buffers can come to. Nothing empties the buffers. A command is written behind the one before it, and so is a reply. When the end of a buffer is reached, the buffer begins again at its start, or it grows and keeps what it held. So the buffers hold the ciphertext of the blobs that were stored and read last, as many as fit, also when those items are gone ([SECURITY.md](../SECURITY.md#what-a-compromise-exposes)).
+The last row has the least `ST_MAX_INFLIGHT_BYTES` that its size allows. That is room for one transfer of the largest size each way, and no more ([The room for transfers](#the-room-for-transfers)).
+
+**Room for the process itself.** The ceiling leaves out what the process takes whatever its settings are. At rest that is little: the Linux binary took 3.3 and 6.8 MiB after its start in the two runs below. The rest is the two tables in which the rate limits remember their clients, up to 100,000 each ([section 7](#7-limits-and-abuse)). A table takes 8.25 MiB once it was full, was swept and has filled again. It grows no further and gives nothing back, and at the moment in which it grows to that size it takes 12.4 MiB. Both tables together are 17 MiB at rest and stay under 25 MiB (counted on macOS, with tables of the same layout). 128 MiB is the figure to add to the ceiling when you size a limit. It covers this several times over. The rest of it is for what no figure here counts, such as the chunks that a memory store can have beyond its quota for a moment ([section 5](#the-memory-store)). What the kernel holds for sockets is not in it: the next paragraph says what to do about that.
+
+**The kernel's socket buffers are outside the ceiling.** A blob leaves the room for transfers when the kernel has taken the last of it. What a slow or stalled reader has not fetched by then is held by the kernel: for each socket up to the maximum of `net.ipv4.tcp_wmem`, which Linux sets to 4 MiB at the most by default, and for a while also after the process has closed the socket. No setting of the service bounds that, and a container's memory limit counts it. How much it comes to under stalled readers has not been measured on Linux. Two things can be done about it today: leave the container's limit room beyond the ceiling and the 128 MiB, and lower the maximum of `net.ipv4.tcp_wmem` in the network namespace of the service.
+
+**What the process holds at rest with Redis or Valkey.** The connection to the server keeps its two buffers for as long as it lives, and with a server that works that is for as long as the process runs. Neither buffer becomes smaller. The buffer for what is sent is at least as large as the largest command so far, and can be up to twice as large. The buffer for what is read is at least as large as the largest reply so far, and can be up to four times as large. Measured after round trips of items of one size, a process at rest took about 2.3 to 2.7 times that size more than after its start. The Linux binary took 6.8 MiB after the start and 33.5 MiB at rest after round trips of items of 10 MiB. In another run it took 3.3 MiB after the start and 232.1 MiB at rest after a round trip of an item of 100 MiB. The ceiling counts the two buffers with six times `ST_MAX_SECRET_BYTES`: that is as large as they can become, and more than was measured. Nothing empties the buffers. A command is written behind the one before it, and so is a reply. When the end of a buffer is reached, the buffer begins again at its start, or it grows and keeps what it held. So the buffers hold the ciphertext of the blobs that were stored and read last, as many as fit, also when those items are gone ([SECURITY.md](../SECURITY.md#what-a-compromise-exposes)).
 
 ### The room for transfers
 
 `ST_MAX_INFLIGHT_BYTES` bounds the bytes of blobs that are on their way, half of it for uploads and half for reveals. An upload takes its declared length. A reveal takes room for the largest blob before the store has said how large the item is, and gives back what it does not need. A request that finds no room is answered `503 busy` with `Retry-After: 2`, before anything is changed: a refused reveal uses no view. The default leaves room for six transfers of the largest size in each direction.
 
-`busy` has two more causes, both per client: a fifth transfer while four are in progress, and behind a proxy the 65th request ([section 3](#connections)). [The runbook](#the-instance-answers-busy) tells them apart.
+The least that the setting may be is twice `ST_MAX_SECRET_BYTES`, and that is room for one transfer of the largest size each way. An upload of that size then leaves no room for another upload while it lasts. And while one reveal is on its way, every other reveal is answered `busy`, whatever its size, because each asks for the room of the largest blob first. One client may have four transfers in progress, and those can take a whole half unless `ST_MAX_INFLIGHT_BYTES` is at least ten times `ST_MAX_SECRET_BYTES`: only a half that holds five of the largest blobs has room for one more beside the four of one client. The defaults are 12.8 times, and there it takes two clients.
+
+`busy` has two more causes, both per client: a fifth transfer while four are in progress, and behind a proxy a request beyond its client's share of the connections ([section 3](#connections)). [The runbook](#the-instance-answers-busy) tells them apart.
 
 ### Raising `ST_MAX_SECRET_BYTES`
 
 Raise these with it:
 
-1. `ST_MAX_INFLIGHT_BYTES`: at least twice the new size, or the service does not start. For six transfers each way as with the defaults, 12.8 times.
+1. `ST_MAX_INFLIGHT_BYTES`: at least twice the new size, or the service does not start. Twice is room for one transfer of the largest size each way, and below ten times one client can take a whole half ([The room for transfers](#the-room-for-transfers)). For six transfers each way as with the defaults, 12.8 times.
 2. `ST_MEMORY_MAX_BYTES`, with the memory store: it must hold one item at the least, and a quota of a few items is full at once.
 3. `ST_UPLOAD_BYTES_PER_HOUR`, only if you have set it: it must allow one upload of the new size. Its default follows by itself.
 4. The memory the process may use: run `check` and read the new ceiling.
 5. The store's server and its container: see below.
 6. A proxy's limit on request bodies, and its timeouts: the time limits below grow with the size.
+
+**Lowering `ST_MAX_SECRET_BYTES`** needs care with Redis or Valkey, where the items outlive the restart. Items that were stored under the larger size stay readable until they expire. Each read of one takes its real size, while the room for transfers and the memory ceiling count the new size, and it has the time limits of the new size: an item of 100 MiB that is read under a size of 10 MiB has 7.5 seconds to arrive from the server and a connection of 250 seconds in all, and a read that is cut has used its view. So for as long as such items can exist, which is the old `ST_MAX_TTL_SECS`, keep these at their old values: `ST_MAX_INFLIGHT_BYTES`, the memory limit of the process, the memory limit of the store server's container, and the proxy's timeouts. Or lower the size on an empty store. With the memory store the restart that applies the setting has emptied it.
 
 ### File descriptors
 
@@ -419,6 +440,7 @@ What follows from them:
 - **`maxmemory` has to leave room for the largest item twice over**, each time rounded up by the server's allocator, on top of what is stored. Three times `ST_MAX_SECRET_BYTES` was enough for one item of either size. Nothing warns of a `maxmemory` that is too small for the largest item: such uploads are answered `507 storage_full` for good, also on an empty server.
 - **A stored item takes more of `maxmemory` than its size**: 12 MiB for 10, 112 MiB for 100. The reference `maxmemory` of 256 MiB held 19 items of 10 MiB in one run and 20 in another.
 - **The container needs more than `maxmemory`.** Measured, it took what was stored, twice the size of an item while that item was read, and 11 MiB for the server itself. One of the two copies is in the script engine. It stays there until the script that hands items out runs again, which is at the next reveal that reaches the server. The script begins by freeing what its last run left, so no second copy comes on top: measured on all four servers with an item of 1 MiB, `used_memory_vm_eval` was 1.08 MB after each of six reads, which is one copy. Valkey and Redis 7.2 do not count the script engine against `maxmemory`. Redis 8.10.3 does: after reads its `used_memory` stayed 12 MiB higher, on an empty server too. There that copy takes room of `maxmemory` as a stored item does. A limit of `maxmemory` plus three times `ST_MAX_SECRET_BYTES` leaves a margin over what was measured. A reference server that was filled with items of 10 MiB, which were then all read, peaked at 233 MiB against the 512 MiB that the Compose file gives it. If the container's limit is hit, the server is killed, and with the reference configuration every waiting secret is lost.
+- **`maxmemory` bounds what the server has allocated, not what the kernel counts for its container.** A server does not give memory back to the system while it shares that memory with a key that is still there, and by its own documentation it normally takes a restart to lower such fragmentation. With items of chosen sizes and lifetimes (small ones of which a few are kept while the rest expire, then large ones in the room that this frees) the resident memory can come to several times the allocated bytes. The rule above has no term for that, and at the container's limit the server is killed. No such fill was run for this guide. In `INFO memory`, watch `used_memory_rss` against the container's limit, and `mem_fragmentation_ratio`. Active defragmentation (`activedefrag yes`) is the server's setting against it. The reference `valkey.conf` does not switch it on: it has not been run on the pinned image yet.
 
 ### Time limits
 
@@ -433,7 +455,7 @@ What follows from them:
 | Start-up, waiting for the store's server | fixed | 30 s | 30 s |
 | Shutdown | 20 s for requests, 5 s for store operations, 3 s for the rest | 28 s at the most | 28 s at the most |
 
-A request that runs out of time is answered `408 timeout`. A head that does not arrive in time and a connection that reaches its limit are cut without an answer and counted in `secrets_transfer_connections_failed_total`. The redirect and the metrics listeners give a connection 20 seconds.
+A request that runs out of time is answered `408 timeout`. A TLS handshake that is not done in time and a head that does not arrive in time are cut without an answer. A connection that reaches its limit is cut where it stands, which for a reveal that is read too slowly is in the middle of its answer. All three are counted in `secrets_transfer_connections_failed_total` and logged as `connection_dropped` ([section 8](#requests)). The redirect and the metrics listeners give a connection 20 seconds.
 
 ## 7. Limits and abuse
 
@@ -441,19 +463,21 @@ A **client** is one IPv4 address or one IPv6 /64 network, as worked out in [sect
 
 | Limit | Value | When it is reached |
 |---|---|---|
-| Uploads of one client | `ST_UPLOAD_BYTES_PER_HOUR`, 40 MiB by default. An upload's declared length, 65536 bytes at the least, is taken from the allowance when the upload begins and given back if the item is not stored. | `429 rate_limited` with `Retry-After`, and a `rate_limited` line with `limit` `upload`. |
+| Uploads of one client | `ST_UPLOAD_BYTES_PER_HOUR`, 40 MiB by default: that much at once, and the same again over each hour. An upload's declared length, 65536 bytes at the least, is taken from the allowance when the upload begins and given back if the item is not stored. | `429 rate_limited` with `Retry-After`, and a `rate_limited` line with `limit` `upload`. |
 | Reveals and deletes of one client, together | `ST_REVEALS_PER_MIN`, 60 by default. | The same, with `limit` `reveal`. |
 | Transfers of one client in progress | 4, uploads and reveals together. | `503 busy`. |
-| Connections of one client | 64. | Closed, or `503 busy` behind a proxy ([section 3](#connections)). |
+| Connections of one client | An eighth of the listener's, at least 8 and at most 64, and never more than there are: 64 with the default `ST_MAX_CONNECTIONS`. | Closed and logged, or `503 busy` behind a proxy. Where the share is every connection of the listener, further ones wait ([section 3](#connections)). |
 | Connections of everybody | `ST_MAX_CONNECTIONS`. | Further clients wait. |
 | Transfers of everybody | `ST_MAX_INFLIGHT_BYTES`. | `503 busy`. |
 | Stored items | The quota of the store. | `507 storage_full`. |
 
-Both rate limits are allowances that refill evenly. With the defaults a client may upload four items of the largest size in an hour, or 640 small ones, and after 60 reveals in a row may send one more each second. A refusal uses nothing up: a reveal that is answered `429` or `busy` costs no view. Each limit remembers 100,000 clients. Beyond that, new clients share one allowance until idle ones are forgotten.
+Both rate limits are allowances that start full and refill evenly, so a client has a full allowance at once and the same again over each hour, or each minute. With the defaults a client may upload four items of the largest size at once and one more every 15 minutes: seven in its first hour, and four an hour after that. Of small items it may upload 640 at once and 640 more an hour. After 60 reveals in a row it may send one more each second. A refusal uses nothing up: a reveal that is answered `429` or `busy` costs no view. Each limit remembers 100,000 clients. Beyond that, new clients share one allowance until idle ones are forgotten.
+
+A client can have more than one upload allowance stored at one moment. The bytes of an upload that is declared and held open are set aside, the allowance refills behind them, and they come back when the upload is given up. In the worst case that was found, that came to 70 MiB against the default 40. The rate over time holds: a client is never granted more than one allowance and one more for each hour since its first upload.
 
 **Who may create.** `ST_CREATE_ALLOW_CIDRS` restricts creating to clients inside the listed networks, an office or a VPN for example. Everybody else gets `403 create_not_allowed`, and the create page tells them. Opening and destroying are never restricted. A client that a proxy did not name is not inside any network.
 
-**What these limits are worth.** They hold back a careless client and not someone who has many addresses. A few addresses can keep an open instance full, and a few can use up the room for transfers. Read "Availability" in [SECURITY.md](../SECURITY.md#what-it-does-not-protect-against) before you run an instance that anyone can reach, and "Fairer sharing of the room for transfers" in [ROADMAP.md](ROADMAP.md#other-deferred-work).
+**What these limits are worth.** They hold back a careless client, and not someone who means to fill an instance or who has many addresses. One address is enough to fill the default store. Its allowance is 40 MiB at once and 40 MiB more in each hour, an item may live for 7 days, and the default memory store holds 25 items of the largest size: one client has it full after about five hours, and a small part of its allowance keeps it full from then on. The reference Valkey holds about 20 such items and is full an hour sooner. What an operator can set against that is `ST_CREATE_ALLOW_CIDRS`, a smaller `ST_UPLOAD_BYTES_PER_HOUR`, a smaller `ST_MAX_TTL_SECS` and a larger quota, and the gauges of [section 9](#9-metrics) show how full a memory store is. A few addresses can use up the room for transfers, and one can where `ST_MAX_INFLIGHT_BYTES` is below ten times `ST_MAX_SECRET_BYTES` ([section 6](#the-room-for-transfers)). Read "Availability" in [SECURITY.md](../SECURITY.md#what-it-does-not-protect-against) before you run an instance that anyone can reach, and "Fairer sharing of the room for transfers" in [ROADMAP.md](ROADMAP.md#other-deferred-work).
 
 ## 8. Logs
 
@@ -462,7 +486,7 @@ The log is the standard output of the process. Under systemd it is in the journa
 **A line** is one JSON object:
 
 ```json
-{"timestamp":"2026-11-16T19:13:27.414358Z","level":"INFO","event":"secret_created","item":"66670687e9af","size":1053,"ttl_secs":3600,"reads":1,"delivered":true,"target":"secrets_transfer"}
+{"timestamp":"2026-11-16T19:13:27.414358Z","level":"INFO","event":"secret_created","item":"66670687e9af","size":1053,"ttl_secs":3600,"reads":1,"delivered":true,"request_id":"5d3f9a0c41b7e826","client":"203.0.113.7","target":"secrets_transfer"}
 ```
 
 `timestamp` is UTC. `level` is `INFO`, `WARN` or `ERROR`. `event` names the line, and the tables below list every one. `target` is always `secrets_transfer`. A field that has nothing to say is left out, not set to null.
@@ -478,7 +502,7 @@ The log is the standard output of the process. Under systemd it is in the journa
 | `shutdown_started` | INFO | none | Shutdown has begun. `/readyz` fails from this line on. |
 | `shutdown_complete` | INFO | `items_dropped` with the memory store | The last line of a process that shut down. |
 | `accept_error` | ERROR | none | A listener could not accept a connection for want of a resource, as a rule file descriptors. Each listener writes it once in 60 seconds at the most, counted from its last such line, whatever it accepts in between. The lines therefore do not count shortages: a second shortage within the minute leaves no line, and a shortage that lasts shows again every minute. Nothing in a line says which listener wrote it. |
-| `panic` | ERROR | `file`, `line` | A fault in the program, with the place in its source. A request that met it is answered `500 internal`. |
+| `panic` | ERROR | `file`, `line` | A fault in the program, with the place in its source. A request that met it is answered `500 internal`. In a binary that was built on a machine of your own, `file` can be a path of that machine ([section 12](#12-upgrade-and-rollback)). |
 | `log_suppressed` | WARN | `lines` | See [the budget](#the-budget-for-high-volume-lines). |
 
 ### Requests
@@ -488,23 +512,24 @@ The log is the standard output of the process. Under systemd it is in the journa
 | `request` | INFO | `request_id`, `method`, `route`, `status`, `error`, `duration_ms`, `bytes_in`, `bytes_out`, `client` | For every request to the application, except a `GET` or `HEAD` of a page, a file or a health check that was answered below 400. Those are counted in the metrics and not logged. |
 | `rate_limited` | WARN | `limit` (`upload` or `reveal`), `client` | A request was refused with `429`. |
 | `client_ip_unresolved` | WARN | none | A trusted proxy sent no usable `X-Forwarded-For` with a request whose limits needed the client. At most once an hour: the counter has every case. |
+| `connection_dropped` | INFO | `reason` (`client_cap`, `tls_handshake_timeout`, `head_timeout` or `deadline`), `peer` | A listener closed a connection because its client held its share of the connections already ([section 3](#connections)), or cut one because its TLS handshake or its request head did not come in time, or at its limit ([section 6](#time-limits)). Each of the three listeners writes it, and nothing in a line says which. Other ways in which a connection fails are counted and not written: a handshake that fails, a request that is no HTTP, a client that leaves, a reset. |
 
 In a `request` line:
 
 - `request_id` is the `X-Request-Id` of the response. A user who reports a problem can quote it.
 - `route` is one of `static`, `/api/v1/config`, `/api/v1/secrets`, `/api/v1/secrets/reveal`, `/api/v1/secrets/delete`, `/healthz`, `/readyz` and `unmatched`, never the path as it was sent. `method` is a known method or `OTHER`.
-- `error` is the error code of the response ([PROTOCOL.md](PROTOCOL.md#error-codes)), or `cancelled`. A cancelled request has no `status`: it was dropped while the service was working on it, because its client left during a store operation, its connection reached its limit, or the process shut down. A client that leaves in the middle of its upload shows differently: as `400 bad_request`, with the bytes that had arrived in `bytes_in`.
+- `error` is the error code of the response ([PROTOCOL.md](PROTOCOL.md#error-codes)), or `cancelled`. A cancelled request has no `status`: it was dropped while the service was working on it, because its client left during a store operation, its connection reached its limit, or the process shut down. A create or a reveal that still waited for its turn at a Redis or Valkey server when its client left is then not sent. A client that leaves in the middle of its upload shows differently: as `400 bad_request`, with the bytes that had arrived in `bytes_in`.
 - `duration_ms` is the time to produce the response, not to send it. `bytes_in` and `bytes_out` count bodies.
-- `client` is the client address of [section 3](#how-the-client-address-is-worked-out). With `ST_LOG_CLIENT_IP=false` no line has a `client`, in `request` or in `rate_limited`. The limits work as before: only the log changes. A proxy in front keeps its own log by its own rules.
+- `client` is the client address of [section 3](#how-the-client-address-is-worked-out). `rate_limited`, the lines about secrets and `store_unanswered` carry it too. `connection_dropped` carries `peer`, the address at the other end of the connection: the client's, or that of the proxy in front. With `ST_LOG_CLIENT_IP=false` no line has a `client` or a `peer`. The limits work as before: only the log changes. A proxy in front keeps its own log by its own rules.
 
 ### Secrets
 
 | Event | Level | Fields | When |
 |---|---|---|---|
-| `secret_created` | INFO | `item`, `size`, `ttl_secs`, `reads`, `delivered` | An item was stored. |
-| `secret_revealed` | INFO | `item`, `size`, `remaining`, `delivered` | An item was handed out and a view was counted. |
+| `secret_created` | INFO | `item`, `size`, `ttl_secs`, `reads`, `delivered`, `request_id`, `client` | An item was stored. |
+| `secret_revealed` | INFO | `item`, `size`, `remaining`, `delivered`, `request_id`, `client` | An item was handed out and a view was counted. |
 | `reveal_miss` | INFO | `item` | A reveal found nothing: the item never existed, has expired, was used up or was destroyed. Without `item` when the id was malformed and nothing was looked up. |
-| `secret_deleted` | INFO | `item` | A delete removed an item. Nothing is written for a delete that found none. |
+| `secret_deleted` | INFO | `item`, `request_id`, `client` | A delete removed an item. Nothing is written for a delete that found none. |
 
 - **`item`** is a tag of 12 hex characters, derived from the hash the item is stored under. It is the same in every line about one item and opens nothing. To follow one secret, search for its tag:
 
@@ -516,17 +541,18 @@ In a `request` line:
 - **`reads` and `remaining`** are the view counter as it is stored. 1 to 254 is that many views. 255 means any number until the item expires. `remaining` 0 means that this was the last view and the item is gone.
 - **`delivered`** says whether the answer was handed to the connection. `true` does not mean that the client received it: the connection can still break while the bytes are sent. `false` means that the client had gone by the time the store answered. The view is used either way, and this line is its only trace.
 - `size` is the length of the blob in bytes.
+- **`request_id` and `client`** say who asked: the request, by the id of its `request` line, and its client as that line names it, also when `delivered` is `false`. These lines are never suppressed, which the `request` line can be ([the budget](#the-budget-for-high-volume-lines)). So they are where to look for who created, opened or destroyed an item.
 
 ### The store
 
 | Event | Level | Fields | When |
 |---|---|---|---|
-| `store_warning` | WARN | `reason` | After `startup`, once for each thing to know about the store ([section 5](#warnings)). |
+| `store_warning` | WARN | `reason` | After `startup`, once for each thing to know about the store, and while the service runs for a restart of the server and for each new reason about persistence or replication ([section 5](#warnings)). |
 | `store_down` | ERROR | none | Two pings in a row failed. `/readyz` answers 503 from here on. |
 | `store_up` | INFO | none | The server answers again. |
 | `store_full` | WARN | none | A create was refused with `507`. |
 | `store_error` | ERROR | `op`, `kind`, `item` | A store operation failed and was not carried out. `item` is there for the operation of a request. |
-| `store_unanswered` | ERROR | `op`, `kind`, `item` | A store operation was sent and nothing says what became of it. It may have been carried out. |
+| `store_unanswered` | ERROR | `op`, `kind`, `item`, `request_id`, `client` | A store operation was sent and nothing says what became of it. It may have been carried out. `request_id` and `client` say who asked, as in the lines about secrets. |
 
 `op` is `put`, `take`, `delete`, `ping` or `check`. `kind` is one of:
 
@@ -553,7 +579,11 @@ In a `request` line:
 
 ### The budget for high-volume lines
 
-`request`, `reveal_miss` and `rate_limited` share a budget of 100 lines a second. `store_full` and `store_error` share another 100. Lines beyond a budget are not written. They are counted in `secrets_transfer_log_lines_suppressed_total`, and the next such line that is written, or the end of the process, is preceded by `log_suppressed` with the number that was dropped. The lines about secrets (`secret_created`, `secret_revealed`, `secret_deleted`) and `store_unanswered` are outside every budget and are always written. A flood of refused requests can therefore not make the service write more than the budgets let through, and the service itself never drops a line about a secret. Those lines are bounded only by the limits of [section 7](#7-limits-and-abuse): where the limits per client are off, or with requests from many addresses, they are written as fast as secrets are created and opened. The metrics count every request whether its line was written or not.
+`request`, `reveal_miss`, `rate_limited` and `connection_dropped` share a budget of 100 lines a second. `store_full` and `store_error` share another 100. Lines beyond a budget are not written. They are counted in `secrets_transfer_log_lines_suppressed_total`, and the next such line that is written, or the end of the process, is preceded by `log_suppressed` with the number that was dropped. The lines about secrets (`secret_created`, `secret_revealed`, `secret_deleted`) and `store_unanswered` are outside every budget: the service writes every one of them. A flood of refused requests can therefore not make the service write more than the budgets let through, and no budget drops a line about a secret. Such a flood does remove `request` lines, those of creates, reveals and deletes among them, which is why the lines about secrets name the request and its client themselves. The lines about secrets are bounded only by the limits of [section 7](#7-limits-and-abuse): where the limits per client are off, or with requests from many addresses, they are written as fast as secrets are created and opened. The metrics count every request whether its line was written or not.
+
+**What standard output does not take is lost.** The service writes a line once, to standard output, and keeps no copy. When that write fails, because the reader of a pipe has gone or a disk is full, the line is gone, a line about a secret like any other. The service counts it in `secrets_transfer_log_write_failures_total` and does nothing else: nothing goes to standard error, `/healthz` and `/readyz` answer as before, and secrets are stored and handed out with no line about them. That counter is the only sign, so put an alert on it ([section 9](#alerts-worth-having)). It counts each line that standard output did not take whole. Of such a line a part may have gone out, and its rest may still follow later, when the output takes bytes again: so the count can be above the number of lines that are missing or cut short, and is never below it. After a line of which only a part went out, the next line begins a line of its own. One case has no count: a service that is started with its standard output closed, or pointed at `/dev/null`, writes its log nowhere, and none of those writes fails.
+
+**A log that nobody reads stops the service.** A line is written before the service goes on with the request that it belongs to. Where standard output is a pipe that nobody reads, the pipe fills, and the next line waits, with the thread that writes it. Every further request that has a line to write stops another thread, and the process has one for each core that it may use. When all of them wait, the process answers nothing, `/healthz` and the metrics listener included, and `SIGTERM` does not end it. When the pipe is read again, it goes on where it stopped. So whatever collects the output has to keep reading it. (Run with the binary on macOS: with the pipe full, the request that had the next line to write got no answer, and `/healthz` still did. After 40 more such requests neither `/healthz` nor the metrics listener answered, and a `SIGTERM` did nothing. Once the pipe was read, all of them were answered and the process shut down.)
 
 **What is kept** of these lines, and for how long, is decided by what collects the output. Neither reference deployment keeps everything:
 
@@ -576,16 +606,18 @@ Set `ST_METRICS_LISTEN` to an address that only your monitoring can reach and sc
 | `store_up` | gauge | | 1 while the store answers, 0 after two failed pings. Always 1 with the memory store. |
 | `store_errors_total` | counter | `op`, `kind` | Store operations that failed or got no answer: every `store_error` and `store_unanswered` line. |
 | `store_full_total` | counter | | Creates refused because the store was full. |
+| `store_server_restarts_total` | counter | | Restarts of the store's server that the service has seen: each `store_warning` with the reason `server_restarted`. |
 | `rate_limited_total` | counter | `limit` | Requests refused with `429`. `limit` is `upload` or `reveal`. |
 | `client_ip_unresolved_total` | counter | | Requests through a trusted proxy whose client could not be told. |
 | `connections_active` | gauge | | Open connections on all listeners. |
-| `connections_rejected_total` | counter | | Connections closed and requests refused because their client had 64 already. |
+| `connections_rejected_total` | counter | | Connections closed on any listener, and requests through a proxy refused, because their client had its share already ([section 3](#connections)). |
 | `connections_failed_total` | counter | `kind` | Connections that ended badly below the application: `tls_handshake`, `tls_handshake_timeout`, `malformed` (not HTTP, answered with a bare 400), `head_too_large` (a bare 431), `head_timeout`, `incomplete`, `deadline`, `other`. A probe that opens the TLS port and closes it counts as `tls_handshake`. |
 | `inflight_bytes` | gauge | `direction` | Bytes taken of the room for transfers. `direction` is `upload` or `reveal`. |
 | `tls_reload_failures_total` | counter | | Certificate reloads that failed. |
 | `panics_total` | counter | | Panics. |
 | `log_lines_suppressed_total` | counter | | Log lines that the budget dropped. |
-| `memory_store_bytes`, `memory_store_quota_bytes`, `memory_store_items` | gauge | | What the items of the memory store are charged, its quota, and how many it holds. Only with the memory store. |
+| `log_write_failures_total` | counter | | Log lines that standard output did not take, in whole or in part: lines that are lost or cut short ([section 8](#the-budget-for-high-volume-lines)). |
+| `memory_store_bytes`, `memory_store_quota_bytes`, `memory_store_items` | gauge | | What the items of the memory store are charged, which is 2024 bytes for each chunk in use, its quota in whole chunks (268435024 with the default), and how many items it holds. A store without a free chunk shows the first two equal. Only with the memory store. |
 | `memory_store_expired_total` | counter | | Items the memory store removed at expiry. Only with the memory store. |
 
 There is no metric for what a Redis or Valkey server holds: ask the server ([the store is full](#the-store-is-full)). The process does not report its own memory or CPU.
@@ -624,6 +656,8 @@ groups:
         for: 5m
       - alert: LogLinesSuppressed
         expr: increase(secrets_transfer_log_lines_suppressed_total[10m]) > 0
+      - alert: LogLinesLost
+        expr: increase(secrets_transfer_log_write_failures_total[10m]) > 0
 ```
 
 | Alert | What it tells you |
@@ -636,6 +670,7 @@ groups:
 | `ClientAddressUnresolved` | A proxy sends requests without a usable `X-Forwarded-For`: its configuration changed, or `ST_TRUSTED_PROXIES` names something that is no proxy. |
 | `TransfersNearBudget`, `ConnectionsNearCap` | [Busy](#the-instance-answers-busy) is near. |
 | `LogLinesSuppressed` | More lines a second than the budget of [section 8](#the-budget-for-high-volume-lines) lets through: a flood, or a client in a loop. |
+| `LogLinesLost` | Standard output did not take lines of the log, and they are gone, lines about secrets among them ([section 8](#the-budget-for-high-volume-lines)). Look at what reads the output of the service. A running process cannot be given a new output: when its own is gone for good, restart the service, and with the memory store choose the moment, because the restart loses the waiting secrets. |
 
 ## 10. Health checks
 
@@ -707,7 +742,7 @@ The service cannot read what it stores ("The content itself" in [SECURITY.md](..
 
   Delete that key with `DEL`. The next reveal of the link gets `404`.
 
-To keep one sender from coming back, the levers are `ST_CREATE_ALLOW_CIDRS` and a network edge of your own. The service has no block list.
+To keep one sender from coming back, the levers are `ST_CREATE_ALLOW_CIDRS` and a network edge of your own. The service has no block list. The `secret_created` line of an item has the address that it was stored from, in `client`, unless `ST_LOG_CLIENT_IP=false`.
 
 ### The store is full
 
@@ -720,7 +755,7 @@ Signs: creates are answered `507 storage_full`, `store_full` lines, `secrets_tra
    docker compose exec valkey valkey-cli --user st-app info keyspace
    ```
 
-2. See who fills it. The `secret_created` lines have the sizes and lifetimes, and the `request` lines with the route `/api/v1/secrets` and the status 201 have the clients.
+2. See who fills it. The `secret_created` lines have the sizes, the lifetimes and, in `client`, where each item came from. They are never suppressed, which the `request` lines can be.
 3. If the load is honest, wait, or give the store more room. With Redis or Valkey that is `maxmemory` in `valkey.conf` and the memory limit of the container ([section 6](#the-redis-or-valkey-server)), and a restart of the server, which with the reference configuration discards what is waiting. With the memory store it is `ST_MEMORY_MAX_BYTES` and a restart of the service, which discards what is waiting too. Choose the moment.
 4. If it is not honest, make filling harder for what comes next: a smaller `ST_MAX_TTL_SECS`, a smaller `ST_UPLOAD_BYTES_PER_HOUR`, or `ST_CREATE_ALLOW_CIDRS`. These need a restart and do not touch what is stored. To empty a store on purpose there is only the restart of step 3.
 
@@ -732,7 +767,7 @@ Signs: `503 unavailable` on create, reveal and delete, `/readyz` 503, `store_dow
 2. Look at the server: is its container or process up, does it answer `PING` to the user of the service, was it killed for memory? In the reference stack: `docker compose ps` and `docker compose logs valkey`.
 3. Read the `kind` of the `store_error` lines. `connection` is a server that is not there or not reachable. Over `rediss://` it is also one that accepts a new connection and does not answer the TLS handshake. `timeout` is one that has taken a connection and does not answer on it. `server` is one that answers with an error, such as while it loads its data. If `timeout` lines come for requests and no `store_down` follows, the server answers, and not fast enough for the requests that wait for their turn.
 4. When the server is back, `store_up` is logged and `/readyz` turns 200 within seconds. Check that a create works.
-5. Know what was lost. A server without persistence comes back empty: every link that was waiting now gets `404`. `store_unanswered` lines from the time of the outage name the items whose fate is not known.
+5. Know what was lost. A server without persistence comes back empty: every link that was waiting now gets `404`. `store_warning` with the reason `server_restarted` says that the server behind the new connection is not the one from before, and `secrets_transfer_store_server_restarts_total` counts it. `store_unanswered` lines from the time of the outage name the items whose fate is not known.
 6. If the service itself has ended with exit code 1 and `stopped: the store's maintenance task has ended`, see [section 5](#what-ends-the-process): the next start says why.
 
 ### A certificate reload failed
@@ -754,9 +789,9 @@ Signs: `tls_reload_failed` in the log, `secrets_transfer_tls_reload_failures_tot
 
 `503 busy` has three causes. Tell them apart by who gets it.
 
-1. **One client gets it, others do not.** That client has four transfers in progress, or behind a proxy 64 requests. `secrets_transfer_connections_rejected_total` rises in the second case. Nothing is wrong with the instance. If "one client" is all your users, the service is seeing a proxy or a NAT gateway as one client: see the two mistakes in [section 3](#3-network-and-proxies).
+1. **One client gets it, others do not.** That client has four transfers in progress, or behind a proxy as many requests as one client may have connections ([section 3](#connections)). `secrets_transfer_connections_rejected_total` rises in the second case. Nothing is wrong with the instance. If "one client" is all your users, the service is seeing a proxy or a NAT gateway as one client: see the two mistakes in [section 3](#3-network-and-proxies).
 2. **Everybody gets it on uploads or on reveals.** The room for transfers is used up: `secrets_transfer_inflight_bytes` for that direction is near half of `ST_MAX_INFLIGHT_BYTES`. Transfers in progress end by themselves, each within its time limit, so wait and look again. If it happens under honest load, raise `ST_MAX_INFLIGHT_BYTES` and the memory of the process with it ([section 6](#6-sizing)).
-3. **It stays although nobody you know is transferring.** A few clients are starting transfers and stalling them. With the default settings six stalled transfers of the largest size, from two addresses, are enough, and each holds its room until its limit cuts it: an upload for up to 210 seconds, a reveal for 250 ([section 6](#time-limits)). A stalled upload ends as a `request` line with the error `timeout` and a `duration_ms` of minutes, which has the client's address. A stalled reveal leaves an ordinary line with the status 200, and its connection is cut at the limit and counted in `secrets_transfer_connections_failed_total` under the kind `deadline`. The levers are a network edge in front that limits such clients, `ST_CREATE_ALLOW_CIDRS`, and a budget that is larger in proportion to `ST_MAX_SECRET_BYTES`. None of them ends this for someone with many addresses: see "Availability" in [SECURITY.md](../SECURITY.md#what-it-does-not-protect-against).
+3. **It stays although nobody you know is transferring.** A few clients are starting transfers and stalling them. With the default settings six stalled transfers of the largest size, from two addresses, are enough, and each holds its room until its limit cuts it: an upload for up to 210 seconds, a reveal for 250 ([section 6](#time-limits)). A stalled upload ends as a `request` line with the error `timeout` and a `duration_ms` of minutes, which has the client's address. A stalled reveal leaves an ordinary line with the status 200, and its connection is cut at the limit, counted in `secrets_transfer_connections_failed_total` under the kind `deadline` and logged as `connection_dropped` with the reason `deadline` and the address. The levers are a network edge in front that limits such clients, `ST_CREATE_ALLOW_CIDRS`, and a budget that is larger in proportion to `ST_MAX_SECRET_BYTES`. None of them ends this for someone with many addresses: see "Availability" in [SECURITY.md](../SECURITY.md#what-it-does-not-protect-against).
 
 A refused request has changed nothing. A reveal that was answered `busy` used no view.
 
@@ -782,7 +817,7 @@ The settings are refused. The service will not run until they are changed, and s
 This is for the Compose stack, and [`init.sh`](../deploy/compose/init.sh) is the authority: its header has the steps. They discard every waiting secret, because Valkey is created anew on the way. Choose the moment.
 
 1. In `deploy/compose`, stop and remove the stack: `docker compose down`.
-2. Save the lines you added to `secrets/app.env`, which is every line but `ST_REDIS_URL`. Then remove the directory `secrets/`.
+2. Save the lines you added to `secrets/app.env`, which is every line but `ST_REDIS_URL`, in a place outside the checkout. Then remove the directory `secrets/`. Keep no copy of the three files or of the directory inside the checkout: the repository ignores `secrets/` and the usual names of such copies, but no rule knows every name, and a copy that is committed carries the password.
 3. Run `sh init.sh`. It makes a new password and writes it to the three files that have to agree: `secrets/app.env`, `secrets/valkey.env` and `secrets/users.acl`. Add your lines to the new `secrets/app.env`.
 4. Start the stack: `docker compose up -d`.
 5. Check: `docker compose exec valkey valkey-cli --user st-app ping` answers `PONG`, the log of the app has a `startup` line with `"store":"redis"`, and a secret can be created and opened.
@@ -815,6 +850,14 @@ Whether one version reads what another has stored is decided by these markers an
 | Rate limits and counters | Start again from nothing. | The same. |
 
 An upgrade is a new binary and a restart. For the systemd deployment: build the binary (the header of the [`Containerfile`](../Containerfile) has the command), run `check` with the new binary against your config file, install it over the old one as the unit file's header installs it, and `systemctl restart secrets-transfer`. For the Compose stack the header of [`compose.yaml`](../deploy/compose/compose.yaml) has the commands, and says when they restart Valkey. The pages are served with `Cache-Control: no-store`, so browsers get the new pages with their next request.
+
+**Which binary.** The binary to run is the one that the container build makes. It is built inside the build image, so the paths that it carries are that image's and say nothing of the machine that ran the build. A binary that `cargo build` makes on a machine of your own serves the same, and carries paths of that machine: the place of a panic inside a library is the path of its source under the builder's home directory. Whoever has the binary can read those paths out of it, and a `panic` line of the log shows one when the fault is inside a library ([section 8](#the-process)). The option of Cargo that trims such paths (`trim-paths`) is not stable in the pinned toolchain. This keeps the home directory out of a native build:
+
+```sh
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --locked
+```
+
+Run on macOS with the pinned toolchain: the binary that was built without the flag held 312 strings with the home directory, 270 under `~/.cargo` and 42 under `~/.rustup`. The binary that was built with it held none, and started and served as the other does. It holds the same paths from `/build` on: the names and versions of the libraries, and the name of the toolchain, which names the platform of the build host. The flag covers what lies under the home directory, where Cargo and rustup keep their sources unless `CARGO_HOME` or `RUSTUP_HOME` name another place. A place outside it needs a `--remap-path-prefix` of its own.
 
 **Rollback** is the same with the old binary. Keep the binary you replace. Items that the newer version stored stay readable as long as the three markers are the same in both.
 

@@ -557,11 +557,27 @@ impl Service {
     /// Starts an upload of `len` bytes from `peer` and stops after the first
     /// byte, once the server is waiting for more.
     async fn pending_upload(&self, peer: &str, len: usize) -> Pending {
+        self.pending_upload_naming(peer, None, len).await
+    }
+
+    /// The same, as a proxy passes it on that names `client` in
+    /// `X-Forwarded-For`, if it names anyone.
+    async fn pending_upload_naming(
+        &self,
+        peer: &str,
+        client: Option<&'static str>,
+        len: usize,
+    ) -> Pending {
         let (feed, body, asked) = pipe();
         let mut rest = blob(len);
         let first = rest.remove(0);
         feed.send(Bytes::from(vec![first])).unwrap();
-        let response = self.start(piped_create(peer, "", len, body));
+        let request = piped_create(peer, "", len, body);
+        let request = match client {
+            Some(client) => naming(request, client),
+            None => request,
+        };
+        let response = self.start(request);
         until(|| asked.bytes() == 1 && asked.polls() >= 2).await;
         Pending {
             feed,
@@ -1756,8 +1772,10 @@ async fn create_step_9_does_not_trust_the_declared_length() {
 /// that whole buffer: each piece is let go of before the next is asked
 /// for, and none is alive when the upload is answered. The store has the
 /// blob in memory of its own by then. What a read hands out of it is one
-/// buffer that nobody shares, exactly as long as the blob, which is what
-/// the in-flight budget counts a reveal as.
+/// buffer that nobody shares. It holds the blob, which is what the
+/// in-flight budget counts a reveal as, and has the room that the buffer
+/// of every transfer has: 128 KiB at the least, however short the blob
+/// (`config::TRANSFER_BUFFER_MIN_BYTES` says why).
 #[tokio::test]
 async fn create_step_9_keeps_no_piece_of_the_request_once_the_blob_is_stored() {
     let service = instance(&SMALL);
@@ -1774,8 +1792,8 @@ async fn create_step_9_keeps_no_piece_of_the_request_once_the_blob_is_stored() {
         assert!(asked.iter().all(|alive| *alive == 0), "{asked:?}");
         assert_eq!(pieces.alive(), 0, "{piece_len}");
 
-        // What the store hands out is a buffer that nobody shares, and that
-        // is as large as the blob and no larger.
+        // What the store hands out is a buffer that nobody shares, with
+        // the room of a transfer around a blob of 1000 bytes.
         let id = reply.json()["id"].as_str().unwrap().to_owned();
         let key = SecretId::parse(&id).unwrap().store_key();
         let stored = service
@@ -1790,7 +1808,8 @@ async fn create_step_9_keeps_no_piece_of_the_request_once_the_blob_is_stored() {
             .blob
             .try_into_mut()
             .expect("the buffer of a read is shared with nobody");
-        assert_eq!(buffer.capacity(), sent.len(), "{piece_len}");
+        assert_eq!(buffer.len(), sent.len(), "{piece_len}");
+        assert_eq!(buffer.capacity(), 131_072, "{piece_len}");
     }
 }
 
@@ -2957,7 +2976,7 @@ async fn a_revealed_blob_holds_its_bytes_until_the_body_is_dropped() {
 /// Every reveal that is on its way has the blob in a buffer of its own: the
 /// store copies it out of its chunks for each read. The in-flight budget
 /// counts a blob once for each reveal of it that is on its way, and that is
-/// the memory in use: as many buffers as reveals, each as long as the blob.
+/// the memory in use: as many buffers as reveals, each holding the blob.
 /// The body that goes out is such a buffer in one piece, and nothing that
 /// happens to the item afterwards changes it.
 #[tokio::test]
@@ -3299,6 +3318,177 @@ async fn requests_from_other_sites_cannot_change_anything() {
     assert_eq!(service.reveal(&id).await.status, StatusCode::OK);
 }
 
+/// A page that a browser loaded over plain HTTP under a DNS name can have
+/// made that name point here afterwards (DNS rebinding), and its requests
+/// are then requests to its own origin for the browser. What such a page
+/// sends to change something is refused by its `Origin`. So is `null`,
+/// which a page can have its browser send in the place of its origin.
+///
+/// A host that is an address, `localhost` or a name under it has no name
+/// that could be rebound, an origin over HTTPS is held by its certificate,
+/// and a client that is no browser sends no `Origin` at all: those pass.
+#[tokio::test]
+async fn a_page_under_a_name_over_plain_http_cannot_change_anything() {
+    let service = instance(&[]);
+    let items = || service.state.store().items_lost_at_shutdown().unwrap();
+    // An item with one read: a reveal that got through would use it up.
+    let id = service.created("?reads=1", &blob(64)).await;
+    let from_origins = |mut request: Request<Body>, origins: &[&'static [u8]]| {
+        for origin in origins {
+            request
+                .headers_mut()
+                .append("origin", HeaderValue::from_bytes(origin).unwrap());
+        }
+        request
+    };
+    // The lines of a request's header, for the message of a test that fails.
+    let shown = |origins: &[&[u8]]| -> String {
+        let lines = origins.iter().map(|origin| String::from_utf8_lossy(origin));
+        lines.collect::<Vec<_>>().join(" | ")
+    };
+    // What is refused whole, and what is refused with something else that
+    // passes. A value is bytes: some of them are no text.
+    let refused: [&[&[u8]]; 42] = [
+        &[b"null"],
+        &[b"http://rebind.example"],
+        &[b"http://rebind.example:8080"],
+        &[b"HTTP://Rebind.Example"],
+        // A name is not `localhost` or an address for beginning like one.
+        &[b"http://localhost.rebind.example"],
+        &[b"http://127.0.0.1.rebind.example:8080"],
+        &[b"http://[::1].rebind.example"],
+        &[b"http://notlocalhost"],
+        &[b"http://localhost.."],
+        // Nor for ending like a name under `localhost`: a name is letters,
+        // digits, hyphens, underscores and dots, and what has anything else
+        // in it names another host, or none.
+        &[b"http://evil.example/.localhost"],
+        &[b"http://evil.example?.localhost"],
+        &[b"http://evil.example/x.localhost:80"],
+        &[b"http://user@x.localhost"],
+        &[b"http://a b.localhost"],
+        // An address is one in dotted form, and nothing stands before it.
+        &[b"http://2130706433"],
+        &[b"http://0x7f.0.0.1"],
+        &[b"http://127.1"],
+        &[b"http://::1"],
+        &[b"http://[rebind.example]"],
+        &[b"http://[rebind.example]:8080"],
+        &[b"http://[localhost]"],
+        &[b"http://[]"],
+        &[b"http://user@127.0.0.1"],
+        &[b"http://localhost:8080@rebind.example"],
+        // What follows a host is a port, and a port is a number.
+        &[b"http://localhost:"],
+        &[b"http://localhost:80a"],
+        &[b"http://localhost:+80"],
+        &[b"http://localhost:65536"],
+        &[b"http://127.0.0.1:"],
+        &[b"http://127.0.0.1:65536"],
+        &[b"http://[::1]:8080x"],
+        &[b"http://127.0.0.1:8080/"],
+        // No host at all.
+        &[b"http://"],
+        &[b"http://:8080"],
+        // Bytes that are no text name no address and no `localhost`.
+        &[b"http://\xff\xfe"],
+        &[b"http://localhost\xff"],
+        &[b"http://127.0.0.1:8080\x80"],
+        // Blanks around a value do not hide what it is. (The HTTP library
+        // takes them off a header line before the application sees it.)
+        &[b" null"],
+        &[b"null\t"],
+        &[b"  http://rebind.example "],
+        // One line that is refused is enough.
+        &[b"https://example.org", b"http://rebind.example"],
+        &[b"http://127.0.0.1:8080", b"null"],
+    ];
+    for origins in refused {
+        let create = from_origins(create_from(CLIENT, "", &blob(64)), origins);
+        service.send(create).await.assert_error(403, "forbidden");
+        for path in ["/api/v1/secrets/reveal", "/api/v1/secrets/delete"] {
+            let request = from_origins(post_json(CLIENT, path, &id_body(&id)), origins);
+            service.send(request).await.assert_error(403, "forbidden");
+        }
+        // The gate is asked before the router: whatever is not a read.
+        for (method, uri) in [("POST", "/"), ("PUT", "/no-such-page")] {
+            let request = from_origins(
+                from(CLIENT, method, uri).body(Body::empty()).unwrap(),
+                origins,
+            );
+            service.send(request).await.assert_error(403, "forbidden");
+        }
+        // Reading is never refused: a link has to work from anywhere, and
+        // the configuration is public.
+        for method in ["GET", "HEAD"] {
+            for uri in ["/", "/s", "/assets/api.mjs", "/api/v1/config", "/healthz"] {
+                let request = from_origins(
+                    from(CLIENT, method, uri).body(Body::empty()).unwrap(),
+                    origins,
+                );
+                assert_eq!(service.send(request).await.status, StatusCode::OK);
+            }
+        }
+    }
+    // None of the refused requests changed anything: nothing was stored
+    // beside the one item, and that item still has its one read.
+    assert_eq!(items(), 1);
+
+    let accepted: [&[&[u8]]; 24] = [
+        &[],
+        &[b"https://example.org"],
+        &[b"https://rebind.example:8443"],
+        &[b"http://127.0.0.1:8080"],
+        &[b"http://127.0.0.1"],
+        &[b"HTTP://192.0.2.7:8080"],
+        &[b"http://[::1]:8080"],
+        &[b"http://[::1]"],
+        &[b"http://[2001:db8::7]:8080"],
+        &[b"http://localhost"],
+        &[b"http://localhost:8080"],
+        &[b"http://LOCALHOST:8080"],
+        &[b"http://app.localhost:3000"],
+        &[b"http://my_app.localhost:3000"],
+        &[b"http://dev-2.app.localhost"],
+        &[b"http://localhost.:8080"],
+        &[b"http://App.Localhost."],
+        &[b"http://localhost:65535"],
+        &[b" http://127.0.0.1:8080 "],
+        // What does not begin with `http://` is no page of this kind, and
+        // neither is a value of nothing.
+        &[b""],
+        &[b"  "],
+        &[b"NULL"],
+        &[b"moz-extension://0d2f4a6c-8e1b-4f3a-9c5d-7b6e8a1f2c3d"],
+        &[b"http://localhost:8080", b"https://example.org"],
+    ];
+    for origins in accepted {
+        let create = from_origins(create_from(CLIENT, "?reads=1", &blob(64)), origins);
+        let reply = service.send(create).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", shown(origins));
+        let made = reply.json()["id"].as_str().unwrap().to_owned();
+        assert_eq!(items(), 2, "{}", shown(origins));
+        // Its one read is handed out, and then there is nothing to destroy:
+        // the delete is answered as every delete that was carried out is.
+        for (path, status) in [
+            ("/api/v1/secrets/reveal", StatusCode::OK),
+            ("/api/v1/secrets/delete", StatusCode::NO_CONTENT),
+        ] {
+            let request = from_origins(post_json(CLIENT, path, &id_body(&made)), origins);
+            assert_eq!(
+                service.send(request).await.status,
+                status,
+                "{}",
+                shown(origins)
+            );
+        }
+        assert_eq!(items(), 1, "{}", shown(origins));
+    }
+    // The item of the refused requests is read now, once.
+    assert_eq!(service.reveal(&id).await.status, StatusCode::OK);
+    service.reveal(&id).await.assert_error(404, "not_found");
+}
+
 // ---------------------------------------------------------------------------
 // Who the client is
 // ---------------------------------------------------------------------------
@@ -3440,6 +3630,83 @@ async fn behind_a_trusted_proxy_the_client_is_the_forwarded_address() {
     reply.assert_error(429, "rate_limited");
     let reply = service.send(reveal(proxy, &["192.0.2.50"])).await;
     reply.assert_error(404, "not_found");
+}
+
+/// A header that names only addresses of the proxies' list still names a
+/// client: the last of them that the walk reaches, the leftmost. Such a
+/// request has the limits of one client. Only a request without the header
+/// has none.
+#[tokio::test(start_paused = true)]
+async fn a_header_of_trusted_addresses_does_not_switch_the_limits_off() {
+    let service = instance(&[
+        ("ST_LISTEN", "0.0.0.0:8080"),
+        ("ST_TRUSTED_PROXIES", "10.0.0.0/8"),
+        ("ST_REVEALS_PER_MIN", "2"),
+        ("ST_MAX_SECRET_BYTES", "65536"),
+        ("ST_MAX_INFLIGHT_BYTES", "1048576"),
+        ("ST_UPLOAD_BYTES_PER_HOUR", "327680"),
+    ]);
+    let proxy = "10.0.0.1";
+    let reveal = |lines: &[&'static str]| {
+        forwarded(
+            post_json(proxy, "/api/v1/secrets/reveal", &id_body(NO_SUCH_ID)),
+            lines,
+        )
+    };
+    // The client is inside the list, as it is where the list is wider than
+    // the proxies: two reveals a minute, and the third is refused, also
+    // through a second proxy and whatever stands to the right of it.
+    let reply = service.send(reveal(&["10.1.2.3"])).await;
+    reply.assert_error(404, "not_found");
+    let reply = service.send(reveal(&["10.1.2.3, 10.0.0.2"])).await;
+    reply.assert_error(404, "not_found");
+    for lines in [&["10.1.2.3"][..], &["10.1.2.3", "10.0.0.3", "10.0.0.2"]] {
+        let reply = service.send(reveal(lines)).await;
+        reply.assert_error(429, "rate_limited");
+    }
+    // Another address inside the list is another client.
+    let reply = service.send(reveal(&["10.1.2.4"])).await;
+    reply.assert_error(404, "not_found");
+    // And so is the proxy's own, where it is all that the header names.
+    for _ in 0..2 {
+        let reply = service.send(reveal(&["10.0.0.1"])).await;
+        reply.assert_error(404, "not_found");
+    }
+    let reply = service.send(reveal(&["10.0.0.1"])).await;
+    reply.assert_error(429, "rate_limited");
+
+    // The allowance for uploads is that client's as well: five of the
+    // largest size in an hour here, and the sixth is refused.
+    let upload = |lines: &[&'static str]| forwarded(create_from(proxy, "", &blob(65_536)), lines);
+    for _ in 0..5 {
+        let reply = service.send(upload(&["10.1.2.3"])).await;
+        assert_eq!(reply.status, StatusCode::CREATED);
+    }
+    let reply = service.send(upload(&["10.1.2.3, 10.0.0.2"])).await;
+    reply.assert_error(429, "rate_limited");
+    let reply = service.send(upload(&["10.1.2.4"])).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    // And its four transfers: a fifth upload in progress is turned away.
+    let mut pending = Vec::new();
+    for _ in 0..4 {
+        pending.push(
+            service
+                .pending_upload_naming(proxy, Some("10.1.2.5"), 64)
+                .await,
+        );
+    }
+    let fifth = forwarded(create_from(proxy, "", &blob(64)), &["10.1.2.5"]);
+    service.send(fifth).await.assert_error(503, "busy");
+    for upload in pending {
+        assert_eq!(upload.finish().await, StatusCode::CREATED);
+    }
+
+    // Without the header nobody is named, and nothing is counted for a
+    // client: more reveals than a minute allows, and all of them answered.
+    for _ in 0..5 {
+        let reply = service.send(reveal(&[])).await;
+        reply.assert_error(404, "not_found");
+    }
 }
 
 /// A header value that is not text is still an entry: it stops the walk, and
@@ -3755,23 +4022,71 @@ async fn a_request_whose_peer_is_no_proxy_takes_no_place_in_the_application() {
 }
 
 /// Where no client is named there is nobody to count a request for: a
-/// proxy that sends no header or names only other proxies, and every peer
-/// of an instance behind a balancer that names nobody.
+/// proxy that sends no header at all, and every peer of an instance behind
+/// a balancer that names nobody. A proxy whose header names only other
+/// proxies has named an address all the same, the leftmost of them, and
+/// its requests are counted for that address like any client's: its
+/// requests in progress, and its reveals in a minute.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_names_no_client_is_not_counted() {
-    let service = instance(&BEHIND_A_PROXY);
-    for named in [None, Some("10.0.0.2"), Some("10.0.0.3, 10.0.0.2")] {
-        let mut held = service.hold_all(PROXY, named).await;
-        held.push(service.hold(PROXY, named).await);
-        let request = match named {
-            Some(named) => naming(bare(PROXY, "GET", "/"), named),
-            None => bare(PROXY, "GET", "/"),
-        };
-        let reply = service.send(request).await;
-        assert_eq!(reply.status, StatusCode::OK, "{named:?}");
-        for request in held {
+    let mut settings = BEHIND_A_PROXY.to_vec();
+    settings.push(("ST_REVEALS_PER_MIN", "2"));
+    let service = instance(&settings);
+    let reveal = |named: Option<&'static str>| {
+        let request = post_json(PROXY, "/api/v1/secrets/reveal", &id_body(NO_SUCH_ID));
+        match named {
+            Some(named) => naming(request, named),
+            None => request,
+        }
+    };
+    // Without the header: one more request in progress than one client may
+    // have, and the next is served. So are more reveals than one client may
+    // send in a minute.
+    let mut held = service.hold_all(PROXY, None).await;
+    held.push(service.hold(PROXY, None).await);
+    let reply = service.send(bare(PROXY, "GET", "/")).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    for _ in 0..5 {
+        let reply = service.send(reveal(None)).await;
+        reply.assert_error(404, "not_found");
+    }
+
+    // With a header of trusted addresses: as many requests in progress as
+    // one client may have, and the next is turned away, also with one more
+    // proxy to the right. And two reveals a minute: the third is refused.
+    for named in ["10.0.0.2", "10.0.0.3, 10.0.0.2"] {
+        let leftmost = named.split(", ").next().unwrap();
+        for _ in 0..2 {
+            let reply = service.send(reveal(Some(named))).await;
+            reply.assert_error(404, "not_found");
+        }
+        for written in [named, leftmost] {
+            let reply = service.send(reveal(Some(written))).await;
+            reply.assert_error(429, "rate_limited");
+        }
+        let counted = service.hold_all(PROXY, Some(named)).await;
+        for written in [named, leftmost] {
+            let reply = service.send(naming(bare(PROXY, "GET", "/"), written)).await;
+            reply.assert_error(503, "busy");
+        }
+        // Another address of the list is another client, and the requests
+        // without a header are still nobody's.
+        let reply = service
+            .send(naming(bare(PROXY, "GET", "/"), "10.0.0.9"))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{named}");
+        let reply = service.send(bare(PROXY, "GET", "/")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{named}");
+        let reply = service.send(reveal(None)).await;
+        reply.assert_error(404, "not_found");
+        for request in counted {
             request.finish().await;
         }
+        let reply = service.send(naming(bare(PROXY, "GET", "/"), named)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{named}");
+    }
+    for request in held {
+        request.finish().await;
     }
 
     let service = instance(&[

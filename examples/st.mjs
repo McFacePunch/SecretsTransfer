@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { ApiError, createApi, revealUsedNothing } from '../web/assets/api.mjs';
-import { CryptoError, makeLink, maxPlaintextBytes, open, parseLink, sanitizeFileName, seal } from '../web/assets/crypto.mjs';
+import { CryptoError, makeLink, maxPlaintextBytes, open, parseLink, sanitizeFileName, seal, utf8Length } from '../web/assets/crypto.mjs';
 
 const USAGE = `Usage:
   node examples/st.mjs send <origin> [--text <text> | --file <path>] [--ttl <seconds>] [--reads <n|unlimited>]
@@ -148,7 +148,6 @@ async function upload({ base, api, ttl, reads, limit }, item) {
   const isText = item?.kind === 'text' && typeof item.text === 'string';
   const isFile = item?.kind === 'file' && item.data instanceof Uint8Array;
   if (!isText && !isFile) throw new ClientError('bad_item', 'there is nothing to send');
-  const utf8Length = (text) => new TextEncoder().encode(text).length;
   const size = isText ? utf8Length(item.text) : item.data.length;
   const nameBytes = isText ? 0 : utf8Length(sanitizeFileName(item.name));
   if (size === 0) throw new ClientError('empty', 'there is nothing to send: the secret is empty');

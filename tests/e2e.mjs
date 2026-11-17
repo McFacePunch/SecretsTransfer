@@ -2227,6 +2227,86 @@ async function crossSitePosts(target) {
   return `${count} refused, and the view they asked for was still there${target.own ? '' : ` (${REDUCED})`}`;
 }
 
+/**
+ * A page that a browser loaded over plain HTTP under a DNS name can have made that name point
+ * at the instance afterwards (DNS rebinding), and the browser then takes its requests for
+ * requests to its own origin. What such a page sends to change something is refused by the
+ * Origin that its browser puts on the request, and so is "Origin: null", which a page can have
+ * its browser send in the place of its origin. A page at an address or at localhost has no name
+ * that could be made to point elsewhere, and an origin over HTTPS is held by its certificate.
+ */
+async function postsOfAPageUnderAName(target) {
+  const origin = (value) => ['Origin', value];
+
+  // Refused before the handler runs, so the head is all that is sent.
+  let count = 0;
+  for (const [what, value] of [
+    ['the Origin of a page under a name over plain HTTP', 'http://rebind.example:8080'],
+    ['Origin: null', 'null'],
+  ]) {
+    await refusedFromItsHead(
+      target,
+      { label: `POST ${CREATE} with ${what}`, method: 'POST', path: `${CREATE}?ttl=60&reads=1`, headers: [OCTETS, declares(1053), origin(value)] },
+      403,
+      'forbidden',
+      () => blobOf(),
+    );
+    count += 1;
+  }
+  // An origin over HTTPS is no such page: its upload is stored.
+  const own = blobOf();
+  storedBy(
+    await upload(target, own, {
+      query: '?ttl=60&reads=1',
+      headers: [origin('https://secrets.example')],
+      label: `POST ${CREATE} with an Origin over HTTPS`,
+    }),
+    'the blob stored with an Origin over HTTPS',
+    own,
+  );
+  if (!target.own) return `${count} uploads refused and one stored; reveal and delete are not asked with an Origin (${REDUCED})`;
+
+  const blob = blobOf();
+  const stored = storedBy(
+    await upload(target, blob, { query: '?ttl=300&reads=1', label: `POST ${CREATE} of the blob for the Origin check` }),
+    'the blob of the Origin check',
+    blob,
+  );
+  for (const [path, value] of [
+    [REVEAL, 'null'],
+    [REVEAL, `http://${hidden.canary('the host of an Origin header that is refused')}.example`],
+    [REVEAL, 'http://localhost.rebind.example'],
+    [DELETE, 'null'],
+    [DELETE, 'HTTP://Rebind.Example:8080'],
+  ]) {
+    const label = `POST ${path} with ${value === 'null' ? 'Origin: null' : 'the Origin of a page under a name over plain HTTP'}`;
+    refused(
+      await ask(target, { label, method: 'POST', path, headers: [JSON_TYPE, origin(value)], body: JSON.stringify({ id: stored.id }) }),
+      403,
+      'forbidden',
+    );
+    count += 1;
+  }
+
+  // Reading is never refused: a link to this site has to work from anywhere.
+  const page = await ask(target, { label: 'GET /s with Origin: null', path: '/s', headers: [origin('null')] });
+  check(page.status === 200, `a page asked for with Origin: null was answered ${page.status}`);
+
+  // The refusals used nothing and destroyed nothing: the one view is still there, for a page
+  // that was loaded from an address. And a page at localhost may destroy.
+  const view = await postId(target, REVEAL, stored.id, {
+    headers: [origin('http://127.0.0.1:8080')],
+    label: `POST ${REVEAL} with the Origin of a page at an address`,
+  });
+  handedOut(view, blob, { remaining: 0 });
+  const local = await postId(target, DELETE, unknownId(), {
+    headers: [origin('http://localhost:8080')],
+    label: `POST ${DELETE} with the Origin of a page at localhost`,
+  });
+  check(local.status === 204, () => `a delete with the Origin of a page at localhost was answered ${said(local)}`);
+  return `${count} refused, and the view they asked for was still there`;
+}
+
 async function wrongMethods(target) {
   const allowed = (answer) => new Set((answer.get('allow') ?? '').split(',').map((method) => method.trim()).filter(Boolean));
   const sameSet = (set, methods) => set.size === methods.length && methods.every((method) => set.has(method));
@@ -3100,9 +3180,11 @@ async function operatorBounds(binary) {
 
 /**
  * G: one client may hold an eighth of the connections that an instance serves at a time, at
- * least one and at most 64. With ST_MAX_CONNECTIONS=16 that is two. Two connections of this
- * test that say nothing are taken and kept. A third is closed as soon as it is taken, with not
- * a byte on it, and the instance writes a line for it: why, and from where.
+ * least eight and at most 64. With ST_MAX_CONNECTIONS=16 that is eight: a browser loads a page
+ * over up to six connections at a time, and the two that an eighth of sixteen would be are
+ * too few for that. Eight connections of this test that say nothing are taken and kept. A
+ * ninth is closed as soon as it is taken, with not a byte on it, and the instance writes a
+ * line for it: why, and from where.
  *
  * (With a cap of 64 for one client whatever the instance serves, this one client held all
  * sixteen places with connections that say nothing, and nobody was ever turned away.)
@@ -3133,29 +3215,30 @@ async function connectionShare(binary) {
         socket.once('error', (error) => reject(new Failure(`the connection for ${what} failed (${errorCode(error)})`)));
       });
     try {
-      await pace(3);
+      await pace(9);
       const mark = instance.mark();
       // Connections are taken, and counted for their client, in the order in which they were
-      // made: the third finds the two before it.
-      const held = [await silent('the first connection of this client'), await silent('the second connection of this client')];
-      const third = await silent('one connection more than this client may have');
-      await withTimeout(third.whenClosed, 15_000, `${name} to close a connection beyond the two of its client`);
-      check(third.bytes === 0, `${third.bytes} bytes came on the connection that was one too many: it is closed without a word`);
+      // made: the ninth finds the eight before it.
+      const held = [];
+      for (let number = 1; number <= 8; number += 1) held.push(await silent(`connection ${number} of the eight of this client`));
+      const ninth = await silent('one connection more than this client may have');
+      await withTimeout(ninth.whenClosed, 15_000, `${name} to close a connection beyond the eight of its client`);
+      check(ninth.bytes === 0, `${ninth.bytes} bytes came on the connection that was one too many: it is closed without a word`);
       const line = await instance.waitForLine('connection_dropped', { from: mark, what: 'the line of the connection that was turned away' });
       check(
         line.json.reason === 'client_cap' && line.json.peer === '127.0.0.1' && line.json.level === 'INFO',
         'the connection_dropped line does not say, at INFO, that a connection of this host was turned away at the cap for one client',
       );
-      // The two before it are the client's own, and stay: the instance gives a connection
+      // The eight before it are the client's own, and stay: the instance gives a connection
       // ten seconds to say something. Had one of them been closed, that would have been seen
-      // before the third was, and before its line came.
+      // before the ninth was, and before its line came.
       const closed = held.filter((each) => each.closed).length;
-      check(closed === 0 && held.every((each) => each.bytes === 0), `${closed} of the client's two connections were closed with the third`);
+      check(closed === 0 && held.every((each) => each.bytes === 0), `${closed} of the client's eight connections were closed with the ninth`);
       check(instance.events('connection_dropped').length === 1, 'the instance wrote more than one line for the one connection that it turned away');
     } finally {
       for (const socket of sockets) socket.destroy();
     }
-    return 'two connections of one client were kept, the third was closed without a byte, and its line names the reason and the peer';
+    return 'eight connections of one client were kept, the ninth was closed without a byte, and its line names the reason and the peer';
   });
 }
 
@@ -4720,6 +4803,10 @@ async function main() {
     'E  POSTs with Sec-Fetch-Site: cross-site or same-site get 403 and change nothing; same-origin passes',
     () => crossSitePosts(target),
   );
+  await step(
+    'E  POSTs with the Origin of a page under a name over plain HTTP, or with Origin: null, get 403 and change nothing',
+    () => postsOfAPageUnderAName(target),
+  );
   await step('E  405 with Allow for a wrong method; OPTIONS gets 405 and grants nothing', () => wrongMethods(target));
   await step(
     'E  unknown paths under /api/ get the JSON not_found; /healthz and /readyz answer 200',
@@ -4770,7 +4857,7 @@ async function main() {
       () => operatorBounds(binary),
     );
     await step(
-      'G  ST_MAX_CONNECTIONS=16: one client holds two connections; a third is closed unanswered, and the log says why and from where',
+      'G  ST_MAX_CONNECTIONS=16: one client holds eight connections; a ninth is closed unanswered, and the log says why and from where',
       () => connectionShare(binary),
     );
     // --- T: only where the instances serve TLS themselves ---------------------------------------

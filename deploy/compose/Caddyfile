@@ -21,6 +21,23 @@
 # in compose.yaml) and reads the client address from that header. If another
 # proxy or a CDN stands in front of Caddy, list its addresses in both places:
 # "trusted_proxies" under "servers" below, and ST_TRUSTED_PROXIES.
+#
+# Each request must reach the app exactly once: a reveal that reaches it twice
+# uses two views, and a create that reaches it twice stores two items. This
+# file sets nothing that would send a request a second time:
+#
+# - No retries. "reverse_proxy" below has no "lb_retries" and no
+#   "lb_try_duration", and by Caddy's documentation retries are off without
+#   them. Should you add them, leave "lb_retry_match" as it is: Caddy then
+#   sends a POST again only if it could not connect to the app at all.
+# - No TLS early data (0-RTT), which someone on the network path can replay.
+#   By Caddy's documentation it is on for HTTP/3 listeners, and this file
+#   serves no HTTP/3 ("protocols h1 h2" below). Should you add h3, add
+#   "0rtt off" beside it.
+#
+# Both points are read from Caddy's documentation. Neither was tried against
+# a running Caddy. Another proxy needs the same two checks
+# (docs/OPERATIONS.md, section 3).
 {
 	# No admin endpoint. A changed Caddyfile needs "compose restart caddy".
 	admin off

@@ -7,10 +7,13 @@
 //!   a reverse proxy's keep-alive.
 //! - Connections are capped by a semaphore taken *before* `accept`, so at the
 //!   cap the kernel backlog absorbs the burst instead of this process.
-//! - On every listener one client may hold an eighth of the places, which is
-//!   64 connections with the default settings of the application's listener
-//!   (`limits::connections_per_client`). One more is closed as soon as it is
-//!   accepted, before anything is read from it or written to it.
+//! - On every listener one client may hold its share of the places: an
+//!   eighth, which is 64 connections with the default settings of the
+//!   application's listener, and never fewer than 8 where the listener has
+//!   as many (`limits::connections_per_client`). One more is closed as soon
+//!   as it is accepted, before anything is read from it or written to it.
+//!   Where the share is every place of the listener, none is closed for
+//!   that: a connection is counted for its client only once it has a place.
 //! - A TLS handshake has a time limit of its own, and the time that a
 //!   connection may take begins when its handshake is done.
 //! - The first read of a connection waits for what the system says of the
@@ -1872,16 +1875,16 @@ mod tests {
         });
     }
 
-    /// One client may hold an eighth of a listener's places. One more
+    /// One client may hold its share of a listener's places. One more
     /// connection is closed as soon as it is accepted, with nothing sent on
     /// it, and is served as soon as another has gone. Here that is 64 of the
-    /// 512 places that the listener of the application has by default, and
-    /// 2 of 16: on a listener of so few places a cap of 64 would let one
-    /// client have them all.
+    /// 512 places that the listener of the application has by default, 9 of
+    /// 72, and 8 of 16: an eighth of so few places would be fewer than a
+    /// browser needs to load a page.
     #[test]
     fn a_client_at_its_cap_is_turned_away_as_soon_as_it_connects() {
         in_turn(async {
-            for (places, cap) in [(512, 64), (16, 2)] {
+            for (places, cap) in [(512, 64), (72, 9), (16, 8)] {
                 // Nothing but the cap closes a connection here for want of
                 // a request.
                 let limits = Limits {
@@ -1918,7 +1921,7 @@ mod tests {
                 // The client has its share and no more: every other place
                 // of the listener is free for somebody else.
                 assert_eq!(open_connections(), idle + cap);
-                assert!(cap * 8 <= u64::try_from(places).unwrap());
+                assert!(cap < u64::try_from(places).unwrap());
 
                 // One of them goes, and the next connection is served.
                 drop(held.pop());
@@ -1930,6 +1933,55 @@ mod tests {
                 probe.write_all(HEALTH_CHECK).await.unwrap();
                 let answer = read_to_close(&mut probe).await;
                 assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+                drop(held);
+                listening.stop.send(()).unwrap();
+                tokio::time::timeout(PATIENCE, listening.serving)
+                    .await
+                    .expect("the loop ends")
+                    .unwrap();
+                assert_eq!(open_connections(), idle);
+            }
+        });
+    }
+
+    /// Where a client's share is every place of a listener, which it is of
+    /// a listener with eight places or fewer, the cap turns nobody away. A
+    /// client that has every place has no more than its share, and its next
+    /// connection is not taken while it has them: it waits, as every
+    /// connection does at the listener's own limit, and is served when
+    /// another has gone.
+    #[test]
+    fn where_the_share_is_every_place_a_client_waits_for_one() {
+        in_turn(async {
+            for places in [8_usize, 5, 1] {
+                let all = u64::try_from(places).unwrap();
+                // Nothing closes a connection here for want of a request.
+                let limits = Limits {
+                    max_connections: places,
+                    request_head: NEVER,
+                    ..default_limits()
+                };
+                let idle = open_connections();
+                let listening = listen(application(), limits).await;
+                let address = listening.address;
+
+                // Every place of the listener, held by this one client with
+                // connections that say nothing.
+                let mut held = Vec::new();
+                for _ in 0..places {
+                    held.push(TcpStream::connect(address).await.unwrap());
+                }
+                until("every place is taken", || open_connections() == idle + all).await;
+
+                // One more, with a whole request. Had it been turned away at
+                // the cap, it would be closed without an answer.
+                let mut waiting = TcpStream::connect(address).await.unwrap();
+                waiting.write_all(HEALTH_CHECK).await.unwrap();
+                assert_eq!(open_connections(), idle + all);
+                drop(held.pop());
+                let answer = read_to_close(&mut waiting).await;
+                assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"), "{places}");
 
                 drop(held);
                 listening.stop.send(()).unwrap();

@@ -1284,8 +1284,33 @@ async fn an_open_instance(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
             reply.assert_error(403, "forbidden");
         }
     }
+    // The same for a page that was loaded over plain HTTP under a name, by
+    // what it says in `Origin`: here a second line of that header, beside
+    // the one that every request of this test carries. Nothing of the name
+    // or of the port is in any line.
+    let name = secrets.canary("the host of an Origin that is refused");
+    let port = secrets.canary("what stands in the place of a port in an Origin");
+    for origin in [
+        format!("http://{name}.example"),
+        format!("HTTP://{name}:8080"),
+        format!("http://localhost:{port}"),
+        format!("http://127.0.0.1:8080@{name}"),
+    ] {
+        let other = carrier.with(&format!("Origin: {origin}"));
+        let requests = [
+            other.reveal(&id),
+            other.delete(&id),
+            other.create("", &content),
+        ];
+        for request in requests {
+            let reply = instance.send(&request).await;
+            reply.assert_error(403, "forbidden");
+        }
+    }
     // None of them used the read up or destroyed anything.
-    let own_pages = carrier.with("Sec-Fetch-Site: same-origin");
+    let own_pages = carrier
+        .with("Sec-Fetch-Site: same-origin")
+        .with("Origin: http://127.0.0.1:8080");
     let revealed = instance.send(&own_pages.reveal(&id)).await;
     assert_eq!(revealed.status, 200);
     assert!(revealed.body == content);
@@ -1380,20 +1405,20 @@ async fn what_hyper_refuses_itself(carrier: &Carrier, secrets: &mut Secrets) {
 async fn connections_without_a_request(log: &Log, carrier: &Carrier, secrets: &mut Secrets) {
     let dropped = |log: &Log| log.events("connection_dropped");
     assert!(dropped(log).is_empty());
-    // Sixteen connections at a time, of which one client may have two.
+    // Sixteen connections at a time, of which one client may have eight.
     let settings = [("ST_MAX_CONNECTIONS", "16")];
 
-    // Two connections of this host that say nothing, and stay: the service
-    // gives a head ten seconds. The third is closed as soon as it is taken,
+    // Eight connections of this host that say nothing, and stay: the service
+    // gives a head ten seconds. The ninth is closed as soon as it is taken,
     // without a byte.
     let instance = Instance::start(&settings).await;
-    let held = [
-        TcpStream::connect(instance.address).await.unwrap(),
-        TcpStream::connect(instance.address).await.unwrap(),
-    ];
-    let mut third = TcpStream::connect(instance.address).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(TcpStream::connect(instance.address).await.unwrap());
+    }
+    let mut ninth = TcpStream::connect(instance.address).await.unwrap();
     let mut sent = Vec::new();
-    tokio::time::timeout(PATIENCE, third.read_to_end(&mut sent))
+    tokio::time::timeout(PATIENCE, ninth.read_to_end(&mut sent))
         .await
         .expect("a client at its cap is turned away")
         .unwrap();

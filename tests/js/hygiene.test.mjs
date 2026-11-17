@@ -1,5 +1,6 @@
 // What seal(), open(), makeLink(), parseLink() and sanitizeFileName() leave behind when they
-// are done.
+// are done, and what the create page and the reference client leave behind when they have
+// measured a secret against the limit of an instance.
 //
 // No test can look into memory. A test can keep hold of every buffer that this code hands to
 // WebCrypto, takes from it, encodes or overwrites, and look at that buffer when the call is
@@ -18,12 +19,14 @@
 // bytes of a file that it shows, is held by static.test.mjs and pages.test.mjs.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 
-import { CryptoError, makeLink, open, parseLink, sanitizeFileName, seal } from '../../web/assets/crypto.mjs';
-import { WEB, b64url, buildFrame, hex, newKey, nodeSeal, utf8 } from './helpers.mjs';
+import { ClientError, send } from '../../examples/st.mjs';
+import { contentProblem } from '../../web/assets/create.mjs';
+import { CryptoError, makeLink, maxPlaintextBytes, open, parseLink, sanitizeFileName, seal, utf8Length } from '../../web/assets/crypto.mjs';
+import { ROOT, WEB, b64url, buildFrame, fakeServer, hex, newKey, nodeSeal, utf8 } from './helpers.mjs';
 
 const ID = '00112233445566778899aabbccddeeff';
 const ORIGIN = 'https://secrets.example';
@@ -310,6 +313,85 @@ test('sanitizeFileName() leaves no encoded copy of a name, also of one that it h
   const cut = `${'\u{6587}'.repeat(83)}.txt`;
   assert.equal(sanitizeFileName(long), cut);
   nothingEncodedIsLeft(seen, [hundred, cut], 'a name that is shortened');
+});
+
+// A text is measured against the limit of an instance before it is sealed, and so is the name
+// of a file, which takes room beside the file's bytes. To be measured in bytes, each is encoded
+// once more, outside seal(): by utf8Length() of crypto.mjs, which overwrites what it encoded.
+// The tests below hold that for the function, for the create page and for the reference
+// client, and the test after them holds that neither has an encoder of its own.
+
+test('utf8Length() leaves no encoded copy of what it measures', (t) => {
+  const seen = watch(t);
+  for (const text of ['a text that is only measured', 'notes.txt', '\u{79D8}\u{5BC6} \u{1F510}']) {
+    assert.equal(utf8Length(text), utf8(text).length);
+    nothingEncodedIsLeft(seen, [text], 'utf8Length()');
+  }
+});
+
+test('the create page leaves no encoded copy of a text or of a file name that it measures', (t) => {
+  const seen = watch(t);
+  const limit = maxPlaintextBytes(29 + 2048);
+  assert.equal(limit, 2042);
+
+  const fits = 'a text that the form may send';
+  assert.equal(contentProblem({ kind: 'text', text: fits }, limit), null);
+  nothingEncodedIsLeft(seen, [fits], 'contentProblem() of a text that fits');
+  // 1,022 characters of two bytes: within the limit by its characters, and over it in bytes.
+  const tooLong = '\u{E9}'.repeat(1022);
+  assert.match(contentProblem({ kind: 'text', text: tooLong }, limit), /too long/);
+  nothingEncodedIsLeft(seen, [tooLong], 'contentProblem() of a text that is too long');
+
+  // Of a file the page has the name and the size. The name is encoded to be measured.
+  assert.equal(contentProblem({ kind: 'file', file: { name: 'notes.txt', size: 100 } }, limit), null);
+  nothingEncodedIsLeft(seen, ['notes.txt'], 'contentProblem() of a file that fits');
+  assert.match(contentProblem({ kind: 'file', file: { name: 'notes.txt', size: 5000 } }, limit), /too large/);
+  nothingEncodedIsLeft(seen, ['notes.txt'], 'contentProblem() of a file that is too large');
+});
+
+test('the reference client leaves no encoded copy of a text or of a file name that it measures', async (t) => {
+  const server = fakeServer({ max_bytes: 29 + 2048 });
+  const options = { fetch: server.fetch };
+  const tooLarge = (error) => error instanceof ClientError && error.code === 'too_large';
+  // An address in plain HTTP. The client asks no https address for anything while the
+  // environment switches the checking of certificates off (NODE_TLS_REJECT_UNAUTHORIZED=0), as
+  // some environments do, and this test is not about that.
+  const instance = 'http://secrets.example';
+  const seen = watch(t);
+
+  // Refused for its size, before anything is sealed: all that was encoded was encoded to be
+  // measured.
+  const tooLong = '\u{E9}'.repeat(1022);
+  await assert.rejects(send(instance, { kind: 'text', text: tooLong }, options), tooLarge);
+  nothingEncodedIsLeft(seen, [tooLong], 'send() of a text that is too long');
+  await assert.rejects(send(instance, { kind: 'file', name: 'notes.txt', data: new Uint8Array(5000) }, options), tooLarge);
+  nothingEncodedIsLeft(seen, ['notes.txt'], 'send() of a file that is too large');
+  assert.equal(seen.imports.length, 0, 'nothing was sealed');
+  assert.equal(server.store.size, 0);
+
+  // Sent: measured first, then sealed, and the link made.
+  const text = 'a text that the client sends';
+  await send(instance, { kind: 'text', text }, options);
+  nothingEncodedIsLeft(seen, [text], 'send() of a text');
+  await send(instance, { kind: 'file', name: 'notes.txt', data: Uint8Array.of(1, 2, 3) }, options);
+  nothingEncodedIsLeft(seen, ['notes.txt'], 'send() of a file');
+  assert.equal(server.store.size, 2);
+});
+
+test('the pages and the reference client have one encoder between them, the one of crypto.mjs', () => {
+  // An array that another encoder made would be a copy of a text that nothing overwrites, and
+  // the spies see it only where a test happens to make the call. So the source is read, without
+  // its comments: the one encoder is made in crypto.mjs, and no other module names one.
+  const modules = readdirSync(join(WEB, 'assets'))
+    .filter((name) => name.endsWith('.mjs'))
+    .map((name) => join(WEB, 'assets', name));
+  assert.ok(modules.length >= 6);
+  for (const path of [...modules, join(ROOT, 'examples', 'st.mjs')]) {
+    const code = readFileSync(path, 'utf8').replace(/\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const naming = code.split('\n').map((line) => line.trim()).filter((line) => /TextEncoder|encodeInto/.test(line));
+    const expected = path.endsWith(join('assets', 'crypto.mjs')) ? ['const utf8 = new TextEncoder();'] : [];
+    assert.deepEqual(naming, expected, relative(ROOT, path));
+  }
 });
 
 test('crypto.mjs has the bytes of a key in the lines listed here, and in no other', () => {

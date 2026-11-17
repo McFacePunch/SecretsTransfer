@@ -17,7 +17,7 @@ Stored secrets are unreadable to the server, to its operator, and to anyone who 
 
 ## Quick start
 
-These commands run in a checkout of this repository, `https://github.com/McFacePunch/SecretsTransfer`. Each of the three ways gives an instance (a running installation) for a look on your own machine. [Running it for real](#running-it-for-real) is about instances that other people use.
+These commands run in a checkout of this repository, `https://github.com/McFacePunch/SecretsTransfer`. Each of the three ways gives an instance (a running installation) for a first look. The first two keep it on your own machine. The third, the Compose stack, publishes its ports to the network. [Running it for real](#running-it-for-real) is about instances that other people use.
 
 ### The binary
 
@@ -55,7 +55,7 @@ sh init.sh
 docker compose up -d --build
 ```
 
-This is the reference stack: Caddy terminates TLS, the server runs behind it, and Valkey holds the items. `init.sh` makes a random Valkey password and writes it into the git-ignored directory `deploy/compose/secrets/`. The stack needs Docker Engine with its Compose plugin. It answers at <https://localhost:8443> with a certificate from Caddy's local CA, and <http://localhost:8080> redirects there. Both ports are published on every address of the host. `docker compose down` removes the stack and discards the secrets that were still waiting.
+This is the reference stack: Caddy terminates TLS, the server runs behind it, and Valkey holds the items. `init.sh` makes a random Valkey password and writes it into the git-ignored directory `deploy/compose/secrets/`. The stack needs Docker Engine with its Compose plugin. It answers at <https://localhost:8443> with a certificate from Caddy's local CA, and <http://localhost:8080> redirects there. Unlike the two ways above, this one is not confined to your machine. It is the recipe for a public deployment: both ports are published on every IPv4 address of the host, where other machines can reach them. `docker compose down` removes the stack and discards the secrets that were still waiting.
 
 The header of [`compose.yaml`](deploy/compose/compose.yaml) has a warning about that certificate: take the first look in a throwaway browser profile, or accept the browser's certificate warning, and do not add Caddy's local CA to the browser you use every day. The server sends HSTS, and a browser that trusts the certificate may then insist on HTTPS for `localhost`, on every port, for two years. The same header says how to give the stack a public name and what else to know.
 
@@ -129,9 +129,9 @@ A layer-4 balancer forwards connections without reading HTTP and adds no header.
 ST_TRUSTED_PROXIES=none
 ```
 
-Add it to the settings of the first recipe if the balancer passes TLS through, or to a plain `ST_LISTEN` on a private address if the balancer terminates TLS. Without it the balancer counts as one client and is cut off at 64 connections.
+Add it to the settings of the first recipe if the balancer passes TLS through, or to a plain `ST_LISTEN` on a private address if the balancer terminates TLS. Without it the balancer counts as one client and is cut off at one client's share of the connections, which is 64 with the default settings ([Connections](docs/OPERATIONS.md#connections) has the rule).
 
-What is lost: every connection comes from the balancer, so no client address is known. The limits per client are off (the upload allowance, the rate of reveals, four transfers and 64 connections at once), and only the limits for everybody are left. `ST_CREATE_ALLOW_CIDRS` is refused at start, and the `client` field of the log holds the balancer's address. The server does not speak the PROXY protocol ([roadmap](docs/ROADMAP.md#other-deferred-work)). Several instances behind one balancer need Redis or Valkey: with memory stores they do not see each other's secrets.
+What is lost: every connection comes from the balancer, so no client address is known. The limits per client are off (the upload allowance, the rate of reveals, four transfers at once and the share of the connections), and only the limits for everybody are left. `ST_CREATE_ALLOW_CIDRS` is refused at start, and the `client` field of the log holds the balancer's address. The server does not speak the PROXY protocol ([roadmap](docs/ROADMAP.md#other-deferred-work)). Several instances behind one balancer need Redis or Valkey: with memory stores they do not see each other's secrets.
 
 ## Using it
 
@@ -152,7 +152,9 @@ echo 'correct horse battery staple' | node examples/st.mjs send http://127.0.0.1
 node examples/st.mjs receive -
 ```
 
-The first command prints the link and nothing else on standard output. The second reads a link from standard input, which keeps it out of the process list and the shell history: paste the link and press Enter. It prints the text, and says on standard error how many views are left. `node examples/st.mjs help` lists the rest, `destroy` among it.
+The first command prints the link and nothing else on standard output. The second reads a link from standard input, which keeps it out of the process list and the shell history: paste the link and press Enter. It prints the text, and says on standard error how many views are left. A file is not printed. The client saves it in the current directory as `st-received-<12 hex digits>.bin`, or in the temporary directory if it cannot write there, and says on standard error where. It also reports the name that the sender gave the file, and uses that name for nothing: `--out` chooses the path. `node examples/st.mjs help` lists the rest, `destroy` among it.
+
+While `NODE_TLS_REJECT_UNAUTHORIZED=0` is set, the client asks no `https` address for anything, because Node then accepts any certificate. A private CA is named with `NODE_EXTRA_CA_CERTS`.
 
 It keeps a secret away from altered pages only if both ends use it ([SECURITY.md](SECURITY.md#what-it-does-not-protect-against)). To write a client of your own, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes the link, the encrypted format and the API, with a test vector.
 
@@ -163,18 +165,20 @@ A browser needs a secure context (HTTPS, or the local machine), WebCrypto and Ja
 | Browser | How |
 |---|---|
 | Chrome 157 | By [`tests/browser.mjs`](tests/browser.mjs), headless, on macOS, at every commit. |
-| Firefox 160 | One headless run of the same flows against the binary, on macOS: 31 of 31 checks passed, also in a private window. That run is not a test of this repository. |
+| Firefox 160 | One headless run, against the binary, of the flows that [`tests/browser.mjs`](tests/browser.mjs) had at that time, on macOS: 31 of 31 checks passed, also in a private window. That run is not a test of this repository. Two checks that the file has gained since run in Chrome only: a second link opened in a tab that shows a secret, and the pages on an origin that is no secure context. Both were tried once in headless Firefox 160, with scripts that are not in this repository. |
 | Safari | Not tested yet. |
 
-Two things from the Firefox run are worth knowing. After **Download file**, Firefox itself opens a PDF that it has saved, in a tab of its own: that is Firefox's default for such files, not the page's doing. And a browser keeps a link that was opened in it, with its key, in its history: the reveal page clears the address bar, and no page can clear that record ("The link leaking on its way" in [SECURITY.md](SECURITY.md#what-it-does-not-protect-against)).
+A check of the pages by a person, in a window of Firefox and of Safari, is still to be done.
+
+Two things from the Firefox run are worth knowing. After **Download file**, Firefox itself opens a PDF that it has saved, in a tab of its own: that is Firefox's default for such files, not the page's doing. And a browser keeps a link that was opened in it, with its key, in its history: the reveal page clears the address bar, and no page can clear that record ("The link leaking on its way" in [SECURITY.md](SECURITY.md#what-it-does-not-protect-against)). Beside the history, a browser keeps the address that a page was opened with, the whole link, for as long as that page exists. It keeps it in one place or two that only script of the instance's own pages, or a person at the developer console, can read, and no page can clear those either ([section 3 of docs/PROTOCOL.md](docs/PROTOCOL.md#3-the-link) names them).
 
 ## Configuration, logs, metrics and limits
 
 **Configuration.** The 23 settings have names that start with `ST_`. They come from the environment, or else from the file named with `--config`, one `NAME=value` on a line, and an unknown name or a bad value stops the server at start with exit code 2. `secrets-transfer check` prints the settings in effect, with credentials removed. [Settings](docs/OPERATIONS.md#2-settings) has every one, and [`config.env.example`](deploy/systemd/config.env.example) is a file to start from.
 
-**Logs and metrics.** The log is JSON lines on standard output: a line for each API request and for each secret that is created, opened or destroyed, with a tag that follows one secret through the log and opens nothing. No id, link, key, content or file name can appear in a line; client addresses do, unless `ST_LOG_CLIENT_IP=false`. `ST_METRICS_LISTEN` switches on a second listener with Prometheus metrics, to be kept off the public network, and `/healthz` and `/readyz` are for supervisors and balancers. See [Logs](docs/OPERATIONS.md#8-logs), [Metrics](docs/OPERATIONS.md#9-metrics) and [Health checks](docs/OPERATIONS.md#10-health-checks).
+**Logs and metrics.** The log is JSON lines on standard output: a line for each secret that is created, opened or destroyed, with a tag that follows one secret through the log and opens nothing, and lines for API requests and for connections that a listener turns away at one client's cap or cuts because a time limit ran out. Of these two kinds at most 100 a second are written, and the rest are counted. No id, link, key, content or file name can appear in a line; client addresses do, unless `ST_LOG_CLIENT_IP=false`. `ST_METRICS_LISTEN` switches on a second listener with Prometheus metrics, to be kept off the public network, and `/healthz` and `/readyz` are for supervisors and balancers. See [Logs](docs/OPERATIONS.md#8-logs), [Metrics](docs/OPERATIONS.md#9-metrics) and [Health checks](docs/OPERATIONS.md#10-health-checks).
 
-**Limits.** With the defaults an item has up to 10 MiB (100 MiB is the most that can be set), lives from 60 seconds to 7 days and opens 1 to 100 times, or any number of times until it expires. One client may upload 40 MiB an hour and send 60 reveals or deletes a minute, and the memory store holds 256 MiB: a store that is full refuses new secrets and drops none. These limits hold back a careless client, not someone who has many addresses: a few addresses can keep an open instance full. See [Limits and abuse](docs/OPERATIONS.md#7-limits-and-abuse), [Sizing](docs/OPERATIONS.md#6-sizing) and "Availability" in [SECURITY.md](SECURITY.md#what-it-does-not-protect-against).
+**Limits.** With the defaults an item has up to 10 MiB (100 MiB is the most that can be set), lives from 60 seconds to 7 days and opens 1 to 100 times, or any number of times until it expires. One client has an allowance of 40 MiB of uploads, which it may use at once and which refills over an hour: seven items of the largest size in its first hour, and four an hour after that. In the same way it has 60 reveals or deletes, which refill over a minute. The memory store has a quota of 256 MiB, which holds 25 items of the largest size: a store that is full refuses new secrets and drops none. These limits slow a client down and do not keep an open instance free. One address can fill the default store in a little over five hours and keep it full, and a few addresses can use up the room for transfers. See [Limits and abuse](docs/OPERATIONS.md#7-limits-and-abuse), [Sizing](docs/OPERATIONS.md#6-sizing) and "Availability" in [SECURITY.md](SECURITY.md#what-it-does-not-protect-against).
 
 ## What it does not do
 
@@ -230,4 +234,4 @@ The pages are compiled into the binary, byte for byte as they are under `web/`. 
 
 ## Licence and security reports
 
-The licence is MIT: see [LICENSE](LICENSE). To report a vulnerability, follow [SECURITY.md](SECURITY.md#reporting-a-vulnerability).
+The licence is MIT: see [LICENSE](LICENSE). The icon of the pages (`web/favicon.ico` and the two PNG files under `web/assets/`) is made from `images/favicon_original.webp`, which is the output of an AI image generator and carries the generator's content credentials (a C2PA manifest). The logo at the top of this file, `images/logo.png`, is another picture: its file says that it was converted from a WebP image, and this repository does not hold that image. To report a vulnerability, follow [SECURITY.md](SECURITY.md#reporting-a-vulnerability).

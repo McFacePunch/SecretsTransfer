@@ -1225,8 +1225,9 @@ pub fn accept_error() {
 }
 
 /// A trusted proxy sent no usable `X-Forwarded-For`, so the request's client
-/// is not known: its per-client limits were bypassed (no client was named)
-/// or applied to the proxy's address (the name could not be read).
+/// is not known: its per-client limits were bypassed (there was no header)
+/// or applied to an address of the proxies' own list (the header named no
+/// client: it could not be read, or it named only trusted proxies).
 ///
 /// Call it for every request that consulted a per-client limit or the create
 /// allow-list, and for no other. A balancer's health probes carry no header

@@ -325,13 +325,19 @@ impl Store {
     /// not. `Ok(None)` means there is nothing to read: the item never
     /// existed, was consumed or destroyed, has expired, or was corrupt.
     ///
-    /// No backend keeps a hold on the blob that it hands out. The memory
-    /// backend makes a buffer for every read, as a copy of the blob out of
-    /// its chunks, and that buffer is as long as the blob and no longer.
-    /// The Redis backend hands out the value that its server replied with,
-    /// without the counter in its first byte: the blob is not copied, and
-    /// lies in the buffer of the reply, which is at least that one byte
-    /// longer.
+    /// No backend keeps a hold on the blob that it hands out, and from
+    /// either the blob comes in a buffer that nobody else has a hold on,
+    /// with room for `config::TRANSFER_BUFFER_MIN_BYTES` at the least,
+    /// however short the blob is: a caller may keep it for as long as a
+    /// client takes to read it, and the constant says why no such buffer is
+    /// a short one. The memory backend makes the buffer for every read, as
+    /// a copy of the blob out of its chunks. A blob that is longer than
+    /// that room has a buffer of its own length. The Redis backend hands
+    /// out the value that its server replied with, without the counter in
+    /// its first byte, where the value is as long as that room or longer:
+    /// the blob is not copied then, and lies in the buffer of the reply,
+    /// which is that one byte longer. A shorter value it copies into a
+    /// buffer with that room, and lets go of the value.
     ///
     /// `awaited` says, when it is asked, whether whoever asked for this
     /// take still waits for its result. The Redis backend asks once, when

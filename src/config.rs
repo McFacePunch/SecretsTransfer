@@ -96,6 +96,35 @@ const _: () = assert!(CHUNK_BYTES + MEMORY_CHUNK_ALLOCATOR_BYTES >= 2050);
 /// these sizes.
 pub const MEMORY_INDEX_BYTES_PER_ITEM: u64 = 248;
 
+/// The least room that the buffer of a transfer is allocated with: the
+/// buffer that an upload is read into, and the buffer that a reveal hands
+/// its blob out in. A longer blob has a buffer of its own length.
+///
+/// A client chooses how long the blob of its transfer is, and by not
+/// finishing the transfer it chooses for how long the buffer lives. musl's
+/// allocator, which the released binary uses, keeps the blocks of one size
+/// class in groups, for every size below 131,052 bytes. A group has up to
+/// 1 MiB, and goes back to the system only when every block of it is free.
+/// Buffers as long as their blobs would lie in such groups. Rounds of
+/// transfers, each round of another size, with one transfer of each group
+/// kept open, would then make the process hold a group for every open
+/// connection, where the in-flight budget counts the one buffer.
+///
+/// A block of 131,052 bytes or more lies in no group. The allocator takes
+/// it from the system by itself and gives it back when it is freed, and of
+/// such a block only the pages that were written take memory: those of the
+/// blob, and one at the end for a note of the allocator's. So every buffer
+/// of a transfer is asked for with 128 KiB at the least, and none is cut
+/// down to its blob afterwards: that would move a short one into a small
+/// block again.
+///
+/// That is a reading of the allocator's source. It has not been measured
+/// with the released binary.
+pub const TRANSFER_BUFFER_MIN_BYTES: usize = 128 * 1024;
+
+// A buffer that was smaller would lie in a group of the allocator's again.
+const _: () = assert!(TRANSFER_BUFFER_MIN_BYTES >= 131_052);
+
 /// How long a client has to send its request head.
 pub const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1330,9 +1359,11 @@ impl Config {
             Key::RedisCaFile,
             reason::CA_NEEDS_TLS,
         );
+        // The quota is the memory store's. Where a server is the store,
+        // nothing reads it: it has to be a number, and need not hold an item.
         loader.require(
-            &[Key::MemoryMaxBytes, Key::MaxSecretBytes],
-            memory_max_bytes >= quota_for(max_secret_bytes),
+            &[Key::RedisUrl, Key::MemoryMaxBytes, Key::MaxSecretBytes],
+            redis_url.is_some() || memory_max_bytes >= quota_for(max_secret_bytes),
             Key::MemoryMaxBytes,
             reason::QUOTA_TOO_SMALL,
         );
@@ -1576,36 +1607,81 @@ impl Config {
     /// A reveal is counted once: its blob is the one buffer that the store
     /// hands out. The memory backend makes that buffer for every read, as a
     /// copy of the blob out of its chunks, so each reveal that is on its way
-    /// has a buffer of its own and no reveal holds a chunk.
+    /// has a buffer of its own and no reveal holds a chunk. The Redis
+    /// backend hands out the value that its server replied with, or a copy
+    /// of a short one (see below).
     ///
-    /// These two terms count bytes: what the buffers of the transfers hold,
-    /// and not what an allocator keeps because of them. The buffer of an
-    /// upload and the buffer of a reveal have the size of their blob, so a
-    /// client chooses that size, and by not finishing its transfer it
-    /// chooses for how long the buffer lives. musl's allocator, which the
-    /// released binary uses, keeps blocks of less than about 128 KiB in
-    /// groups, each of blocks of one size and of 1 MiB at the most, and
-    /// gives a group back only when every block of it is free. A buffer
-    /// that is kept alive can so hold a group of which nothing else is in
-    /// use any more, and of all that the in-flight budget counts the buffer
-    /// alone. A transfer has one buffer that its client can keep alive and
-    /// a connection has one transfer, so no more groups are held like this
-    /// than there are connections, and none for longer than a connection
-    /// lasts ([`Config::connection_deadline`]). They are not counted here.
-    /// A buffer of 128 KiB or more lies in no group: it is taken from the
-    /// system by itself and goes back when it is freed.
+    /// These two terms count the bytes of the blobs, and the buffers of the
+    /// transfers take little more than that. The buffer of an upload and
+    /// the buffer of a reveal have room for [`TRANSFER_BUFFER_MIN_BYTES`]
+    /// at the least, however short the blob, so that the allocator of the
+    /// released binary takes each from the system by itself and gives it
+    /// back when its transfer is over: the constant says why. So no such
+    /// buffer lies in a group of blocks, where one buffer that a client
+    /// keeps alive would hold the memory of the others long after they are
+    /// gone. Of the room that a short blob leaves, the pages that nothing
+    /// is written to take no memory. What a buffer does take beyond its
+    /// blob is the rest of the pages that the blob only partly fills, the
+    /// allocator's few bytes in front of it, and one page at the end of
+    /// the block, where the allocator keeps a note: less than three pages
+    /// for each transfer, and a connection has one transfer. That is not
+    /// counted here.
+    ///
+    /// That holds for these two buffers and for nothing else of a request.
+    /// A request has other blocks whose sizes its client chooses and that
+    /// live for as long as it does: a header name that is no standard one
+    /// is copied into a block of its own length, up to 100 of them in a
+    /// head of 16 KiB, and the buffers that a connection is read into have
+    /// 8 KiB to just under 32 KiB each. Those lie in the allocator's
+    /// groups. [`CONNECTION_MEMORY_BYTES`] counts their bytes, and nothing
+    /// here counts what the allocator holds because of them.
     ///
     /// The Redis backend holds no item. What it takes in this process is
-    /// what its one connection takes, and that is counted with four times
+    /// what its one connection takes, and that is counted with seven times
     /// the largest blob, once: one command at a time is on that connection,
     /// so the copies that the client library makes exist of one item at a
-    /// time, however many operations wait. They are the command as it goes
-    /// to the socket, a buffer for what is sent, of the size of the largest
-    /// command, and a buffer for what is read, of up to twice the largest
-    /// reply. The two buffers stay for as long as the connection lives, at
-    /// the size that the largest blob gave them, so most of this is also
-    /// what a process holds that has carried a blob of that size and now
-    /// does nothing.
+    /// time, however many operations wait. A command or a reply that
+    /// carries a blob is that blob and less than 200 bytes around it, which
+    /// are not counted. Neither are the 8 KiB that each of the library's
+    /// two buffers begins with, nor what the TLS library holds where the
+    /// connection to the server is encrypted: it bounds that itself,
+    /// whatever the size of a blob, as it does for a client's connection
+    /// ([`CONNECTION_MEMORY_BYTES`]). The seven are:
+    ///
+    /// - One for the command as it goes to the socket. The library writes a
+    ///   command out into one buffer of its length, copies that into its
+    ///   buffer for what is sent, and lets go of it.
+    /// - Two for the buffer for what is sent. A command is put behind what
+    ///   was sent before it, or at the start of the buffer where it only
+    ///   has room there. The buffer grows only for a command that is longer
+    ///   than the buffer itself: to twice its size, or to what it holds of
+    ///   what was sent before and the command behind that, whichever is
+    ///   more. Either is less than twice the command.
+    /// - Four for the buffer for what is read. A reply has to lie in it
+    ///   whole before the library makes a value of it, and it arrives
+    ///   behind the replies that were read before it. When the buffer is
+    ///   full, what has arrived of the reply is moved to the start, unless
+    ///   that is more than what lies in front of it. Then the buffer
+    ///   doubles: so only while more than half of it is one reply that is
+    ///   still arriving. It was less than twice that reply then, and is
+    ///   less than four times it afterwards.
+    ///
+    /// A probe with the library's own connection, and one with this
+    /// backend, came to all of that: a buffer for what is sent of twice the
+    /// largest command less one byte; a buffer for what is read of 3.2
+    /// times the largest reply with the default size cap, and of as good as
+    /// four times with a cap of one byte more than 8 MiB; and with that
+    /// cap, the two buffers and a command on its way at seven times the cap
+    /// and 385 bytes.
+    ///
+    /// Neither buffer is made smaller or emptied while the connection
+    /// lives. So six of the seven are also what a process can hold that has
+    /// carried blobs of the largest size and now does nothing. The seventh
+    /// is there while a put is sent. While a reply is read no put is on its
+    /// way, and that is the room in which a value of less than
+    /// [`TRANSFER_BUFFER_MIN_BYTES`] exists a second time for a moment: the
+    /// backend copies it into a buffer of that size, and lets go of the
+    /// value at once.
     ///
     /// Every connection that a listener of this process can have open is
     /// counted with [`CONNECTION_MEMORY_BYTES`]: those that
@@ -1618,7 +1694,9 @@ impl Config {
             Backend::Memory => (self.memory_max_bytes / CHUNK_BYTES).saturating_mul(
                 CHUNK_BYTES + MEMORY_CHUNK_ALLOCATOR_BYTES + MEMORY_INDEX_BYTES_PER_ITEM,
             ),
-            Backend::Redis => self.max_secret_bytes.saturating_mul(4),
+            // The command on its way, the buffer for what is sent and the
+            // buffer for what is read.
+            Backend::Redis => self.max_secret_bytes.saturating_mul(1 + 2 + 4),
         };
         let redirect = self.redirect.as_ref().map_or(0, |_| REDIRECT_CONNECTIONS);
         let metrics = self.metrics_listen.map_or(0, |_| METRICS_CONNECTIONS);
@@ -3052,6 +3130,46 @@ mod tests {
         );
     }
 
+    /// The quota is the memory store's. With a server for a store nothing
+    /// reads it, so it is held to nothing there but to being a number.
+    #[test]
+    fn the_memory_quota_need_not_hold_an_item_where_a_server_is_the_store() {
+        let with = |server: Option<&'static str>, quota: &'static str| {
+            let mut settings = vec![
+                ("ST_MAX_SECRET_BYTES", "1048576"),
+                ("ST_MEMORY_MAX_BYTES", quota),
+            ];
+            settings.extend(server.map(|url| ("ST_REDIS_URL", url)));
+            from_env(&settings)
+        };
+        let too_small = [format!("ST_MEMORY_MAX_BYTES: {}", reason::QUOTA_TOO_SMALL)];
+        // One byte short of an item of 1 MiB, and next to nothing.
+        for quota in ["1054503", "2024", "1", "0"] {
+            assert_eq!(shown(with(None, quota)), too_small, "{quota}");
+            for server in ["redis://valkey:6379", "rediss://app:secret@valkey:6380/0"] {
+                let config = with(Some(server), quota).unwrap();
+                assert_eq!(config.backend(), Backend::Redis);
+                // It is kept as it was set, and `check` prints it so.
+                assert_eq!(config.memory_max_bytes.to_string(), quota);
+                assert_eq!(config.source(Key::MemoryMaxBytes), Source::Env);
+            }
+        }
+        // A value that is no number is a mistake with either store.
+        let no_number = ["environment: ST_MEMORY_MAX_BYTES: must be a whole number"];
+        for quota in ["256MiB", "-1", "18446744073709551616"] {
+            assert_eq!(shown(with(None, quota)), no_number, "{quota}");
+            let with_a_server = with(Some("redis://valkey:6379"), quota);
+            assert_eq!(shown(with_a_server), no_number, "{quota}");
+        }
+        // A server that is named wrongly is one mistake, and the quota that
+        // would be too small for the memory store is not a second one: the
+        // operator meant to have a server.
+        assert_eq!(
+            shown(with(Some("valkey:6379"), "1")),
+            ["environment: ST_REDIS_URL: must start with redis:// or rediss://"]
+        );
+    }
+
     #[test]
     fn each_half_of_the_inflight_budget_holds_one_maximum_size_item() {
         let with_budget = |budget: &'static str| {
@@ -3775,9 +3893,11 @@ mod tests {
             530_504 * (2024 + 32 + 248) + 50 * MIB * 2 + 50 * MIB + connections
         );
         // Redis: no quota in this process, whatever the setting of the
-        // other backend says. Four times the largest blob for the one
-        // connection, which is 10 MiB as it comes, and then uploads x2 +
-        // reveals x1 like the memory backend.
+        // other backend says. Seven times the largest blob for the one
+        // connection, which is 10 MiB as it comes: once for a command on
+        // its way, twice for the buffer of what is sent and four times for
+        // the buffer of what is read. Then uploads x2 + reveals x1 like the
+        // memory backend.
         let redis = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "1073741824"),
             ("ST_MAX_INFLIGHT_BYTES", "104857600"),
@@ -3786,7 +3906,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             redis.worst_case_memory_bytes(),
-            4 * 10 * MIB + 50 * MIB * 2 + 50 * MIB + connections
+            (1 + 2 + 4) * 10 * MIB + 50 * MIB * 2 + 50 * MIB + connections
         );
         // The connection's share follows the largest blob, and nothing else
         // of the ceiling does.
@@ -3800,14 +3920,15 @@ mod tests {
             .worst_case_memory_bytes()
         };
         let rest = 100 * MIB * 2 + 100 * MIB + connections;
-        assert_eq!(with_blobs_of("1048576"), 4 * MIB + rest);
-        assert_eq!(with_blobs_of("104857600"), 400 * MIB + rest);
-        assert_eq!(with_blobs_of("104857600"), 892 * MIB);
-        // The defaults with a server for the store: 40 MiB for its
+        assert_eq!(with_blobs_of("1048576"), 7 * MIB + rest);
+        assert_eq!(with_blobs_of("104857600"), 700 * MIB + rest);
+        assert_eq!(with_blobs_of("104857600"), 1192 * MIB);
+        // The defaults with a server for the store: 70 MiB for its
         // connection, 128 MiB and 64 MiB in flight, and 192 MiB for the
         // connections of the clients.
         let on_a_server = from_env(&[("ST_REDIS_URL", "redis://127.0.0.1:6379")]).unwrap();
-        assert_eq!(on_a_server.worst_case_memory_bytes(), 424 * MIB);
+        assert_eq!(on_a_server.worst_case_memory_bytes(), 454 * MIB);
+        assert_eq!(on_a_server.worst_case_memory_bytes(), 476_053_504);
         // The defaults: 2304 bytes for each of the 132,626 chunks of a
         // quota of 256 MiB, 128 MiB and 64 MiB in flight, and 192 MiB for
         // the connections. That is a little over 675 MiB.

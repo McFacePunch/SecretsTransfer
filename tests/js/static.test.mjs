@@ -292,20 +292,26 @@ test('the about page speaks of the log of the service itself, and of the one a p
     assert.ok(found, `about.html: #${id} is one hidden paragraph`);
     [, paragraphs[id]] = found;
     // The service can only speak for itself: what it writes, and what its own logs hold.
-    assert.ok(paragraphs[id].startsWith('This service keeps a log line for requests and for each secret that is created, opened or destroyed: '), id);
+    // A request, a connection that was turned away or cut off, and what a request did to a secret:
+    // each has a line.
+    assert.ok(
+      paragraphs[id].startsWith('This service keeps a log line for requests, for connections that it turns away or cuts off, and for each secret that is created, opened or destroyed: '),
+      id,
+    );
     assert.ok(paragraphs[id].includes(' Its logs never contain secrets, links, keys or file names. '), id);
     assert.ok(paragraphs[id].endsWith(` ${PROXY}`), `${id}: its last sentence is about the log that the service cannot see`);
     assert.doesNotMatch(paragraphs[id], /[Tt]his instance|\. Logs never|\. It is set up/, `${id}: nothing is claimed for the instance as a whole`);
   }
-  assert.match(paragraphs['records-with-ip'], /, and <strong>the IP address the request came from<\/strong>\. Its logs never/);
+  // The address is recorded for a request and for such a connection alike, or for neither.
+  assert.match(paragraphs['records-with-ip'], /, and <strong>the IP address the request or the connection came from<\/strong>\. Its logs never/);
   assert.doesNotMatch(paragraphs['records-with-ip'], /not to record/);
   assert.match(paragraphs['records-without-ip'], /\. The service itself is set up <strong>not to record IP addresses<\/strong>\. Its logs never/);
-  assert.doesNotMatch(paragraphs['records-without-ip'], /the IP address the request came from/);
+  assert.doesNotMatch(paragraphs['records-without-ip'], /the IP address the/);
   // The two say the same of everything but the address.
   const common = (text) =>
     text
       .replace(', a short tag', ', and a short tag')
-      .replace(', and <strong>the IP address the request came from</strong>.', '.')
+      .replace(', and <strong>the IP address the request or the connection came from</strong>.', '.')
       .replace('. The service itself is set up <strong>not to record IP addresses</strong>.', '.');
   assert.equal(common(paragraphs['records-with-ip']), common(paragraphs['records-without-ip']));
 });

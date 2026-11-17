@@ -1,10 +1,11 @@
 //! Abuse controls: who the client is, and how much one client may do.
 //!
 //! Everything here is in-process and bounded. Per-client state is keyed by
-//! [`ClientKey`]. When a trusted proxy names no client at all, the per-client
-//! limits are bypassed explicitly (see [`Client::Unknown`]) and only the
-//! global caps apply. When it names one that cannot be read, the limits fail
-//! closed: they apply to the proxy's own address (see [`resolve_client`]).
+//! [`ClientKey`]. When a trusted proxy sends no `X-Forwarded-For` at all, the
+//! per-client limits are bypassed explicitly (see [`Client::Unknown`]) and
+//! only the global caps apply. When it sends one that names no client, the
+//! limits fail closed: they apply to an address of the proxies' own list,
+//! the last one that could be read (see [`resolve_client`]).
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -25,26 +26,43 @@ use crate::telemetry::{self, Flow, Metrics};
 /// however many places the listener has.
 const MOST_CONNECTIONS_PER_CLIENT: u32 = 64;
 
+/// The fewest that one client may hold on a listener that has as many
+/// places: more than the six connections at a time over which a browser
+/// loads a page.
+const FEWEST_CONNECTIONS_PER_CLIENT: u32 = 8;
+
 /// How many of the `places` of a listener one client may hold at a time: an
-/// eighth of them, at least 1 and at most 64.
+/// eighth of them, at least 8 and at most 64, and never more than the
+/// listener has.
 ///
 /// The cap is a share and not a number of its own, because a number says
-/// nothing where the listener has no more places than that: with 64 places
-/// and 64 for each client, one address holds every place with connections
-/// that send nothing, and nobody is ever turned away. With an eighth it
-/// takes eight addresses at the least to fill a listener, however few
-/// places an operator gives it, down to eight. Below that the cap is the
-/// one place that a client has to have, and the listener is as many
-/// addresses away from full as it has places.
+/// nothing where the listener has no more places than that: with 64 for
+/// each client whatever the listener has, one address holds every place of
+/// a listener of 64 with connections that send nothing, and nobody is ever
+/// turned away. With an eighth it takes at least eight addresses to fill a
+/// listener. The listener of the application has 512 places unless the
+/// settings say otherwise, which makes this 64.
 ///
-/// The listener of the application has 512 places unless the settings say
-/// otherwise, which makes this 64. The price of a small listener is paid by
-/// browsers. One loads a page over several connections at a time, six at
-/// the most, and of a listener with fewer than 48 places a client's share
-/// is less than that: what the browser opens beyond it is turned away.
+/// The share is never less than 8, because a browser loads a page over
+/// several connections at a time, six at the most, and what it opens beyond
+/// its client's share is turned away. With the two that are an eighth of 16
+/// places a browser loses files of the pages that it loads, and with the
+/// one of 8 places hardly a page loads at all. The small listener pays for
+/// that. With fewer than 64 places, 8 are more than an eighth of them, and
+/// with 56 or fewer it takes fewer than eight addresses to fill the
+/// listener: two with 16 places, and one with 8 or fewer. That is the price
+/// of pages that load.
+///
+/// Where the share is every place of a listener, nobody is turned away at
+/// this cap. A connection is counted for its client only when the listener
+/// has a place for it, so no client can have more than there are places:
+/// connections then wait for a place, as they do at the listener's own
+/// limit.
 pub fn connections_per_client(places: usize) -> u32 {
-    let eighth = u32::try_from(places / 8).unwrap_or(u32::MAX);
-    eighth.clamp(1, MOST_CONNECTIONS_PER_CLIENT)
+    let places = u32::try_from(places).unwrap_or(u32::MAX);
+    (places / 8)
+        .clamp(FEWEST_CONNECTIONS_PER_CLIENT, MOST_CONNECTIONS_PER_CLIENT)
+        .min(places)
 }
 
 /// Blob transfers (uploads plus reveals) one client may have in progress.
@@ -226,14 +244,16 @@ pub enum Client {
 /// The outcome of client address resolution for one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolved {
-    /// The best-known address, canonical. It is the client's only when
-    /// `client` is `Known` and `unresolved` is false; otherwise it is a proxy
-    /// or balancer.
+    /// The best-known address, canonical. It is taken for the client's only
+    /// when `client` is `Known` and `unresolved` is false; otherwise it is
+    /// the balancer's, or an address inside the list of trusted proxies.
     pub address: IpAddr,
     /// Whom the per-client limits apply to.
     pub client: Client,
-    /// A trusted proxy sent no usable `X-Forwarded-For`. That is a proxy
-    /// misconfiguration and worth a warning (`client_ip_unresolved`).
+    /// A trusted proxy named no client: it sent no `X-Forwarded-For`, or one
+    /// that cannot be read, or one that names only trusted proxies. That is
+    /// a proxy misconfiguration and worth a warning
+    /// (`client_ip_unresolved`).
     pub unresolved: bool,
 }
 
@@ -246,9 +266,20 @@ impl Resolved {
         }
     }
 
+    /// A request whose header names no client, behind a trusted proxy. The
+    /// limits apply to `address`, which lies inside the list of trusted
+    /// proxies, and so to everyone whose requests arrive this way together.
+    fn held_to(address: IpAddr) -> Self {
+        Self {
+            unresolved: true,
+            ..Self::known(address)
+        }
+    }
+
     /// Whether an allow-list admits this client. A client that could not be
-    /// identified is never admitted: the address at hand is a proxy's, even
-    /// where the limits are keyed by it.
+    /// identified is never admitted: the address at hand lies inside the
+    /// list of trusted proxies, where nobody vouches for it, even where the
+    /// limits are keyed by it.
     pub fn admitted_by(&self, allowed: &[Cidr]) -> bool {
         !self.unresolved
             && matches!(self.client, Client::Known(_))
@@ -297,16 +328,23 @@ fn forwarded_entry(entry: &[u8]) -> Option<IpAddr> {
 ///    because the client wrote it.
 /// 3. Otherwise the header lines are joined and walked right to left, and the
 ///    first entry that is not a trusted proxy is the client. Entries further
-///    left were supplied by that client and are never looked at. An
-///    unparsable entry stops the walk, and the client is the last trusted
-///    hop: the limits then apply to that proxy's address, shared by everyone
-///    it forwards this way. Garbage in the header must not be a way to
-///    switch the limits off.
-/// 4. With `none`, or when the header is missing or names only proxies, the
-///    client is unknown and the per-client limits do not apply.
+///    left were supplied by that client and are never looked at.
+/// 4. A header that names no client does not switch the limits off: they
+///    then apply to an address inside the list of trusted proxies, shared
+///    by everyone whose requests arrive this way. An unparsable entry stops
+///    the walk, and the client is the last trusted hop before it, which is
+///    the peer if nothing was read. Where every entry is a trusted proxy,
+///    the client is the last entry that the walk reached, the leftmost.
+///    Neither garbage in the header nor a client whose own address lies
+///    inside the list (a list wider than the proxies, or the ranges of a
+///    CDN, which its customers share) is to be without limits.
+/// 5. With `none`, or when a trusted peer sends no header at all, the client
+///    is unknown and the per-client limits do not apply. Only a header that
+///    is missing does that. One that is there and empty is an entry that
+///    cannot be read.
 ///
-/// Behind a listed proxy, the unparsable entry of step 3 and the missing
-/// client of step 4 both set `unresolved`.
+/// Behind a listed proxy, step 4 and the missing header of step 5 both set
+/// `unresolved`.
 pub fn resolve_client<I>(peer: IpAddr, forwarded_for: I, trusted: &TrustedProxies) -> Resolved
 where
     I: IntoIterator,
@@ -332,24 +370,25 @@ where
         .iter()
         .rev()
         .flat_map(|line| line.as_ref().rsplit(|byte| *byte == b','));
-    let mut last_trusted_hop = peer;
+    // The entry that the walk read last, once it has read one: so far every
+    // entry was a trusted proxy.
+    let mut reached = None;
     for entry in entries {
         let Some(address) = forwarded_entry(entry) else {
-            return Resolved {
-                address: last_trusted_hop,
-                client: Client::Known(ClientKey::of(last_trusted_hop)),
-                unresolved: true,
-            };
+            return Resolved::held_to(reached.unwrap_or(peer));
         };
         if !any_contains(proxies, address) {
             return Resolved::known(address);
         }
-        last_trusted_hop = address;
+        reached = Some(address);
     }
-    Resolved {
-        address: last_trusted_hop,
-        client: Client::Unknown,
-        unresolved: true,
+    match reached {
+        Some(leftmost) => Resolved::held_to(leftmost),
+        None => Resolved {
+            address: peer,
+            client: Client::Unknown,
+            unresolved: true,
+        },
     }
 }
 
@@ -1116,28 +1155,85 @@ mod tests {
         assert_eq!(resolved.client, Client::Unknown);
     }
 
+    /// What a trusted peer's request resolves to when its header names no
+    /// client: every row is unresolved, and only the request without a
+    /// header is without a client.
     #[test]
     fn a_trusted_peer_without_a_usable_header_is_unresolved() {
+        let trusted = proxies(&["10.0.0.0/8", "2001:db8:ffff::/48"]);
+        let peer = "10.0.0.1";
+        // (the header lines, and the address that the limits apply to)
+        let rows: [(&[&str], Option<&str>); 16] = [
+            // No header: nobody is named, and nobody is limited.
+            (&[], None),
+            // One trusted entry: that address is the client.
+            (&["10.0.0.2"], Some("10.0.0.2")),
+            (&["10.1.2.3"], Some("10.1.2.3")),
+            // Also where it is the peer's own.
+            (&["10.0.0.1"], Some("10.0.0.1")),
+            // Several trusted entries: the walk goes on to the leftmost.
+            (&["10.0.0.4, 10.0.0.3"], Some("10.0.0.4")),
+            (&["10.0.0.5, 10.0.0.4, 10.0.0.3"], Some("10.0.0.5")),
+            (&["10.0.0.5", "10.0.0.4", "10.0.0.3"], Some("10.0.0.5")),
+            (&["10.0.0.5,10.0.0.4", " 10.0.0.3\t"], Some("10.0.0.5")),
+            // In every spelling that an entry may have.
+            (&["10.0.0.6:4711, 10.0.0.3"], Some("10.0.0.6")),
+            (&["[::ffff:10.0.0.6]:4711"], Some("10.0.0.6")),
+            (&["2001:db8:ffff::7, 10.0.0.3"], Some("2001:db8:ffff::7")),
+            // An entry that cannot be read ends the walk at the last one
+            // that could be, which is a trusted one here as well.
+            (&["garbage, 10.0.0.4, 10.0.0.3"], Some("10.0.0.4")),
+            (&["203.0.113.7, unknown, 10.0.0.3"], Some("10.0.0.3")),
+            // A header line that is empty is not a missing header. It is an
+            // entry that cannot be read, and nothing was read before it.
+            (&[""], Some(peer)),
+            (&["", ""], Some(peer)),
+            (&[" ", "\t"], Some(peer)),
+        ];
+        for (lines, limited) in rows {
+            let resolved = resolve_client(ip(peer), lines, &trusted);
+            let expected = Resolved {
+                address: ip(limited.unwrap_or(peer)),
+                client: limited.map_or(Client::Unknown, known),
+                unresolved: true,
+            };
+            assert_eq!(resolved, expected, "{lines:?}");
+        }
+        // An entry to the left that is no trusted proxy is the client, and
+        // that is no row of this table: it is resolved.
+        let named = resolve_client(ip(peer), ["203.0.113.7, 10.0.0.4, 10.0.0.3"], &trusted);
+        assert_eq!(named, Resolved::known(ip("203.0.113.7")));
+    }
+
+    /// A client whose own address lies inside the list of proxies has the
+    /// limits of one client like every other: its address is its key.
+    #[tokio::test(start_paused = true)]
+    async fn a_header_of_trusted_addresses_does_not_switch_the_limits_off() {
         let trusted = proxies(&["10.0.0.0/8"]);
-        let resolved = resolve_client(ip("10.0.0.1"), NO_HEADER, &trusted);
+        let behind_proxy =
+            |header: &'static str| resolve_client(ip("10.0.0.1"), [header], &trusted).client;
+        let limits = RateLimits::new(64 * KIB, 2);
+        let transfers = ClientCounters::new(1);
+
+        assert_eq!(limits.reveal(behind_proxy("10.1.2.3")), Ok(()));
+        // The same client through one proxy more, and with a port.
         assert_eq!(
-            resolved,
-            Resolved {
-                address: ip("10.0.0.1"),
-                client: Client::Unknown,
-                unresolved: true,
-            }
+            limits.reveal(behind_proxy("10.1.2.3:4711, 10.0.0.2")),
+            Ok(())
         );
-        // Every entry is a proxy: the walk ends at the outermost one.
-        let resolved = resolve_client(ip("10.0.0.1"), ["10.0.0.4, 10.0.0.3"], &trusted);
-        assert_eq!(
-            resolved,
-            Resolved {
-                address: ip("10.0.0.4"),
-                client: Client::Unknown,
-                unresolved: true,
-            }
-        );
+        assert_eq!(limits.reveal(behind_proxy("10.1.2.3")), Err(RetryAfter(30)));
+        let upload = limits.reserve_upload(behind_proxy("10.1.2.3"), 29).unwrap();
+        assert!(limits.reserve_upload(behind_proxy("10.1.2.3"), 29).is_err());
+        let _held = transfers.try_acquire(behind_proxy("10.1.2.3")).unwrap();
+        assert!(transfers.try_acquire(behind_proxy("10.1.2.3")).is_none());
+        upload.keep();
+
+        // Another address inside the list is another client.
+        assert_eq!(limits.reveal(behind_proxy("10.1.2.4")), Ok(()));
+        assert!(limits.reserve_upload(behind_proxy("10.1.2.4"), 29).is_ok());
+        assert!(transfers.try_acquire(behind_proxy("10.1.2.4")).is_some());
+        // What stands to the left of it is the leftmost, and the client.
+        assert_eq!(limits.reveal(behind_proxy("10.1.2.5, 10.1.2.3")), Ok(()));
     }
 
     #[test]
@@ -1233,6 +1329,13 @@ mod tests {
         let unreadable = resolve_client(ip("10.0.0.1"), ["203.0.113.7:port"], &trusted);
         assert_eq!(unreadable.client, known("10.0.0.1"));
         assert!(!unreadable.admitted_by(&proxy_listed));
+        // And when the header names only addresses of the proxies' list: an
+        // address inside that list is limited as a client, and is never
+        // admitted as one on its own word.
+        let trusted_only = resolve_client(ip("10.0.0.1"), ["10.1.2.3, 10.0.0.2"], &trusted);
+        assert_eq!(trusted_only.client, known("10.1.2.3"));
+        assert!(!trusted_only.admitted_by(&proxy_listed));
+        assert!(!trusted_only.admitted_by(&[cidr("10.1.2.3")]));
     }
 
     // ----- client keys -----
@@ -1613,24 +1716,35 @@ mod tests {
 
     // ----- per-client counters -----
 
-    /// One client may hold an eighth of a listener's places, at least 1 and
-    /// at most 64: the table, written out a second time. The three listeners
-    /// of a service with the default settings have 512, 64 and 16 places.
+    /// One client may hold an eighth of a listener's places, at least 8 and
+    /// at most 64, and never more than the listener has: the table, written
+    /// out a second time. The three listeners of a service with the default
+    /// settings have 512, 64 and 16 places.
     #[test]
     fn one_client_may_hold_an_eighth_of_a_listeners_places() {
         for (places, cap) in [
             (512, 64),
             (64, 8),
-            (16, 2),
-            // Rounded down, and never to nothing: a client has to have one.
-            (0, 1),
+            (16, 8),
+            // Never more than the listener has: with eight places or fewer
+            // the share is all of them.
+            (0, 0),
             (1, 1),
-            (7, 1),
-            (8, 1),
-            (15, 1),
-            (17, 2),
-            (23, 2),
-            (24, 3),
+            (2, 2),
+            (5, 5),
+            (7, 7),
+            (8, 8),
+            // Never less than eight where the listener has as many.
+            (9, 8),
+            (15, 8),
+            (17, 8),
+            (48, 8),
+            (63, 8),
+            (71, 8),
+            // An eighth, rounded down.
+            (72, 9),
+            (79, 9),
+            (80, 10),
             (100, 12),
             (256, 32),
             (511, 63),
@@ -1643,13 +1757,18 @@ mod tests {
         ] {
             assert_eq!(connections_per_client(places), cap, "{places} places");
         }
-        // Never all of a listener that has two places or more, so that one
-        // address alone cannot fill it, and never more than an eighth of
-        // one that has eight or more.
-        for places in 2..=1024_usize {
+        for places in 0..=1024_usize {
             let cap = usize::try_from(connections_per_client(places)).unwrap();
-            assert!(cap < places, "{places} places");
-            assert!(places < 8 || cap * 8 <= places, "{places} places");
+            // Never more than the places, and never fewer than the smaller
+            // of 8 and the places: what a browser needs, where the
+            // listener has it.
+            assert!(cap <= places, "{places} places");
+            assert!(cap >= places.min(8), "{places} places");
+            // Never more than an eighth of a listener of 64 places or more,
+            // so that it takes eight addresses to fill one, and never more
+            // than 64.
+            assert!(places < 64 || cap * 8 <= places, "{places} places");
+            assert!(cap <= 64, "{places} places");
         }
     }
 
@@ -1658,7 +1777,17 @@ mod tests {
     #[test]
     fn the_caps_are_a_share_of_the_connections_and_4_transfers() {
         let client = known("203.0.113.7");
-        for (places, cap) in [(512, 64), (64, 8), (16, 2), (10, 1), (1, 1), (65_535, 64)] {
+        let rows = [
+            (512, 64),
+            (72, 9),
+            (64, 8),
+            (16, 8),
+            (8, 8),
+            (5, 5),
+            (1, 1),
+            (65_535, 64),
+        ];
+        for (places, cap) in rows {
             let connections = ClientCounters::connections(places);
             let held: Vec<_> = (0..cap)
                 .map(|_| connections.try_acquire(client).unwrap())

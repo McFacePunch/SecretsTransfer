@@ -1,19 +1,29 @@
 # Build output
 /target/
-# The static binary exported from the image build (see Containerfile).
+# The static binary exported from the image build (see Containerfile): the
+# directory, and the archive that nerdctl on macOS writes in its place.
 /dist/
+/binary.tar
 
 # Key material and local secrets must never be committed.
 *.pem
 *.key
 *.p12
 *.pfx
-.env
-.env.*
-!.env.example
-# A filled-in copy of deploy/systemd/config.env.example holds the store's password.
-config.env
-/deploy/compose/secrets/
+# A file of settings holds the store's password: a filled-in copy of
+# deploy/systemd/config.env.example, and the app.env and valkey.env that
+# deploy/compose/init.sh writes. So does a copy of one that was put aside
+# under another name (config.env.bak, app.env.saved). The examples hold no
+# password and stay tracked.
+*.env
+*.env.*
+!*.env.example
+# The ACL file that init.sh writes, wherever a copy of it lies.
+users.acl
+# The directory of those three files, and a copy of it under another name
+# (secrets.bak, secrets-old). No pattern knows every name that a copy can be
+# given: keep copies of credentials outside the checkout.
+/deploy/compose/secrets*/
 
 # Editors and OS
 .vscode/

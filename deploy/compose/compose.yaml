@@ -125,6 +125,12 @@ services:
       public: {}
       edge:
         ipv4_address: 172.16.251.14 # edge address
+    # There is no "user" line: Caddy runs as user 0 inside its container, as
+    # its image has it. What is left to that user is what follows: every
+    # capability is dropped but NET_BIND_SERVICE, for the ports below 1024
+    # (80, and 443 in a real deployment), no new privileges, and a read-only
+    # file system. Running Caddy as another user has not been tried on this
+    # image, so none is set.
     read_only: true
     cap_drop:
       - ALL
@@ -170,12 +176,14 @@ services:
       - ALL
     security_opt:
       - no-new-privileges
-    # The app's own worst case with the default settings is 424 MiB
-    # (4 x ST_MAX_SECRET_BYTES for its one connection to Valkey, plus
+    # The app's own worst case with the default settings is 454 MiB
+    # (7 x ST_MAX_SECRET_BYTES for its one connection to Valkey, plus
     # ST_MAX_INFLIGHT_BYTES x 1.5, plus 384 KiB for each of
     # ST_MAX_CONNECTIONS; "secrets-transfer check" prints it as the memory
     # ceiling). The limit has to be at least that ceiling plus 128 MiB for
     # the process itself: 768 MiB is above that with the default settings.
+    # What the kernel holds for the app's sockets counts against this limit
+    # as well and is in neither number (docs/OPERATIONS.md, section 6).
     # No swap and no core dump, so nothing it holds reaches a disk.
     mem_limit: 768m
     memswap_limit: 768m
@@ -225,6 +233,15 @@ services:
     # until the script runs again for the next read. maxmemory plus
     # 3 x ST_MAX_SECRET_BYTES leaves a margin (docs/OPERATIONS.md, section 6):
     # 512 MiB is well above that with the defaults.
+    # That rule counts what Valkey has allocated, and this limit counts what
+    # the kernel holds for the container, which can be more. Memory that
+    # expired secrets leave behind is not given back while it is shared with
+    # a secret that is still there (fragmentation), and with secrets of
+    # chosen sizes and lifetimes it can come to several times what is
+    # allocated. Watch used_memory_rss and mem_fragmentation_ratio ("info
+    # memory", as in the header of this file) against this limit. Active
+    # defragmentation is Valkey's setting against it, and valkey.conf says
+    # why it is not switched on there.
     # If this limit is hit, Valkey is killed and every pending secret is lost.
     # No swap and no core dump, so stored secrets never reach a disk.
     mem_limit: 512m
