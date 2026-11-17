@@ -65,8 +65,8 @@ use rustls::{
 };
 use secrets_transfer::{
     VERSION, assets,
-    config::{Config, MEMORY_ITEM_OVERHEAD},
-    store::redis::START_UP_WAIT,
+    config::Config,
+    store::{memory::CHUNK_BYTES, redis::START_UP_WAIT},
     telemetry::LOG_KEYS,
 };
 use serde_json::Value;
@@ -803,10 +803,11 @@ fn check_prints_every_setting_with_its_source() {
     assert_eq!(lines[0], "ST_LISTEN=127.0.0.1:8080 (default)");
     assert_eq!(lines[22], "ST_CONTACT=ops@example.com (file)");
     assert_eq!(lines[23], "storage backend: memory");
-    // 704 MiB: the quota of 256 MiB and a quarter of it, of the 128 MiB in
-    // flight the upload half twice and the reveal half once, and 384 KiB for
-    // each of the 512 connections.
-    assert_eq!(lines[24], "memory ceiling: 738197504 bytes");
+    // A little over 675 MiB: 2304 bytes for each of the 132,626 chunks that
+    // the quota of 256 MiB holds, of the 128 MiB in flight the upload half
+    // twice and the reveal half once, and 384 KiB for each of the 512
+    // connections.
+    assert_eq!(lines[24], "memory ceiling: 708223488 bytes");
 
     // It is what the service would start with: the same loader, given the
     // same file and the same environment, renders the same.
@@ -936,10 +937,10 @@ fn check_shows_the_listeners_that_are_asked_for_and_listens_on_nothing() {
     ] {
         assert!(lines.contains(&expected.as_str()), "{expected}");
     }
-    // 734 MiB. The two listeners have 64 and 16 connections of their own,
-    // which are counted like the 512 of the application's: 30 MiB more than
-    // without them.
-    assert_eq!(lines[24], "memory ceiling: 769654784 bytes");
+    // The two listeners have 64 and 16 connections of their own, which are
+    // counted like the 512 of the application's: 30 MiB more than the
+    // 708223488 bytes without them.
+    assert_eq!(lines[24], "memory ceiling: 739680768 bytes");
 }
 
 /// Two listeners cannot have one address. Settings that say so can never
@@ -1413,21 +1414,20 @@ fn the_service_ends_cleanly_on_sigint_as_well() {
 }
 
 /// The store that the service builds has the quota of the settings: here
-/// room for one secret of the largest size, to the byte.
+/// room for one secret of the largest size, to the byte. That secret has
+/// 32 times the 2016 bytes that a chunk holds and 1024 more, so it takes 33
+/// chunks.
 #[test]
 fn the_service_stores_as_much_as_its_quota_holds() {
-    let quota = (65_536 + MEMORY_ITEM_OVERHEAD).to_string();
+    let quota = 33 * CHUNK_BYTES;
     let mut service = Service::start(
         &[],
         &[
             ("ST_MAX_SECRET_BYTES", "65536"),
-            ("ST_MEMORY_MAX_BYTES", &quota),
+            ("ST_MEMORY_MAX_BYTES", &quota.to_string()),
         ],
     );
-    assert_eq!(
-        service.log[0]["memory_max_bytes"],
-        65_536 + MEMORY_ITEM_OVERHEAD
-    );
+    assert_eq!(service.log[0]["memory_max_bytes"], quota);
     let create = |service: &Service, len: usize| {
         service.post(
             "/api/v1/secrets?reads=1",

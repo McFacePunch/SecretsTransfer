@@ -1305,6 +1305,65 @@ mod tests {
         assert!(!expects_continue(&headers(&["200-ok"])));
     }
 
+    /// A request body in the pieces that a test has cut it into.
+    struct Pieces(std::collections::VecDeque<Bytes>);
+
+    impl hyper::body::Body for Pieces {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            let piece = self.0.pop_front();
+            Poll::Ready(piece.map(|piece| Ok(hyper::body::Frame::data(piece))))
+        }
+    }
+
+    /// What a create hands to the store is one buffer of exactly the length
+    /// that the upload declared, and nobody else has a hold on any of it.
+    /// That length is what the in-flight budget has counted for the upload,
+    /// and what the memory ceiling counts its buffer as: a buffer with room
+    /// to spare would be more than either knows of. Nor is it a piece of
+    /// the request body. A piece is a slice of a read buffer of the
+    /// connection, and would keep all of that buffer for as long as the
+    /// store takes.
+    ///
+    /// Only a store without a backend lets a test see that buffer. The
+    /// real ones copy the blob out of it and let go of it.
+    #[tokio::test]
+    async fn the_store_is_handed_one_buffer_of_exactly_the_declared_length() {
+        let state = state(&[], Some(Failure::Error(StoreError::Full)));
+        let app = router(Arc::clone(&state));
+        // Every piece of a body is a slice of this one buffer, as the
+        // pieces of a real body are slices of a read buffer. The test keeps
+        // its hold on it, so a piece that was handed on would be shared.
+        let sent = Bytes::from(blob(1000));
+        // In one piece, in two, and in many.
+        for piece_len in [1000, 999, 500, 7] {
+            let cuts = (0..sent.len()).step_by(piece_len);
+            let pieces = cuts.map(|from| sent.slice(from..sent.len().min(from + piece_len)));
+            let peer = SocketAddr::new(PEER.parse().unwrap(), 40_000);
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/secrets")
+                .extension(ConnectInfo(peer))
+                .header("content-type", OCTET_STREAM)
+                .header("content-length", sent.len())
+                .body(Body::new(Pieces(pieces.collect())))
+                .unwrap();
+            send(&app, request).await.assert_error(507, "storage_full");
+
+            let handed = state.store().buffer_of_the_last_put().unwrap();
+            assert!(handed == sent, "{piece_len}");
+            let buffer = handed
+                .try_into_mut()
+                .expect("the buffer of an upload is shared with nobody");
+            assert_eq!(buffer.capacity(), sent.len(), "{piece_len}");
+        }
+    }
+
     #[test]
     fn a_lifetime_is_rounded_up_to_whole_seconds() {
         assert_eq!(whole_seconds(Duration::ZERO), 0);

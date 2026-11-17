@@ -60,7 +60,10 @@
 //!   that could drop a secret, or that it is not allowed to use as a store.
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -118,12 +121,16 @@ impl Failure {
     }
 }
 
-/// The state of [`Store::Failing`]: how its operations end, and how many of
-/// them were asked for.
+/// The state of [`Store::Failing`]: how its operations end, how many of
+/// them were asked for, and the buffer of the last put.
 #[cfg(test)]
 pub struct Failing {
     failure: Failure,
     calls: AtomicUsize,
+    /// No backend keeps the buffer that a put hands it. This one does, so
+    /// that a test can look at what the HTTP layer has made of an upload:
+    /// nothing else ever gets to see that buffer.
+    last_put: Mutex<Option<Bytes>>,
 }
 
 #[cfg(test)]
@@ -132,6 +139,12 @@ impl Failing {
     async fn call<T>(&self) -> Result<T, StoreError> {
         self.calls.fetch_add(1, Relaxed);
         self.failure.end().await
+    }
+
+    /// A put: its buffer is kept, and then it is a call like any other.
+    async fn put(&self, blob: Bytes) -> Result<(), StoreError> {
+        *self.last_put.lock().unwrap() = Some(blob);
+        self.call().await
     }
 }
 
@@ -142,6 +155,7 @@ impl Store {
         Store::Failing(Failing {
             failure,
             calls: AtomicUsize::new(0),
+            last_put: Mutex::new(None),
         })
     }
 
@@ -154,6 +168,18 @@ impl Store {
                 panic!("only a store without a backend counts its calls")
             }
             Store::Failing(failing) => failing.calls.load(Relaxed),
+        }
+    }
+
+    /// The buffer that the last put handed to a store without a backend.
+    /// It is taken out of the store, so whoever asks has the only hold on
+    /// it that the store had.
+    pub fn buffer_of_the_last_put(&self) -> Option<Bytes> {
+        match self {
+            Store::Memory(_) | Store::Redis(_) => {
+                panic!("only a store without a backend keeps the buffer of a put")
+            }
+            Store::Failing(failing) => failing.last_put.lock().unwrap().take(),
         }
     }
 }
@@ -237,12 +263,10 @@ impl Store {
     /// set back nor a host that is suspended, which stops the monotonic
     /// clock, keeps an item readable for longer: see [`memory`].
     ///
-    /// The memory backend keeps `blob` itself and counts its length against
-    /// the quota, so `blob` has to be a buffer of its own, and no larger
-    /// than its length. A slice of a larger buffer, such as a frame of a
-    /// request body, keeps all of that buffer alive, and so does a buffer
-    /// that was allocated with room to grow. The quota sees none of the
-    /// rest.
+    /// The memory backend copies `blob` into chunks of its own, which is
+    /// what the quota counts ([`memory`]), and lets go of the buffer before
+    /// it returns, whether it has stored the item or refused it. Nothing of
+    /// an item is ever in a buffer that a caller made.
     ///
     /// The Redis backend has the server count the lifetime, in whole
     /// milliseconds and rounded up. It copies `blob` into the command that
@@ -259,7 +283,7 @@ impl Store {
             Store::Memory(store) => store.put(key, blob, reads, ttl),
             Store::Redis(store) => store.put(key, blob, reads, ttl).await,
             #[cfg(test)]
-            Store::Failing(failing) => failing.call().await,
+            Store::Failing(failing) => failing.put(blob).await,
         }
     }
 
@@ -267,6 +291,14 @@ impl Store {
     /// deletes the item if that was its last read or lowers its counter if
     /// not. `Ok(None)` means there is nothing to read: the item never
     /// existed, was consumed or destroyed, has expired, or was corrupt.
+    ///
+    /// No backend keeps a hold on the blob that it hands out. The memory
+    /// backend makes a buffer for every read, as a copy of the blob out of
+    /// its chunks, and that buffer is as long as the blob and no longer.
+    /// The Redis backend hands out the value that its server replied with,
+    /// without the counter in its first byte: the blob is not copied, and
+    /// lies in the buffer of the reply, which is at least that one byte
+    /// longer.
     pub async fn take(&self, key: &StoreKey) -> Result<Option<Taken>, StoreError> {
         match self {
             Store::Memory(store) => Ok(store.take(key)),

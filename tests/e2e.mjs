@@ -2797,9 +2797,11 @@ async function uploadLimit(binary) {
 }
 
 async function storeFull(binary) {
-  // Room for three blobs of 1053 bytes: each is charged its length and 1024 bytes.
-  const settings = { ST_MEMORY_MAX_BYTES: '8192', ST_MAX_SECRET_BYTES: '4096', ST_UPLOAD_BYTES_PER_HOUR: '0', ST_REVEALS_PER_MIN: '0' };
-  return onInstance(binary, 'the instance with ST_MEMORY_MAX_BYTES=8192', settings, { hsts: hstsByItself() }, async (instance, target) => {
+  // Room for three blobs of 1053 bytes: the store keeps a blob in chunks that hold 2016 bytes
+  // and counts 2024 bytes for each, and 6072 bytes are three of them. That is also what the
+  // largest secret of these settings takes.
+  const settings = { ST_MEMORY_MAX_BYTES: '6072', ST_MAX_SECRET_BYTES: '4096', ST_UPLOAD_BYTES_PER_HOUR: '0', ST_REVEALS_PER_MIN: '0' };
+  return onInstance(binary, 'the instance with ST_MEMORY_MAX_BYTES=6072', settings, { hsts: hstsByItself() }, async (instance, target) => {
     const query = '?ttl=300&reads=1';
     const kept = [];
     for (const nth of ['first', 'second', 'third']) {

@@ -64,9 +64,9 @@ use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use secrets_transfer::{
     app::{AppState, router},
     assets,
-    config::{Config, ConfigError, MEMORY_ITEM_OVERHEAD, TlsFiles},
+    config::{Config, ConfigError, TlsFiles},
     server::{Limits, TlsConfig, serve},
-    store::{RedisStore, Store, Unfit},
+    store::{RedisStore, Store, Unfit, memory::CHUNK_BYTES},
     telemetry::{self, LOG_KEYS, StoreWarning},
     tls::{self, Reloader},
 };
@@ -1160,8 +1160,8 @@ async fn rate_limits(carrier: &Carrier, secrets: &mut Secrets) {
 /// A store with room for one secret: the second is refused, and nothing is
 /// dropped to make room for it.
 async fn a_full_store(carrier: &Carrier, secrets: &mut Secrets) {
-    // What one secret of the largest size is charged, whatever the overhead.
-    let quota = (1024 + MEMORY_ITEM_OVERHEAD).to_string();
+    // What one secret of the largest size is charged: one chunk.
+    let quota = CHUNK_BYTES.to_string();
     let instance = Instance::start(&[
         ("ST_MAX_SECRET_BYTES", "1024"),
         ("ST_MAX_INFLIGHT_BYTES", "2048"),

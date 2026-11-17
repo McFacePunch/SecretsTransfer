@@ -13,11 +13,14 @@
 //! `TEST_REDIS_URL` names.
 //!
 //! The second part, `memory_only`, pins what only the memory backend has: a
-//! byte quota, a monotonic clock that a test can stop, and buffers that are
-//! shared instead of copied. Its other clock, the wall clock, cannot be
-//! reached from here. What a jump of that clock does to an item is pinned by
-//! the unit tests in `src/store/memory.rs`, which bring a wall clock of
-//! their own.
+//! quota that is counted in chunks, a monotonic clock that a test can stop,
+//! and blobs that are copied into the store and out of it. Its other clock,
+//! the wall clock, cannot be reached from here. What a jump of that clock
+//! does to an item is pinned by the unit tests in `src/store/memory.rs`,
+//! which bring a wall clock of their own. So is what the sweeper drops and
+//! when: an expired item is gone for every operation whether it was dropped
+//! or not, and whether it is still held shows in the metrics alone, which
+//! belong to the whole process here.
 //!
 //! The third part, `redis_only`, pins what only the Redis backend has: what
 //! it stores on its server and what it makes of what it finds there, and
@@ -57,8 +60,11 @@ use std::{
 
 use bytes::Bytes;
 use secrets_transfer::{
-    config::{Config, MEMORY_ITEM_OVERHEAD, RedisConfig},
-    store::{MemoryStore, RedisStore, Store, StoreError, Taken},
+    config::{Config, RedisConfig},
+    store::{
+        MemoryStore, RedisStore, Store, StoreError, Taken,
+        memory::{CHUNK_BYTES, CHUNK_DATA},
+    },
     telemetry::{self, StoreErrorKind},
     types::{ReadCount, Reads, SecretId, StoreKey},
 };
@@ -967,14 +973,11 @@ async fn takes_racing_deletes_have_exactly_one_winner(store: &Store, length: Rac
 mod memory_only {
     use super::*;
 
-    /// What an item of `len` bytes costs against the quota.
-    const fn charge(len: u64) -> u64 {
-        len + MEMORY_ITEM_OVERHEAD
-    }
-
-    /// A blob of exactly the length that is charged `charge`.
-    fn pattern_charged(charge: u64) -> Bytes {
-        pattern(usize::try_from(charge - MEMORY_ITEM_OVERHEAD).unwrap())
+    /// What an item of `len` bytes costs against the quota: a chunk for
+    /// every [`CHUNK_DATA`] bytes or part of them, and one for an empty blob.
+    fn charge(len: usize) -> u64 {
+        let chunks = len.div_ceil(CHUNK_DATA).max(1);
+        u64::try_from(chunks).unwrap() * CHUNK_BYTES
     }
 
     /// More than any test here stores.
@@ -1119,8 +1122,12 @@ mod memory_only {
         assert_all_but_a_moment_is_left(take(&store, &key).await.expires_in, 30 * 24 * HOUR);
     }
 
+    /// The sweeper comes round every thirty seconds, beside whatever else
+    /// the store is asked to do. It takes nothing that is live, and it
+    /// never ends by itself. (What it does drop cannot be seen from here:
+    /// the unit tests of the store pin that.)
     #[tokio::test(start_paused = true)]
-    async fn the_sweeper_drops_expired_items_that_nobody_asks_for() {
+    async fn maintenance_takes_nothing_live_and_never_ends_by_itself() {
         // Room for three items of a hundred bytes, and not a byte more.
         let store = Arc::new(with_quota(3 * charge(100)));
         let sweeper = tokio::spawn({
@@ -1130,27 +1137,23 @@ mod memory_only {
         // The sweeper starts its first wait now, so it sweeps at 30 s, 60 s, ...
         tokio::task::yield_now().await;
 
-        let (first, second, third) = (pattern(100), pattern(100), pattern(100));
-        for (blob, ttl) in [(&first, 10), (&second, 10), (&third, 45)] {
+        let third = fresh_key();
+        for (key, ttl) in [(&fresh_key(), 10), (&fresh_key(), 10), (&third, 45)] {
             store
-                .put(&fresh_key(), blob.clone(), ONCE, seconds(ttl))
+                .put(key, pattern(100), limited(2), seconds(ttl))
                 .await
                 .unwrap();
         }
 
-        // After 29 seconds two items have been dead for a while. Nothing has
-        // asked for them, and the store still holds their buffers.
-        tokio::time::sleep(seconds(29)).await;
-        assert!(!first.is_unique());
-        assert!(!second.is_unique());
-        // The sweep at 30 seconds lets go of them, and of nothing else.
-        tokio::time::sleep(seconds(2)).await;
-        assert!(first.is_unique());
-        assert!(second.is_unique());
-        assert!(!third.is_unique());
-
-        // Their room is free: two more items fit, and no third, because the
-        // item that is still live keeps its place.
+        // After the sweep at 30 seconds two items have been dead for a
+        // while and the third is as it was.
+        tokio::time::sleep(seconds(31)).await;
+        assert_eq!(store.items_lost_at_shutdown(), Some(1));
+        let taken = take(&store, &third).await;
+        assert_eq!(taken.blob, pattern(100));
+        assert_eq!(taken.expires_in, seconds(14));
+        // The room of the two is free: two more items fit, and no third,
+        // because the item that is still live keeps its place.
         for _ in 0..2 {
             store
                 .put(&fresh_key(), pattern(100), ONCE, HOUR)
@@ -1162,12 +1165,15 @@ mod memory_only {
             Err(StoreError::Full)
         );
 
-        // The next sweep, at 60 seconds, finds the item that expired at 45.
-        tokio::time::sleep(seconds(28)).await;
-        assert!(!third.is_unique());
-        tokio::time::sleep(seconds(2)).await;
-        assert!(third.is_unique());
+        // The sweep at 60 seconds finds the item that expired at 45, and
+        // leaves the two that have an hour.
+        tokio::time::sleep(seconds(30)).await;
+        assert_gone(&store, &third).await;
         assert_eq!(store.items_lost_at_shutdown(), Some(2));
+        store
+            .put(&fresh_key(), pattern(100), ONCE, HOUR)
+            .await
+            .unwrap();
         // Maintenance never ends by itself.
         assert!(!sweeper.is_finished());
     }
@@ -1201,21 +1207,49 @@ mod memory_only {
     // ----- quota -----
 
     #[tokio::test(start_paused = true)]
-    async fn every_item_is_charged_its_length_plus_the_overhead() {
-        // An empty blob costs the overhead and nothing else.
-        let exact = with_quota(MEMORY_ITEM_OVERHEAD);
+    async fn every_item_is_charged_the_chunks_that_it_takes() {
+        // An empty blob takes one chunk, and a quota that is a byte short of
+        // a chunk holds nothing at all.
+        let exact = with_quota(CHUNK_BYTES);
         exact
             .put(&fresh_key(), Bytes::new(), ONCE, HOUR)
             .await
             .unwrap();
-        let short = with_quota(MEMORY_ITEM_OVERHEAD - 1);
+        let short = with_quota(CHUNK_BYTES - 1);
         assert_eq!(
             short.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
             Err(StoreError::Full)
         );
 
-        // Three items of a hundred bytes need three times the charge of
-        // one, whatever reads they allow.
+        // A chunk holds `CHUNK_DATA` bytes, and a byte more takes another.
+        for (len, chunks) in [
+            (1, 1),
+            (CHUNK_DATA, 1),
+            (CHUNK_DATA + 1, 2),
+            (3 * CHUNK_DATA, 3),
+            (3 * CHUNK_DATA + 1, 4),
+        ] {
+            assert_eq!(charge(len), chunks * CHUNK_BYTES, "{len} bytes");
+            let exact = with_quota(charge(len));
+            let key = fresh_key();
+            exact.put(&key, pattern(len), ONCE, HOUR).await.unwrap();
+            // That was all the room there is.
+            assert_eq!(
+                exact.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
+                Err(StoreError::Full),
+                "{len} bytes"
+            );
+            assert_eq!(take(&exact, &key).await.blob, pattern(len));
+            let short = with_quota(charge(len) - 1);
+            assert_eq!(
+                short.put(&fresh_key(), pattern(len), ONCE, HOUR).await,
+                Err(StoreError::Full),
+                "{len} bytes"
+            );
+        }
+
+        // Three items of a hundred bytes need three chunks, whatever reads
+        // they allow.
         for (quota, fit) in [(3 * charge(100), 3), (3 * charge(100) - 1, 2)] {
             let store = with_quota(quota);
             let mut stored = 0;
@@ -1232,35 +1266,46 @@ mod memory_only {
 
     #[tokio::test(start_paused = true)]
     async fn an_item_that_exactly_fills_the_room_fits_and_one_byte_more_does_not() {
-        let store = with_quota(charge(100) + charge(388));
+        // Three chunks.
+        let store = with_quota(3 * CHUNK_BYTES);
         let (first, second) = (fresh_key(), fresh_key());
         store.put(&first, pattern(100), ONCE, HOUR).await.unwrap();
-        // What is left is room for a blob of 388 bytes, to the byte.
+        // What is left is two chunks: room for a blob of twice `CHUNK_DATA`
+        // bytes, to the byte.
         assert_eq!(
-            store.put(&second, pattern(389), ONCE, HOUR).await,
+            store
+                .put(&second, pattern(2 * CHUNK_DATA + 1), ONCE, HOUR)
+                .await,
             Err(StoreError::Full)
         );
-        store.put(&second, pattern(388), ONCE, HOUR).await.unwrap();
+        store
+            .put(&second, pattern(2 * CHUNK_DATA), ONCE, HOUR)
+            .await
+            .unwrap();
         // Now there is no room at all, not even for nothing.
         assert_eq!(
             store.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
             Err(StoreError::Full)
         );
         assert_eq!(take(&store, &first).await.blob, pattern(100));
-        assert_eq!(take(&store, &second).await.blob, pattern(388));
+        assert_eq!(take(&store, &second).await.blob, pattern(2 * CHUNK_DATA));
 
         // The same for an item that has the store to itself.
-        let alone = with_quota(charge(744));
+        let alone = with_quota(CHUNK_BYTES);
         assert_eq!(
-            alone.put(&first, pattern(745), ONCE, HOUR).await,
+            alone.put(&first, pattern(CHUNK_DATA + 1), ONCE, HOUR).await,
             Err(StoreError::Full)
         );
-        alone.put(&first, pattern(744), ONCE, HOUR).await.unwrap();
+        alone
+            .put(&first, pattern(CHUNK_DATA), ONCE, HOUR)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_full_store_refuses_the_put_and_leaves_everything_as_it_was() {
-        // Room for the two items below, and one byte short of a third.
+        // Room for the two items below, and one byte short of a chunk for a
+        // third.
         let store = with_quota(charge(100) + charge(200) + charge(100) - 1);
         let (counted, unlimited, refused) = (fresh_key(), fresh_key(), fresh_key());
         store
@@ -1273,7 +1318,7 @@ mod memory_only {
             .unwrap();
         assert_eq!(take(&store, &counted).await.remaining, Some(limited(2)));
 
-        // This needs one byte more than is left.
+        // This needs a chunk, and what is left is a byte short of one.
         let blob = pattern(100);
         assert_eq!(
             store.put(&refused, blob.clone(), ONCE, HOUR).await,
@@ -1338,55 +1383,42 @@ mod memory_only {
 
     #[tokio::test(start_paused = true)]
     async fn a_put_that_only_fits_once_expired_items_are_dropped_succeeds() {
-        // Room for four items of a hundred bytes.
+        // Room for four items of a hundred bytes: four chunks.
         let store = with_quota(4 * charge(100));
-        let (short, also_short, long) = (pattern(100), pattern(100), pattern(100));
         let (long_key, fourth, large) = (fresh_key(), fresh_key(), fresh_key());
+        for reads in [ONCE, Reads::Unlimited] {
+            store
+                .put(&fresh_key(), pattern(100), reads, seconds(10))
+                .await
+                .unwrap();
+        }
         store
-            .put(&fresh_key(), short.clone(), ONCE, seconds(10))
-            .await
-            .unwrap();
-        store
-            .put(
-                &fresh_key(),
-                also_short.clone(),
-                Reads::Unlimited,
-                seconds(10),
-            )
-            .await
-            .unwrap();
-        store
-            .put(&long_key, long.clone(), ONCE, seconds(100))
+            .put(&long_key, pattern(100), ONCE, seconds(100))
             .await
             .unwrap();
 
-        // Two items expire. A put that fits as things are leaves them where
-        // they are: they are in nobody's way.
+        // Two items expire. A put that fits as things are needs nothing of
+        // theirs.
         advance(seconds(10)).await;
-        store.put(&fourth, pattern(100), ONCE, HOUR).await.unwrap();
-        assert!(!short.is_unique());
-        assert!(!also_short.is_unique());
+        store.put(&fourth, pattern(101), ONCE, HOUR).await.unwrap();
 
-        // The store is full now, and this needs the room of both expired
+        // The store is full now, and this needs the chunks of both expired
         // items, to the byte. No sweeper runs here: the put drops them.
-        let two_rooms = pattern_charged(2 * charge(100));
+        let two_chunks = pattern(2 * CHUNK_DATA);
         store
-            .put(&large, two_rooms.clone(), ONCE, HOUR)
+            .put(&large, two_chunks.clone(), ONCE, HOUR)
             .await
             .unwrap();
-        assert!(short.is_unique());
-        assert!(also_short.is_unique());
 
         // The live items were never candidates. Nothing has expired now, so
         // the store is simply full.
-        assert!(!long.is_unique());
         assert_eq!(
             store.put(&fresh_key(), Bytes::new(), ONCE, HOUR).await,
             Err(StoreError::Full)
         );
-        assert_eq!(take(&store, &long_key).await.blob, long);
-        assert_eq!(take(&store, &fourth).await.blob, pattern(100));
-        assert_eq!(take(&store, &large).await.blob, two_rooms);
+        assert_eq!(take(&store, &long_key).await.blob, pattern(100));
+        assert_eq!(take(&store, &fourth).await.blob, pattern(101));
+        assert_eq!(take(&store, &large).await.blob, two_chunks);
     }
 
     /// Looking for room and taking it are one step: however many puts arrive
@@ -1431,7 +1463,6 @@ mod memory_only {
         });
         tokio::task::yield_now().await;
 
-        let (first, second) = (pattern(10), pattern(10));
         assert_eq!(
             store
                 .put(&fresh_key(), pattern(10), ONCE, Duration::MAX)
@@ -1439,23 +1470,23 @@ mod memory_only {
             Err(StoreError::Unavailable(StoreErrorKind::Internal))
         );
         store
-            .put(&fresh_key(), first.clone(), ONCE, seconds(10))
+            .put(&fresh_key(), pattern(10), ONCE, seconds(10))
             .await
             .unwrap();
         assert_eq!(
             store.put(&fresh_key(), pattern(10), ONCE, HOUR).await,
             Err(StoreError::Full)
         );
-        // A put drops the expired item to make room, and the sweep at 30
-        // seconds drops the one that took its place and expired at 20.
+        // A put drops the expired item to make room: there is room for one
+        // and no more. The sweep at 30 seconds drops the one that took its
+        // place and expired at 20.
         tokio::time::sleep(seconds(10)).await;
         store
-            .put(&fresh_key(), second.clone(), ONCE, seconds(10))
+            .put(&fresh_key(), pattern(10), ONCE, seconds(10))
             .await
             .unwrap();
-        assert!(first.is_unique());
         tokio::time::sleep(seconds(21)).await;
-        assert!(second.is_unique());
+        assert_eq!(store.items_lost_at_shutdown(), Some(0));
         assert!(!sweeper.is_finished());
 
         log.assert_silent();
@@ -1463,47 +1494,47 @@ mod memory_only {
 
     // ----- buffers -----
 
+    /// The store keeps a blob in chunks of its own. So it copies what a put
+    /// brings and lets go of the buffer, and it hands out a buffer of its
+    /// own for every read, which nobody else holds and which nothing that
+    /// the store does later can change.
     #[tokio::test(start_paused = true)]
-    async fn a_blob_is_shared_with_the_store_and_never_copied() {
+    async fn a_blob_is_copied_into_the_store_and_out_of_it() {
         let store = with_quota(ROOMY);
         let key = fresh_key();
-        let blob = pattern(4_096);
+        let len = 3 * CHUNK_DATA + 100;
+        let blob = pattern(len);
         store
             .put(&key, blob.clone(), limited(2), HOUR)
             .await
             .unwrap();
-        // The store holds the buffer it was given.
-        assert!(!blob.is_unique());
-
-        // A read hands out the same buffer, and the store keeps its hold on
-        // it while a read is left.
-        let first = take(&store, &key).await;
-        assert_eq!(first.blob.as_ptr(), blob.as_ptr());
-        drop(first);
-        assert!(!blob.is_unique());
-
-        // The last read takes the buffer out of the store.
-        let last = take(&store, &key).await;
-        assert_eq!(last.blob.as_ptr(), blob.as_ptr());
-        drop(last);
+        // The store has no hold on the buffer it was given.
         assert!(blob.is_unique());
 
-        // A refused put, a delete and an expiry let go of it as well.
-        store.put(&key, blob.clone(), ONCE, HOUR).await.unwrap();
+        // Two reads that are both still held are two buffers, and neither
+        // is the one that was put. The store has no hold on them either.
+        let first = take(&store, &key).await.blob;
+        let last = take(&store, &key).await.blob;
+        assert!(first == blob && last == blob);
+        assert_ne!(first.as_ptr(), blob.as_ptr());
+        assert_ne!(first.as_ptr(), last.as_ptr());
+        assert!(first.is_unique() && last.is_unique());
+
+        // The last read took the item out. The next one of that size gets
+        // its chunks, and what was read before is not changed by that.
+        let other = Bytes::from(vec![0xEE; len]);
+        store.put(&key, other.clone(), ONCE, HOUR).await.unwrap();
+        assert!(first == blob && last == blob);
+
+        // A refused put lets go of its buffer as well, and so does one
+        // whose item is destroyed or expires.
         assert_eq!(
             store.put(&key, blob.clone(), ONCE, HOUR).await,
             Err(StoreError::Conflict)
         );
-        assert!(store.delete(&key).await.unwrap());
         assert!(blob.is_unique());
-        store
-            .put(&key, blob.clone(), ONCE, seconds(1))
-            .await
-            .unwrap();
-        advance(seconds(1)).await;
-        assert!(!blob.is_unique());
-        assert!(store.take(&key).await.unwrap().is_none());
-        assert!(blob.is_unique());
+        assert!(other.is_unique());
+        assert!(take(&store, &key).await.blob == other);
     }
 }
 

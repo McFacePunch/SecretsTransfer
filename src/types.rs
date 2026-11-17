@@ -142,7 +142,10 @@ impl<'de> Deserialize<'de> for SecretId {
 ///
 /// The store never sees the id, so a dump of the store (or of its key space)
 /// contains no working link.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// The keys have an order because the memory store keeps its index sorted.
+/// The order means nothing beyond that.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoreKey([u8; 32]);
 
 impl StoreKey {

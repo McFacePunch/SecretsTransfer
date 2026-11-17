@@ -21,7 +21,10 @@ use std::{
 
 use crate::{
     limits::{Cidr, CidrError, MIN_UPLOAD_CHARGE, Resolved, TrustedProxies},
-    store::redis::{Refusal, Unusable},
+    store::{
+        memory::{CHUNK_BYTES, quota_for},
+        redis::{Refusal, Unusable},
+    },
     telemetry::{self, ProxyMode, Startup, TlsFailure},
     tls,
     types::{ReadCount, Reads},
@@ -47,41 +50,51 @@ pub const MIN_TTL_SECS: u64 = 60;
 /// The largest `ST_MAX_TTL_SECS`: 30 days.
 pub const MAX_TTL_CEILING_SECS: u64 = 30 * 24 * 60 * 60;
 
-/// What the memory store charges for each item on top of its length, so that
-/// its quota bounds the memory that the stored items take and not only the
-/// bytes of their blobs.
+/// What the allocator takes for one chunk of the memory store beyond the
+/// chunk itself. It is a term of [`Config::worst_case_memory_bytes`].
 ///
-/// It is the most that the smallest item can cost, worked out for the
-/// standard library's hash map as it is today (hashbrown: a table with a
-/// power of two of buckets, of which at most 7/8 are in use):
+/// A chunk has 2,024 bytes ([`CHUNK_BYTES`]) and lies in a block of 2,032 of
+/// musl's allocator, which the released binary uses. The allocator makes
+/// such blocks in groups: of 2, 4, 8 and 16 while few of them are in use,
+/// and of 32 from then on. A group has 16 bytes of the allocator in front
+/// and takes whole pages, which with pages of 4 KiB are 4, 8, 16, 32 and
+/// 64 KiB: 2,048 bytes for each block, whatever the size of the group. The
+/// allocator's record of a group is kept apart and has 40 bytes, which for
+/// a group of 32 is little more than one for each block. So a chunk takes
+/// 2,050 bytes in all, 26 more than it has, and 32 are counted.
 ///
-/// - 775 bytes for its share of the map's table. A bucket is 112 bytes, the
-///   32-byte key and the 80-byte item, and has one control byte. A table of
-///   N buckets is replaced by one of 2N when an insert finds no free slot
-///   while more than half of the capacity of 7N/8 is in use. That is the
-///   case in a full table, and also in a half-full one in which items have
-///   come and gone: the slot of an item that has gone is often free again
-///   only in a new table. While the items are moved, both tables exist. So
-///   there are 3N buckets for as few as 7N/16 items, 48/7 for each of them,
-///   and 48/7 x 113 = 775. A table whose items have gone would have more:
-///   the store gives it back before that (`Inner::removed` in
-///   `store/memory.rs`).
-/// - 24 bytes for what its blob takes beyond its length: the smallest blob
-///   has 29 bytes and fills a 48-byte slot of musl's allocator, whose own
-///   records come to about 5 bytes a slot.
-/// - 53 bytes for the header that `Bytes` allocates when a buffer comes to
-///   be shared, as it is by a read that leaves reads behind: 40 bytes at
-///   the most, in another such slot.
+/// The last group of all need not be full, and takes its pages all the
+/// same. That is 31 blocks at the most, whatever the quota, and it is not
+/// counted.
+pub const MEMORY_CHUNK_ALLOCATOR_BYTES: u64 = 32;
+
+// A chunk that was smaller would leave more of its 2,050 bytes to the
+// allocator than is counted.
+const _: () = assert!(CHUNK_BYTES + MEMORY_CHUNK_ALLOCATOR_BYTES >= 2050);
+
+/// The most that the index of the memory store takes for one item. It is a
+/// term of [`Config::worst_case_memory_bytes`], which counts it once for
+/// every chunk: an item can be as small as one chunk, so a store can hold
+/// as many items as it has chunks, and no more.
 ///
-/// That is 852 bytes, and 1024 leaves a sixth of itself as a margin. A test
-/// in `store/memory.rs` fails when a bucket grows beyond 112 bytes.
+/// It is worked out for the standard library's B-tree as it is today, with
+/// nodes for 11 entries (`store/memory.rs` says why the index is one):
 ///
-/// Measured on Linux with musl, a store filled to its quota with 29-byte
-/// blobs took 0.41 of the quota at the most while it was filled, and 0.81
-/// when its table then grew under a churn of reads and puts. With 512 bytes
-/// charged, the second number is 1.58. What no constant covers is said in
-/// `store/memory.rs`.
-pub const MEMORY_ITEM_OVERHEAD: u64 = 1024;
+/// - A leaf holds 11 keys of 32 bytes and 11 items of 48, the address of
+///   its parent and two small numbers: 896 bytes. An inner node holds the
+///   addresses of 12 children as well: 992 bytes.
+/// - Every node but the root holds at least 5 entries, however the items
+///   came and went. So a tree has no more than one node for every 5 items,
+///   and one more while its root holds fewer. With every node counted as an
+///   inner one, that is 992 / 5 bytes for each item, a little under 199.
+/// - An allocator hands out more than it is asked for. The size classes of
+///   musl's are a quarter apart at the most, and 992 / 5 with a quarter
+///   more is 248. (What musl takes for a node of either size is a block of
+///   1,008 bytes in 1,024 of memory, which comes to 205 for each item.)
+///
+/// A test in `store/memory.rs` fails when a key or an item grows beyond
+/// these sizes.
+pub const MEMORY_INDEX_BYTES_PER_ITEM: u64 = 248;
 
 /// How long a client has to send its request head.
 pub const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -345,8 +358,7 @@ mod reason {
     pub const ALLOW_LIST_UNENFORCEABLE: &str =
         "cannot be enforced with ST_TRUSTED_PROXIES=none: no client address is known";
     pub const CA_NEEDS_TLS: &str = "requires an ST_REDIS_URL that starts with rediss://";
-    pub const QUOTA_TOO_SMALL: &str =
-        "must hold at least one item of ST_MAX_SECRET_BYTES plus 1024 bytes";
+    pub const QUOTA_TOO_SMALL: &str = "must hold at least one item of ST_MAX_SECRET_BYTES: an item is kept in pieces of 2016 bytes and takes 2024 bytes for each piece";
     pub const INFLIGHT_TOO_SMALL: &str =
         "must be at least twice ST_MAX_SECRET_BYTES: uploads and reveals each get half";
     pub const DEFAULT_TTL: &str = "must be between 60 and ST_MAX_TTL_SECS";
@@ -1304,7 +1316,7 @@ impl Config {
         );
         loader.require(
             &[Key::MemoryMaxBytes, Key::MaxSecretBytes],
-            memory_max_bytes >= max_secret_bytes.saturating_add(MEMORY_ITEM_OVERHEAD),
+            memory_max_bytes >= quota_for(max_secret_bytes),
             Key::MemoryMaxBytes,
             reason::QUOTA_TOO_SMALL,
         );
@@ -1519,18 +1531,47 @@ impl Config {
     /// exist of it at the worst moment, and what the connections take
     /// besides.
     ///
-    /// The memory store is counted at five quarters of its quota. The quota
-    /// bounds what the items are charged, and an allocator hands out more
-    /// than it is asked for: the size classes of musl's, which the released
-    /// binary uses, are up to a quarter apart (see `store/memory.rs`).
+    /// The memory store is counted by its chunks: as many as the quota
+    /// holds at [`CHUNK_BYTES`] each, and for every one of them the chunk,
+    /// what the allocator takes for it ([`MEMORY_CHUNK_ALLOCATOR_BYTES`])
+    /// and the most that the index takes for an item
+    /// ([`MEMORY_INDEX_BYTES_PER_ITEM`]), because an item can be as small as
+    /// one chunk. The store never has more chunks than that, whatever was
+    /// stored and for how long, but for the moment in which it gives them
+    /// back (see `store/memory.rs`). It gives them back only when it holds
+    /// no item, so this is also what a store takes that was full once and
+    /// has held a single item ever since.
     ///
-    /// An upload is counted twice, on either backend. For the memory
-    /// backend it is held as received frames and as the one buffer handed
-    /// to the store. For the Redis backend that buffer is copied into the
-    /// command that stores it, and is then given back: two while the
-    /// command is built, and one while the command waits for its turn. A
-    /// reveal is counted once: its blob is the buffer that the store hands
-    /// out.
+    /// An upload is counted twice, on either backend. It is held as
+    /// received frames and as the one buffer that is handed to the store.
+    /// The memory backend copies that buffer into chunks while the buffer
+    /// still exists, and gives it back then: the chunks are the store's
+    /// and are counted with it, whether they hold a blob or nothing. The
+    /// Redis backend copies the buffer into the command that stores it, and
+    /// gives it back then: two while the command is built, and one while
+    /// the command waits for its turn.
+    ///
+    /// A reveal is counted once: its blob is the one buffer that the store
+    /// hands out. The memory backend makes that buffer for every read, as a
+    /// copy of the blob out of its chunks, so each reveal that is on its way
+    /// has a buffer of its own and no reveal holds a chunk.
+    ///
+    /// These two terms count bytes: what the buffers of the transfers hold,
+    /// and not what an allocator keeps because of them. The buffer of an
+    /// upload and the buffer of a reveal have the size of their blob, so a
+    /// client chooses that size, and by not finishing its transfer it
+    /// chooses for how long the buffer lives. musl's allocator, which the
+    /// released binary uses, keeps blocks of less than about 128 KiB in
+    /// groups, each of blocks of one size and of 1 MiB at the most, and
+    /// gives a group back only when every block of it is free. A buffer
+    /// that is kept alive can so hold a group of which nothing else is in
+    /// use any more, and of all that the in-flight budget counts the buffer
+    /// alone. A transfer has one buffer that its client can keep alive and
+    /// a connection has one transfer, so no more groups are held like this
+    /// than there are connections, and none for longer than a connection
+    /// lasts ([`Config::connection_deadline`]). They are not counted here.
+    /// A buffer of 128 KiB or more lies in no group: it is taken from the
+    /// system by itself and goes back when it is freed.
     ///
     /// The Redis backend holds no item. What it takes in this process is
     /// what its one connection takes, and that is counted with four times
@@ -1552,9 +1593,9 @@ impl Config {
     /// counted with.
     pub fn worst_case_memory_bytes(&self) -> u64 {
         let store = match self.backend() {
-            Backend::Memory => self
-                .memory_max_bytes
-                .saturating_add(self.memory_max_bytes / 4),
+            Backend::Memory => (self.memory_max_bytes / CHUNK_BYTES).saturating_mul(
+                CHUNK_BYTES + MEMORY_CHUNK_ALLOCATOR_BYTES + MEMORY_INDEX_BYTES_PER_ITEM,
+            ),
             Backend::Redis => self.max_secret_bytes.saturating_mul(4),
         };
         let redirect = self.redirect.as_ref().map_or(0, |_| REDIRECT_CONNECTIONS);
@@ -1668,6 +1709,7 @@ fn transfer_time(bytes: u64, bytes_per_second: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::memory::CHUNK_DATA;
 
     const NO_ENV: [(&str, &str); 0] = [];
 
@@ -2952,22 +2994,32 @@ mod tests {
 
     #[test]
     fn the_memory_quota_holds_at_least_one_maximum_size_item() {
-        // One item of 1 MiB with its overhead, to the byte.
-        let least = MIB + MEMORY_ITEM_OVERHEAD;
-        let with_quota = |quota: u64| {
+        let with = |largest: u64, quota: u64| {
             from_env(&[
-                ("ST_MAX_SECRET_BYTES", "1048576"),
+                ("ST_MAX_SECRET_BYTES", &largest.to_string()),
                 ("ST_MEMORY_MAX_BYTES", &quota.to_string()),
             ])
         };
-        // The message names the overhead, so it has to follow the constant.
-        assert_eq!(
-            shown(with_quota(least - 1)),
-            [format!(
-                "ST_MEMORY_MAX_BYTES: must hold at least one item of ST_MAX_SECRET_BYTES plus {MEMORY_ITEM_OVERHEAD} bytes"
-            )]
-        );
-        assert_eq!(with_quota(least).unwrap().memory_max_bytes, least);
+        // The message names the two sizes of a chunk, so it has to follow
+        // the constants.
+        let refused = [format!(
+            "ST_MEMORY_MAX_BYTES: must hold at least one item of ST_MAX_SECRET_BYTES: an item is kept in pieces of {CHUNK_DATA} bytes and takes {CHUNK_BYTES} bytes for each piece"
+        )];
+        // An item of 1 MiB is 520 pieces of 2016 bytes and 256 bytes of one
+        // more. The quota has to have 2024 bytes for each of the 521, to
+        // the byte.
+        let least = 521 * 2024;
+        assert_eq!(shown(with(MIB, least - 1)), refused);
+        assert_eq!(with(MIB, least).unwrap().memory_max_bytes, least);
+        // A piece that is begun counts like a whole one: three pieces hold
+        // 6048 bytes, and one byte more takes a fourth.
+        assert_eq!(shown(with(6048, 3 * 2024 - 1)), refused);
+        assert!(with(6048, 3 * 2024).is_ok());
+        assert_eq!(shown(with(6049, 4 * 2024 - 1)), refused);
+        assert!(with(6049, 4 * 2024).is_ok());
+        // The smallest secret there can be takes a piece as well.
+        assert_eq!(shown(with(29, 2023)), refused);
+        assert!(with(29, 2024).is_ok());
         // The default quota is too small for nothing the cap allows.
         assert!(
             from_env(&[
@@ -3626,7 +3678,9 @@ mod tests {
     fn worst_case_memory_depends_on_the_backend() {
         // What 512 connections take, which is the default number of them.
         let connections = 512 * CONNECTION_MEMORY_BYTES;
-        // Memory: the quota and a quarter + uploads x2 + reveals x1.
+        // Memory: the chunks of the quota, each with the allocator's share
+        // and an entry of the index, + uploads x2 + reveals x1. A quota of
+        // 1 GiB is 530,504 chunks of 2024 bytes.
         let memory = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "1073741824"),
             ("ST_MAX_INFLIGHT_BYTES", "104857600"),
@@ -3634,7 +3688,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             memory.worst_case_memory_bytes(),
-            1280 * MIB + 50 * MIB * 2 + 50 * MIB + connections
+            530_504 * (2024 + 32 + 248) + 50 * MIB * 2 + 50 * MIB + connections
         );
         // Redis: no quota in this process, whatever the setting of the
         // other backend says. Four times the largest blob for the one
@@ -3670,10 +3724,24 @@ mod tests {
         // connections of the clients.
         let on_a_server = from_env(&[("ST_REDIS_URL", "redis://127.0.0.1:6379")]).unwrap();
         assert_eq!(on_a_server.worst_case_memory_bytes(), 424 * MIB);
-        // The defaults: 320 MiB for a quota of 256 MiB, 128 MiB and 64 MiB
-        // in flight, and 192 MiB for the connections.
+        // The defaults: 2304 bytes for each of the 132,626 chunks of a
+        // quota of 256 MiB, 128 MiB and 64 MiB in flight, and 192 MiB for
+        // the connections. That is a little over 675 MiB.
         let default = Config::load(None, NO_ENV).unwrap();
-        assert_eq!(default.worst_case_memory_bytes(), 704 * MIB);
+        assert_eq!(
+            default.worst_case_memory_bytes(),
+            132_626 * 2304 + 384 * MIB
+        );
+        assert_eq!(default.worst_case_memory_bytes(), 708_223_488);
+        // The largest secrets that the settings allow, with room in flight
+        // for one upload and one reveal of them: the store's term is the
+        // same, and 300 MiB are in flight.
+        let largest = from_env(&[
+            ("ST_MAX_SECRET_BYTES", "104857600"),
+            ("ST_MAX_INFLIGHT_BYTES", "209715200"),
+        ])
+        .unwrap();
+        assert_eq!(largest.worst_case_memory_bytes(), 821_469_696);
         // Absurd numbers saturate instead of wrapping.
         let huge = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "18446744073709551615"),
@@ -3683,11 +3751,13 @@ mod tests {
         assert_eq!(huge.worst_case_memory_bytes(), u64::MAX);
     }
 
-    /// The memory store takes more than its quota says: a quota that is no
-    /// multiple of four is still counted with the quarter of it, rounded
-    /// down, and the other terms do not move with it.
+    /// The memory store is counted by the chunks that its quota holds, and
+    /// each chunk with more than its own size: what the allocator takes for
+    /// it, and an entry of the index. What a quota has beyond its last
+    /// whole chunk is not counted, because the store makes nothing of it,
+    /// and the other terms do not move with the quota.
     #[test]
-    fn worst_case_memory_counts_the_memory_quota_at_five_quarters() {
+    fn worst_case_memory_counts_the_memory_store_by_its_chunks() {
         let ceiling = |quota: u64| {
             from_env(&[
                 ("ST_MAX_SECRET_BYTES", "1024"),
@@ -3696,10 +3766,18 @@ mod tests {
             .unwrap()
             .worst_case_memory_bytes()
         };
-        let rest = ceiling(4096) - 5120;
-        assert_eq!(ceiling(8192), rest + 10_240);
-        assert_eq!(ceiling(8195), rest + 8195 + 2048);
-        assert_eq!(ceiling(1_000_000), rest + 1_250_000);
+        let each = CHUNK_BYTES + MEMORY_CHUNK_ALLOCATOR_BYTES + MEMORY_INDEX_BYTES_PER_ITEM;
+        assert_eq!(
+            (MEMORY_CHUNK_ALLOCATOR_BYTES, MEMORY_INDEX_BYTES_PER_ITEM),
+            (32, 248)
+        );
+        // What is in flight and what the connections take, with the defaults.
+        let rest = 384 * MIB;
+        assert_eq!(ceiling(CHUNK_BYTES), rest + each);
+        assert_eq!(ceiling(2 * CHUNK_BYTES - 1), rest + each);
+        assert_eq!(ceiling(2 * CHUNK_BYTES), rest + 2 * each);
+        // A million bytes are 494 chunks and 144 bytes.
+        assert_eq!(ceiling(1_000_000), rest + 494 * each);
     }
 
     /// Every connection that the operator allows is counted, whatever the
@@ -3747,12 +3825,12 @@ mod tests {
                 alone + 80 * CONNECTION_MEMORY_BYTES
             );
         }
-        // With both, the defaults come to 734 MiB in place of 704.
+        // With both, the defaults come to 30 MiB more than without them.
         assert_eq!(80 * CONNECTION_MEMORY_BYTES, 30 * MIB);
         let both = [redirect[0], redirect[1], metrics[0]];
         assert_eq!(
             from_env(&both).unwrap().worst_case_memory_bytes(),
-            734 * MIB
+            708_223_488 + 30 * MIB
         );
         // The most connections that the settings allow, and those on top.
         let most = [("ST_MAX_CONNECTIONS", "65535"), metrics[0]];

@@ -1401,8 +1401,16 @@ mod tests {
     /// has expired and that nobody asks for again is dropped by the sweeper,
     /// which comes round every thirty seconds. And a service that is asked
     /// to stop does so with exit code 0.
+    ///
+    /// Whether a store still holds an expired item shows in its metrics
+    /// and nowhere else, and those are the metrics of the whole process. So
+    /// this runs in a process of its own, where no other test has a store.
     #[tokio::test(start_paused = true)]
     async fn the_service_runs_the_stores_maintenance_until_it_is_asked_to_stop() {
+        let name = "the_service_runs_the_stores_maintenance_until_it_is_asked_to_stop";
+        if alone(name).is_some() {
+            return;
+        }
         let (config, state) = instance(&[]);
         let blob = Bytes::from(vec![0x01; 64]);
         let key = SecretId::generate().unwrap().store_key();
@@ -1410,9 +1418,18 @@ mod tests {
         let ten_seconds = Duration::from_secs(10);
         state
             .store()
-            .put(&key, blob.clone(), once, ten_seconds)
+            .put(&key, blob, once, ten_seconds)
             .await
             .unwrap();
+        // The items that the store holds, and those that it has dropped
+        // because they had expired.
+        let held_and_dropped = || {
+            (
+                metric("memory_store_items"),
+                metric("memory_store_expired_total"),
+            )
+        };
+        assert_eq!(held_and_dropped(), (1, 0));
 
         let (ask, asked) = oneshot::channel::<()>();
         let asked = async {
@@ -1426,12 +1443,12 @@ mod tests {
         };
         let serving = serve_until_stopped(&config, &state, listening, asked, background, &[]);
         let watching = async {
-            // The store holds the buffer of an expired item until something
-            // drops the item. Nothing does here but the sweeper.
+            // The store holds an expired item until something drops it.
+            // Nothing does here but the sweeper.
             tokio::time::sleep(Duration::from_secs(29)).await;
-            assert!(!blob.is_unique());
+            assert_eq!(held_and_dropped(), (1, 0));
             tokio::time::sleep(Duration::from_secs(2)).await;
-            assert!(blob.is_unique());
+            assert_eq!(held_and_dropped(), (0, 1));
             assert!(is_ready(&state).await);
             ask.send(()).unwrap();
         };
@@ -2193,6 +2210,14 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("secrets_transfer_panics_total "))
             .unwrap();
+        line.rsplit_once(' ').unwrap().1.parse().unwrap()
+    }
+
+    /// One series without labels of the process-wide metrics.
+    fn metric(name: &str) -> u64 {
+        let text = telemetry::metrics().render();
+        let series = format!("secrets_transfer_{name} ");
+        let line = text.lines().find(|line| line.starts_with(&series)).unwrap();
         line.rsplit_once(' ').unwrap().1.parse().unwrap()
     }
 

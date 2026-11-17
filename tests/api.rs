@@ -45,9 +45,9 @@ use http_body_util::BodyExt as _;
 use hyper::body::Frame;
 use secrets_transfer::{
     app::{AppState, router},
-    config::{Config, MEMORY_ITEM_OVERHEAD},
+    config::Config,
     server::{ClientCap, Limits, serve_with_client_cap},
-    store::{MemoryStore, Store},
+    store::{MemoryStore, Store, memory::CHUNK_BYTES},
     telemetry,
     types::SecretId,
 };
@@ -1751,12 +1751,15 @@ async fn create_step_9_does_not_trust_the_declared_length() {
     assert!(service.reveal(&id).await.body == sent);
 }
 
-/// What the store is handed is one buffer of its own, exactly as long as the
-/// blob: no piece of the request, which would keep a whole read buffer of
-/// the connection alive for as long as the secret lives, and no buffer with
-/// room to spare. The store charges the length and nothing else.
+/// Nothing of the request is kept for the secret. A piece of its body is a
+/// slice of a read buffer of the connection, and holding one would keep
+/// that whole buffer: each piece is let go of before the next is asked
+/// for, and none is alive when the upload is answered. The store has the
+/// blob in memory of its own by then. What a read hands out of it is one
+/// buffer that nobody shares, exactly as long as the blob, which is what
+/// the in-flight budget counts a reveal as.
 #[tokio::test]
-async fn create_step_9_stores_one_buffer_of_exactly_the_declared_length() {
+async fn create_step_9_keeps_no_piece_of_the_request_once_the_blob_is_stored() {
     let service = instance(&SMALL);
     let sent = blob(1000);
     // In one piece, in two, and in many.
@@ -1771,8 +1774,8 @@ async fn create_step_9_stores_one_buffer_of_exactly_the_declared_length() {
         assert!(asked.iter().all(|alive| *alive == 0), "{asked:?}");
         assert_eq!(pieces.alive(), 0, "{piece_len}");
 
-        // What the store holds is a buffer that nobody shares, and that is
-        // as large as the blob and no larger.
+        // What the store hands out is a buffer that nobody shares, and that
+        // is as large as the blob and no larger.
         let id = reply.json()["id"].as_str().unwrap().to_owned();
         let key = SecretId::parse(&id).unwrap().store_key();
         let stored = service.state.store().take(&key).await.unwrap().unwrap();
@@ -1780,7 +1783,7 @@ async fn create_step_9_stores_one_buffer_of_exactly_the_declared_length() {
         let buffer = stored
             .blob
             .try_into_mut()
-            .expect("the stored buffer is shared with nobody");
+            .expect("the buffer of a read is shared with nobody");
         assert_eq!(buffer.capacity(), sent.len(), "{piece_len}");
     }
 }
@@ -1942,9 +1945,10 @@ async fn an_upload_is_charged_what_it_declares() {
 /// refused with `507` until a read, a delete or an expiry has made room.
 #[tokio::test(start_paused = true)]
 async fn a_full_store_refuses_creates_and_serves_everything_else() {
-    // Room for exactly two blobs of the largest size, and three uploads an
-    // hour: a refused upload that kept its reservation would show.
-    let quota = (2 * (1024 + MEMORY_ITEM_OVERHEAD)).to_string();
+    // Room for exactly two blobs of the largest size, which take a chunk
+    // each, and three uploads an hour: a refused upload that kept its
+    // reservation would show.
+    let quota = (2 * CHUNK_BYTES).to_string();
     let service = instance(&[
         ("ST_MAX_SECRET_BYTES", "1024"),
         ("ST_MAX_INFLIGHT_BYTES", "2048"),
@@ -2944,14 +2948,16 @@ async fn a_revealed_blob_holds_its_bytes_until_the_body_is_dropped() {
     assert_eq!(reply.header("x-reads-remaining"), Some("0"));
 }
 
-/// A reveal makes no copy of the blob: what goes out is the buffer that the
-/// store holds. The in-flight budget counts a blob once for each reveal of
-/// it that is on its way. That is the memory in use, and no less, only
-/// because all of them are one buffer.
+/// Every reveal that is on its way has the blob in a buffer of its own: the
+/// store copies it out of its chunks for each read. The in-flight budget
+/// counts a blob once for each reveal of it that is on its way, and that is
+/// the memory in use: as many buffers as reveals, each as long as the blob.
+/// The body that goes out is such a buffer in one piece, and nothing that
+/// happens to the item afterwards changes it.
 #[tokio::test]
-async fn a_revealed_blob_is_the_stored_buffer_and_not_a_copy_of_it() {
+async fn a_revealed_blob_is_a_buffer_of_its_own_for_every_reveal() {
     let service = instance(&[]);
-    let sent = blob(1053);
+    let sent = blob(4096);
     let id = service.created("?reads=unlimited", &sent).await;
     let reveal = async || {
         let request = post_json(CLIENT, "/api/v1/secrets/reveal", &id_body(&id));
@@ -2961,17 +2967,18 @@ async fn a_revealed_blob_is_the_stored_buffer_and_not_a_copy_of_it() {
         response.into_body().collect().await.unwrap().to_bytes()
     };
 
-    // Two reveals, both still held when they are compared: two copies
-    // could not be in the same place.
+    // Two reveals, both still held when they are compared: one buffer
+    // could not be in two places.
     let (first, second) = (reveal().await, reveal().await);
     assert!(first == sent && second == sent);
-    assert_eq!(first.as_ptr(), second.as_ptr());
+    assert_ne!(first.as_ptr(), second.as_ptr());
 
-    // And that place is the store's own buffer.
-    let key = SecretId::parse(&id).unwrap().store_key();
-    let stored = service.state.store().take(&key).await.unwrap().unwrap();
-    assert_eq!(stored.blob.as_ptr(), first.as_ptr());
-    assert_eq!(stored.blob.len(), first.len());
+    // The item is destroyed, and another one is stored that takes over
+    // what the store kept it in. What is on its way stays what it was.
+    assert_eq!(service.delete(&id).await.status, StatusCode::NO_CONTENT);
+    let other = vec![0x01; 4096];
+    service.created("", &other).await;
+    assert!(first == sent && second == sent);
 }
 
 /// A reveal reserves room for the largest blob there can be, because it
