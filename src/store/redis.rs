@@ -53,21 +53,22 @@
 //! print the host and the user name.
 
 use std::{
-    io::Write as _,
-    net::IpAddr,
+    io::{self, Write as _},
+    net::{IpAddr, SocketAddr},
+    ops::ControlFlow,
     path::Path,
     sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
 
 use bytes::Bytes;
 use redis::{
-    Client, Cmd, ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionInfo,
-    RedisError, RedisWrite as _, TlsCertificates, Value,
-    aio::{ConnectionManager, ConnectionManagerConfig},
+    AsyncConnectionConfig, Client, Cmd, ConnectionAddr, ErrorKind, IntoConnectionInfo as _,
+    RedisConnectionInfo, RedisError, RedisFuture, RedisWrite as _, TlsCertificates, Value,
+    aio::MultiplexedConnection, io::AsyncDNSResolver,
 };
 use rustls::{
     RootCertStore,
@@ -102,9 +103,6 @@ const TAKE: &str = include_str!("take.lua");
 /// How long one attempt to connect may take, with the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The longest that the library waits between its two attempts to connect.
-const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(1);
-
 /// How many commands may wait in the library's queue for the connection to
 /// take them. The library's own number is fifty, and each place in that
 /// queue is room for a copy of a blob, which stays there when the operation
@@ -124,8 +122,8 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How many pings of the monitor have to fail, one after the other, before
 /// the store counts as down. One is not enough: a connection that the
-/// server closed while nothing was sent costs the next command, and is
-/// replaced at once.
+/// server closed while nothing was sent costs the next command, and the
+/// command after that has a new one.
 const DOWN_AFTER: u32 = 2;
 
 /// How many pings of the monitor are answered before it asks the server
@@ -201,10 +199,10 @@ pub enum Unusable {
 /// The bytes of the file of `ST_REDIS_CA_FILE`, once it is known that the
 /// TLS library can make authorities of what they hold.
 ///
-/// The client library reads these bytes a second time when it connects, and
-/// what it says of a file that it cannot use is said as a failure to
-/// connect. So the file is checked here, where a file that is at fault can
-/// still be named as that.
+/// The client library makes its own authorities of these bytes when its
+/// client is built, and says of a file that it cannot use only that there
+/// was an error. So the file is checked here first, where what is wrong
+/// with it can be told apart.
 fn authorities(path: &Path) -> Result<Vec<u8>, Unusable> {
     let file = tls::read(path).map_err(|unread| match unread {
         Unread::Unreadable => Unusable::CaUnreadable,
@@ -242,12 +240,11 @@ fn is_this_host(host: &str) -> bool {
 ///
 /// This module says these itself, and the library is given nothing of them
 /// to say. Left to send the login, the library makes of every error reply
-/// to it that the password was refused, and keeps that for good. But a
-/// server answers a login with an error for other reasons too: it has no
-/// place left for another client, or it is busy. Sent from here, the reply
-/// is read by its code, like the reply to every other command, and where
-/// the code does not say, the server is asked
-/// ([`RedisStore::connect`]).
+/// to it that the password was refused. But a server answers a login with
+/// an error for other reasons too: it has no place left for another
+/// client, or it is busy. Sent from here, the reply is read by its code,
+/// like the reply to every other command, and where the code does not say,
+/// the server is asked ([`RedisStore::connect`]).
 fn login(server: &RedisConnectionInfo) -> Vec<Cmd> {
     let mut login = Vec::new();
     if let Some(password) = server.password() {
@@ -270,7 +267,7 @@ fn login(server: &RedisConnectionInfo) -> Vec<Cmd> {
 /// reply. The command of no operation has been handed to the connection by
 /// then, so what fails here is the failure of a command that was never
 /// sent.
-async fn greet(connection: &mut ConnectionManager, word: &Cmd) -> Result<Value, StoreError> {
+async fn greet(connection: &mut MultiplexedConnection, word: &Cmd) -> Result<Value, StoreError> {
     let reply = connection.send_packed_command(word).await;
     reply.map_err(|error| lost(&error, StoreError::Unavailable))
 }
@@ -317,11 +314,14 @@ fn named(redis: &RedisConfig) -> Result<Named, Unusable> {
                 client_tls: None,
                 root_cert: Some(authorities(path)?),
             };
-            Client::build_with_tls(server, certificates)
+            // The library has taken the URL by now, and what it is handed
+            // here besides is the file. Should it ever refuse one that
+            // passed the check above, that is a fault of the file still,
+            // and is not reported as one of the URL.
+            Client::build_with_tls(server, certificates).map_err(|_| Unusable::CaInvalid)?
         }
-        None => Client::open(server),
-    }
-    .map_err(|_| Unusable::Url)?;
+        None => Client::open(server).map_err(|_| Unusable::Url)?,
+    };
     Ok(Named {
         client,
         login,
@@ -333,16 +333,79 @@ fn named(redis: &RedisConfig) -> Result<Named, Unusable> {
 /// may take `timeout` each.
 ///
 /// The library's own two timeouts are far too short for a value of
-/// megabytes. And it connects twice at the most, a moment apart: a server
-/// that is gone for longer is found again by the next command that asks for
-/// it, not by a loop in the background.
-fn pacing(timeout: Duration) -> ConnectionManagerConfig {
-    ConnectionManagerConfig::new()
+/// megabytes.
+fn pacing(timeout: Duration) -> AsyncConnectionConfig {
+    AsyncConnectionConfig::new()
         .set_connection_timeout(Some(CONNECT_TIMEOUT))
         .set_response_timeout(Some(timeout))
-        .set_number_of_retries(1)
-        .set_max_delay(RECONNECT_MAX_DELAY)
         .set_pipeline_buffer_size(QUEUED_COMMANDS)
+}
+
+/// The address that an attempt to connect takes, of those that a lookup of
+/// the server's name has `found`, when `failed` attempts before it have
+/// come to nothing: the first for as long as it works, and the next one
+/// after every attempt that failed, round and round. `None` for a name that
+/// has no address.
+///
+/// First and next are by the order of the addresses themselves, each of
+/// them counted once, and not by the order in which the lookup found them:
+/// see [`OneAddress`].
+fn address_in_turn(mut found: Vec<SocketAddr>, failed: usize) -> Option<SocketAddr> {
+    found.sort_unstable();
+    found.dedup();
+    found.get(failed.checked_rem(found.len())?).copied()
+}
+
+/// What looks the server's name up for the library, and hands it one of
+/// the name's addresses for an attempt to connect.
+///
+/// Left to look the name up itself, the library connects to every address
+/// of it at once, keeps the connection that is made first and drops the
+/// others. A server that is reached at two of them, as one behind
+/// `localhost` is at `127.0.0.1` and at `::1`, then has a connection that
+/// says nothing beside every one that is used, with a handshake begun for
+/// nothing where TLS is spoken.
+///
+/// So an attempt takes one address. An address that leads nowhere costs the
+/// attempt that took it, and the next attempt takes the next address.
+///
+/// Which address is the next rests on the addresses alone: they are taken
+/// in the order of their numbers, IPv4 before IPv6. It does not rest on the
+/// order in which a lookup hands them out, which need not be the same
+/// twice. A name server that has several addresses for a name gives them by
+/// turns, or shuffled, and a turn that was counted along such an answer
+/// could come to the address that just failed again and again, and leave
+/// the one that answered. In their own order the turn is the same after
+/// every lookup, for as long as the name has the same addresses. What the
+/// order of an answer says of the addresses that this host would rather
+/// use is given up for that.
+struct OneAddress {
+    /// See `RedisStore::failed_attempts`.
+    failed_attempts: Arc<AtomicUsize>,
+}
+
+impl AsyncDNSResolver for OneAddress {
+    fn resolve<'a, 'b: 'a>(
+        &'a self,
+        host: &'b str,
+        port: u16,
+    ) -> RedisFuture<'a, Box<dyn Iterator<Item = SocketAddr> + Send + 'a>> {
+        Box::pin(async move {
+            // As the library looks a name up itself. An error here is an
+            // I/O error, like every other way in which a server cannot be
+            // reached.
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+            // Counted as failed when it is handed its address, and not when
+            // it has failed: an attempt that is given up from outside ends
+            // without a word. `RedisStore::connect` takes this back for an
+            // attempt that got its connection.
+            let failed = self.failed_attempts.fetch_add(1, Relaxed);
+            // A name without an address is a name that leads nowhere.
+            let one = address_in_turn(found, failed)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            Ok(Box::new(std::iter::once(one)) as Box<dyn Iterator<Item = SocketAddr> + Send>)
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,8 +466,10 @@ pub enum Refusal {
     /// The server does not let this service do what the step needs: it
     /// refuses the login, or its ACL refuses a command or a key. At
     /// [`Step::Connect`] that is also a password in the URL for a server
-    /// that has none, and a database number in the URL that the server does
-    /// not have or that the ACL lets nobody select.
+    /// that has none, a server in protected mode, which takes nobody from
+    /// another host while it has no password, and a database number in the
+    /// URL that the server does not have or that the ACL lets nobody
+    /// select.
     Denied(Step),
     /// The server has no `maxmemory`. Nothing would stop it from growing
     /// until its host has no memory left.
@@ -535,6 +600,16 @@ fn garbled_in_a_row(before: u32, outcome: Result<(), StoreError>) -> u32 {
 /// said, which is a minute's worth of them.
 fn limit_is_due(unasked: bool, answered: u32) -> bool {
     unasked || answered >= CHECK_EVERY
+}
+
+/// What the monitor keeps from one of its pings to the next.
+#[derive(Default)]
+struct Watch {
+    /// The pings in a row that were answered with what is no reply.
+    garbled: u32,
+    /// The pings that were answered since the server last said what its
+    /// limit is.
+    since_asked: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +859,26 @@ fn limit(reply: Value) -> Result<Limit, StoreError> {
     })
 }
 
+/// The command that asks a server what [`limit`] reads.
+fn info_memory() -> Cmd {
+    let mut memory = redis::cmd("INFO");
+    memory.arg("memory");
+    memory
+}
+
+/// The reply to `INFO memory`, as what is wrong with the server's limit, if
+/// anything is: the question of the second check at the start, which the
+/// monitor asks again while the service runs.
+fn limit_refused(reply: Value) -> Result<Option<Refusal>, StoreError> {
+    let found = limit(reply)?;
+    Ok(match (found.maxmemory, found.keeps_everything) {
+        (Some(0), _) => Some(Refusal::NoLimit),
+        (_, Some(false)) => Some(Refusal::Evicts),
+        (Some(_), Some(true)) => None,
+        _ => Some(Refusal::LimitUnknown),
+    })
+}
+
 /// The reply to `INFO replication`: whether the server stands alone, which
 /// is that it is a primary and has no replica. Said the way round in which
 /// a reply that does not say counts as a server that does not.
@@ -873,7 +968,26 @@ pub struct RedisStore {
     /// of it: the next operation starts on a new one. So no reply that
     /// comes late can be taken for the reply to a later command, and a
     /// connection that has gone silent is used once and no more.
-    link: tokio::sync::Mutex<Option<ConnectionManager>>,
+    ///
+    /// A connection that is kept keeps what the library has allocated for
+    /// it: a buffer for what is sent, as large as the largest command that
+    /// it has carried, and a buffer for what is read, of up to twice the
+    /// largest reply. Neither is given back while the connection lives, and
+    /// on a server that works that is for as long as the process does. So
+    /// a process that has stored and handed out a blob of the largest size
+    /// holds two to three times that size while it does nothing at all,
+    /// with the bytes of the last blob that it stored and of the last one
+    /// that it read still in them. The memory ceiling counts these buffers
+    /// (`Config::worst_case_memory_bytes`).
+    link: tokio::sync::Mutex<Option<MultiplexedConnection>>,
+    /// How many attempts to connect have come to nothing so far. That is
+    /// what says which address of the server's name the next attempt
+    /// takes: see [`OneAddress`].
+    failed_attempts: Arc<AtomicUsize>,
+    /// How many replies the connection has handed to the commands of
+    /// operations so far. The monitor tells by it whether the server has
+    /// answered anybody while a ping of its own waited for its turn.
+    replies: AtomicUsize,
     /// True from the moment a connection is made until the monitor has
     /// asked the server behind it for its limit: a new connection may lead
     /// to a server that was started anew, or to another one.
@@ -887,6 +1001,9 @@ pub struct RedisStore {
     /// Turns true when an operation has failed for good, and stays true.
     /// It is what ends [`RedisStore::monitor`].
     failed_for_good: watch::Sender<bool>,
+    /// Turns true when the process begins to end, and stays true: see
+    /// [`RedisStore::send_nothing_more`].
+    ending: watch::Sender<bool>,
 }
 
 impl RedisStore {
@@ -916,11 +1033,14 @@ impl RedisStore {
             client: Box::new(client),
             login,
             link: tokio::sync::Mutex::new(None),
+            failed_attempts: Arc::default(),
+            replies: AtomicUsize::new(0),
             unasked: AtomicBool::new(false),
             timeout,
             in_the_clear,
             health: Health::new(),
             failed_for_good: watch::Sender::new(false),
+            ending: watch::Sender::new(false),
         })
     }
 
@@ -941,19 +1061,26 @@ impl RedisStore {
     /// anything: a server that takes connections and answers nothing is
     /// sent no take.
     ///
-    /// The library makes the connection, at the second attempt if the first
-    /// fails, and is not left to do more: it would also replace a
-    /// connection that was lost by itself, and such a one would not have
-    /// been greeted. A connection is given up here with its first failure
-    /// (see [`RedisStore::exchange`]), so none of the library's own is ever
-    /// used.
+    /// The library makes the connection, at one attempt and to one address
+    /// ([`OneAddress`]), and does nothing more. An attempt that fails is
+    /// not followed by another: the failure is reported at once, and the
+    /// next attempt is that of whoever asks next. A connection that is lost
+    /// is not replaced by the library either, whose own would not have been
+    /// greeted: it is given up here with its first failure (see
+    /// [`RedisStore::exchange`]), and the next operation makes a new one.
     ///
     /// Whatever fails here has failed before the command of an operation
     /// was handed to a connection: it is the failure of a command that was
     /// never sent.
-    async fn connect(&self) -> Result<ConnectionManager, StoreError> {
-        let client = Client::clone(&self.client);
-        let mut connection = ConnectionManager::new_with_config(client, pacing(self.timeout))
+    async fn connect(&self) -> Result<MultiplexedConnection, StoreError> {
+        let failed_before = self.failed_attempts.load(Relaxed);
+        let one_address = OneAddress {
+            failed_attempts: Arc::clone(&self.failed_attempts),
+        };
+        let config = pacing(self.timeout).set_dns_resolver(one_address);
+        let mut connection = self
+            .client
+            .get_multiplexed_async_connection_with_config(&config)
             .await
             .map_err(|error| lost(&error, StoreError::Unavailable))?;
         self.unasked.store(true, Relaxed);
@@ -963,16 +1090,20 @@ impl RedisStore {
             if matches!(&reply, Value::ServerError(refused) if refused.code() == NO_CODE) {
                 // Two things come under this code that are not alike. A
                 // server that has no place left for another client says so
-                // to the first word of a new connection, and closes the
-                // connection: that passes. A server that has no password
-                // to check this one against, or no database of this number,
-                // says so as well, and that is for good. So the server is
-                // asked one thing more on this connection, which changes
-                // nothing. An answer is a server that is there and has a
-                // place for this client, so it is the word that it
-                // refuses: for good, as it is when the answer is that this
-                // user may not ask. If nothing comes, or another error, the
-                // first error stands as its code reads.
+                // when it takes the connection, before any word, and closes
+                // it. Where the first word was on its way by then, the
+                // library hands that on as the reply to it, which is how it
+                // comes here. (Where it was not, the library drops what the
+                // server said, and the word finds the connection closed.)
+                // That passes. A server that has no password to check this
+                // one against, or no database of this number, says so as
+                // well, and that is for good. So the server is asked one
+                // thing more on this connection, which changes nothing. An
+                // answer is a server that is there and has a place for this
+                // client, so it is the word that it refuses: for good, as
+                // it is when the answer is that this user may not ask. If
+                // nothing comes, or another error, the first error stands
+                // as its code reads.
                 let there = greet(&mut connection, &ping).await.and_then(answered);
                 return Err(match there {
                     Ok(()) | Err(StoreError::Fatal(StoreErrorKind::Auth)) => {
@@ -987,7 +1118,32 @@ impl RedisStore {
             let reply = greet(&mut connection, &ping).await?;
             answered(reply).map_err(unsent)?;
         }
+        // This attempt has its connection, so the next one takes the
+        // address that this one took.
+        self.failed_attempts.store(failed_before, Relaxed);
         Ok(connection)
+    }
+
+    /// From now on no command of an operation is handed to a connection:
+    /// the process is about to end. An operation that is waiting for its
+    /// turn, or for a connection to be made, ends there and then as one
+    /// that was not carried out, and so does every operation that is asked
+    /// for from now on. The one whose command is on its way goes on to wait
+    /// for its reply.
+    ///
+    /// Without this, an operation whose turn came while the process waits
+    /// for the last of them would be sent with a moment left to live: a
+    /// take would be carried out, and cut with the runtime before its reply
+    /// was there.
+    pub(super) fn send_nothing_more(&self) {
+        self.ending.send_replace(true);
+    }
+
+    /// Returns when the store has been told to send nothing more.
+    async fn told_to_send_nothing_more(&self) {
+        // An error is a sender that is gone, and this one is a part of the
+        // store that is borrowed here.
+        let _ = self.ending.subscribe().wait_for(|ending| *ending).await;
     }
 
     /// The connection that an operation has for its turn: the one of
@@ -996,23 +1152,26 @@ impl RedisStore {
     /// made is waited for outside of the library's own timeouts.
     ///
     /// Nothing of the operation has been sent when this fails, and a
-    /// connection that was not greeted in time is closed.
+    /// connection that was not greeted in time is closed. So is one that
+    /// was still being made when the process began to end.
     async fn greeted(
         &self,
-        link: &mut Option<ConnectionManager>,
+        link: &mut Option<MultiplexedConnection>,
         by: Instant,
-    ) -> Result<ConnectionManager, StoreError> {
+    ) -> Result<MultiplexedConnection, StoreError> {
         if let Some(connection) = link.take() {
             return Ok(connection);
         }
+        let never_sent = Err(StoreError::Unavailable(StoreErrorKind::Timeout));
         tokio::select! {
-            // The end of the wait is looked at first, as in `exchange`: the
+            // The two ends of the wait are looked at first. The end of the
+            // process: a connection that is there in the same moment is
+            // not used any more. And the time, as in `exchange`: the
             // library's timeout for the reply to a greeting can run out in
             // the same turn of the clock.
             biased;
-            () = tokio::time::sleep_until(by) => {
-                Err(StoreError::Unavailable(StoreErrorKind::Timeout))
-            }
+            () = self.told_to_send_nothing_more() => never_sent,
+            () = tokio::time::sleep_until(by) => never_sent,
             connected = self.connect() => connected,
         }
     }
@@ -1028,8 +1187,9 @@ impl RedisStore {
     /// From here on nothing is known of a command that fails: it may never
     /// have left, and it may have been carried out.
     async fn exchange(
-        link: &mut Option<ConnectionManager>,
-        mut connection: ConnectionManager,
+        &self,
+        link: &mut Option<MultiplexedConnection>,
+        mut connection: MultiplexedConnection,
         command: &Cmd,
         deadline: Instant,
     ) -> Result<Value, StoreError> {
@@ -1051,17 +1211,21 @@ impl RedisStore {
             }
         };
         *link = Some(connection);
+        self.replies.fetch_add(1, Relaxed);
         Ok(reply)
     }
 
     /// One operation: waits for its turn, sends `command`, once, and has
-    /// `read` say what the reply means.
+    /// `read` say what the reply means. `None` is an operation whose turn
+    /// did not come.
     ///
     /// The turn is the connection to itself, and a connection that has
     /// answered its greeting. It is waited for as long as an operation of a
     /// request may take, and where a connection has to be made first, that
     /// has `limit` of this time and no more than is left of it. An
-    /// operation whose turn has not come by then has sent nothing.
+    /// operation whose turn has not come by then has sent nothing, and
+    /// neither has one that was still waiting for it when the process
+    /// began to end ([`RedisStore::send_nothing_more`]).
     ///
     /// The reply then has `limit`, counted from the moment at which the
     /// command is handed to the connection: what the turn took is not taken
@@ -1070,19 +1234,29 @@ impl RedisStore {
     /// back. So an operation of a request, whose limit is the time of the
     /// turn, is over within twice that time, which is what a request waits
     /// for it (`Config::store_wait`).
-    async fn ask<T>(&self, command: &Cmd, limit: Duration, read: Read<T>) -> Result<T, StoreError> {
+    async fn in_its_turn<T>(
+        &self,
+        command: &Cmd,
+        limit: Duration,
+        read: Read<T>,
+    ) -> Option<Result<T, StoreError>> {
         let turn_ends = Instant::now() + self.timeout;
-        let Ok(mut link) = tokio::time::timeout_at(turn_ends, self.link.lock()).await else {
-            return Err(StoreError::Unavailable(StoreErrorKind::Timeout));
+        let turn = tokio::select! {
+            // Looked at first: once the process is ending, a turn that
+            // comes in the same moment is not taken.
+            biased;
+            () = self.told_to_send_nothing_more() => None,
+            turn = tokio::time::timeout_at(turn_ends, self.link.lock()) => turn.ok(),
         };
+        let mut link = turn?;
         let greeted_by = turn_ends.min(Instant::now() + limit);
         let connection = self.greeted(&mut link, greeted_by).await;
         let handed_over = Instant::now();
         let outcome = match connection {
             Ok(connection) => {
                 let deadline = handed_over + limit;
-                let reply = Self::exchange(&mut link, connection, command, deadline).await;
-                reply.and_then(read)
+                let reply = self.exchange(&mut link, connection, command, deadline);
+                reply.await.and_then(read)
             }
             Err(never_sent) => Err(never_sent),
         };
@@ -1102,7 +1276,18 @@ impl RedisStore {
             // Only the monitor counts failures.
             _ => {}
         }
-        outcome
+        Some(outcome)
+    }
+
+    /// One operation, as [`RedisStore::in_its_turn`] carries it out, for
+    /// whoever has nothing else to say of a turn that did not come than of
+    /// any other command that could not be sent in time: every operation of
+    /// a request, and every check at the start.
+    async fn ask<T>(&self, command: &Cmd, limit: Duration, read: Read<T>) -> Result<T, StoreError> {
+        let never_sent = Err(StoreError::Unavailable(StoreErrorKind::Timeout));
+        self.in_its_turn(command, limit, read)
+            .await
+            .unwrap_or(never_sent)
     }
 
     pub(super) async fn put(
@@ -1157,7 +1342,12 @@ impl RedisStore {
     /// A ping takes its turn on the connection like every operation. Behind
     /// a blob that is on its way it waits, for as long as an operation may
     /// take, and is no ping that failed: a transfer that takes its time is
-    /// not a server that is gone.
+    /// not a server that is gone. Nor is a ping one that failed whose turn
+    /// did not come in all that time, behind commands that were answered
+    /// one after the other: it was never sent, and a server that answers
+    /// everybody else is not down. Such a ping counts as failed only where
+    /// no command at all was answered while it waited, which is how a
+    /// server that has gone silent under its requests is found.
     ///
     /// Requests are never held back because of the flag. Each of them is
     /// tried, and succeeds or fails by itself.
@@ -1185,76 +1375,108 @@ impl RedisStore {
     ///   That is no server of this kind: another service behind the port,
     ///   or a proxy that says in its own words that it has no server to
     ///   pass anything on to.
+    ///
+    /// It also returns, without a word, when the process begins to end
+    /// ([`RedisStore::send_nothing_more`]): what becomes of a ping then is
+    /// news to nobody.
     pub(super) async fn monitor(&self) {
-        let mut failed_for_good = self.failed_for_good.subscribe();
-        let mut pings = interval(PING_INTERVAL);
-        // A ping that was due while the process stood still is not made up
-        // for: one answer says how the server is now.
-        pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // The pings in a row that were answered with what is no reply.
-        let mut garbled = 0_u32;
-        // The pings that were answered since the server last said what its
-        // limit is.
-        let mut since_asked = 0_u32;
-        loop {
-            tokio::select! {
-                // Looked at first: a store that has failed for good is not
-                // asked again.
-                biased;
-                // An error is a sender that is gone, and this one is a
-                // part of the store that is borrowed here.
-                _ = failed_for_good.wait_for(|failed| *failed) => return,
-                _ = pings.tick() => {}
-            }
-            let outcome = self.ask(&redis::cmd("PING"), PING_TIMEOUT, answered).await;
-            garbled = garbled_in_a_row(garbled, outcome);
-            match outcome {
-                Ok(()) => {
-                    since_asked = since_asked.saturating_add(1);
-                    // Taken before the question is sent: a connection that
-                    // is made while it is under way is then asked about by
-                    // the next ping.
-                    if limit_is_due(self.unasked.swap(false, Relaxed), since_asked) {
-                        match self.limits(PING_TIMEOUT).await {
-                            Ok(None) => since_asked = 0,
-                            Ok(Some(_)) => {
-                                let unfit = StoreErrorKind::Unfit;
-                                telemetry::store_error(StoreOp::Check, unfit, None);
-                                return;
-                            }
-                            Err(StoreError::Fatal(kind)) => {
-                                telemetry::store_error(StoreOp::Check, kind, None);
-                                return;
-                            }
-                            // No answer: asked again with the next ping.
-                            Err(StoreError::Unavailable(kind) | StoreError::Unanswered(kind)) => {
-                                telemetry::store_error(StoreOp::Check, kind, None);
-                                self.unasked.store(true, Relaxed);
-                            }
-                            // The question stores nothing.
-                            Err(StoreError::Full | StoreError::Conflict) => {}
-                        }
-                    }
+        let watching = async {
+            let mut failed_for_good = self.failed_for_good.subscribe();
+            let mut pings = interval(PING_INTERVAL);
+            // A ping that was due while the process stood still is not made
+            // up for: one answer says how the server is now.
+            pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut watch = Watch::default();
+            loop {
+                tokio::select! {
+                    // Looked at first: a store that has failed for good is
+                    // not asked again.
+                    biased;
+                    // An error is a sender that is gone, and this one is a
+                    // part of the store that is borrowed here.
+                    _ = failed_for_good.wait_for(|failed| *failed) => return,
+                    _ = pings.tick() => {}
                 }
-                // Nobody else sees what becomes of this ping, so the lines
-                // are written here: a request's operation is logged by the
-                // request.
-                Err(StoreError::Unavailable(kind) | StoreError::Unanswered(kind)) => {
-                    telemetry::store_error(StoreOp::Ping, kind, None);
-                    self.health.ping_failed();
-                    if garbled >= DOWN_AFTER {
-                        return;
-                    }
-                }
-                Err(StoreError::Fatal(kind)) => {
-                    telemetry::store_error(StoreOp::Ping, kind, None);
+                if self.ping_and_ask(&mut watch).await.is_break() {
                     return;
                 }
-                // A ping stores nothing, so no reply to it means that
-                // there is no room, or that a key is taken.
-                Err(StoreError::Full | StoreError::Conflict) => {}
             }
+        };
+        tokio::select! {
+            // Looked at first, so that a ping which the end of the process
+            // has kept from being sent is not taken for one that failed.
+            biased;
+            () = self.told_to_send_nothing_more() => {}
+            () = watching => {}
         }
+    }
+
+    /// One ping of the monitor, and behind it the question for the server's
+    /// limit where that is due. `Break` is the end of the monitor.
+    async fn ping_and_ask(&self, watch: &mut Watch) -> ControlFlow<()> {
+        let ping = redis::cmd("PING");
+        let replies_before = self.replies.load(Relaxed);
+        let outcome = match self.in_its_turn(&ping, PING_TIMEOUT, answered).await {
+            Some(outcome) => outcome,
+            // Never sent, behind the commands of others. Where one of them
+            // was answered while this ping waited, the server is there, and
+            // a ping could add nothing to that.
+            None if self.replies.load(Relaxed) != replies_before => {
+                return ControlFlow::Continue(());
+            }
+            None => Err(StoreError::Unavailable(StoreErrorKind::Timeout)),
+        };
+        watch.garbled = garbled_in_a_row(watch.garbled, outcome);
+        match outcome {
+            Ok(()) => {
+                watch.since_asked = watch.since_asked.saturating_add(1);
+                // Taken before the question is sent: a connection that is
+                // made while it is under way is then asked about by the
+                // next ping.
+                if limit_is_due(self.unasked.swap(false, Relaxed), watch.since_asked) {
+                    let memory = info_memory();
+                    match self.in_its_turn(&memory, PING_TIMEOUT, limit_refused).await {
+                        Some(Ok(None)) => watch.since_asked = 0,
+                        Some(Ok(Some(_))) => {
+                            let unfit = StoreErrorKind::Unfit;
+                            telemetry::store_error(StoreOp::Check, unfit, None);
+                            return ControlFlow::Break(());
+                        }
+                        Some(Err(StoreError::Fatal(kind))) => {
+                            telemetry::store_error(StoreOp::Check, kind, None);
+                            return ControlFlow::Break(());
+                        }
+                        // No answer: asked again with the next ping.
+                        Some(Err(StoreError::Unavailable(kind) | StoreError::Unanswered(kind))) => {
+                            telemetry::store_error(StoreOp::Check, kind, None);
+                            self.unasked.store(true, Relaxed);
+                        }
+                        // Not asked, behind the commands of others: asked
+                        // with the next ping, and nothing to report.
+                        None => self.unasked.store(true, Relaxed),
+                        // The question stores nothing.
+                        Some(Err(StoreError::Full | StoreError::Conflict)) => {}
+                    }
+                }
+            }
+            // Nobody else sees what becomes of this ping, so the lines are
+            // written here: a request's operation is logged by the request.
+            Err(StoreError::Unavailable(kind) | StoreError::Unanswered(kind)) => {
+                telemetry::store_error(StoreOp::Ping, kind, None);
+                self.health.ping_failed();
+                if watch.garbled >= DOWN_AFTER {
+                    return ControlFlow::Break(());
+                }
+            }
+            Err(StoreError::Fatal(kind)) => {
+                telemetry::store_error(StoreOp::Ping, kind, None);
+                return ControlFlow::Break(());
+            }
+            // A ping stores nothing, so no reply to it means that there is
+            // no room, or that a key is taken.
+            Err(StoreError::Full | StoreError::Conflict) => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1378,25 +1600,10 @@ impl RedisStore {
         }
     }
 
-    /// What `INFO memory` says is wrong with the server's limit, if
-    /// anything is: the question of the second step, which the monitor asks
-    /// again while the service runs. `within` is the time that the answer
-    /// has.
-    async fn limits(&self, within: Duration) -> Result<Option<Refusal>, StoreError> {
-        let mut memory = redis::cmd("INFO");
-        memory.arg("memory");
-        let found = self.ask(&memory, within, limit).await?;
-        Ok(match (found.maxmemory, found.keeps_everything) {
-            (Some(0), _) => Some(Refusal::NoLimit),
-            (_, Some(false)) => Some(Refusal::Evicts),
-            (Some(_), Some(true)) => None,
-            _ => Some(Refusal::LimitUnknown),
-        })
-    }
-
     /// The second step: the server has a limit, and evicts nothing at it.
     async fn has_a_limit_and_keeps_everything(&self) -> Result<(), Unfit> {
-        match self.limits(self.timeout).await {
+        let memory = info_memory();
+        match self.ask(&memory, self.timeout, limit_refused).await {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(Unfit::Refused(refusal)),
             Err(error) => Err(unfit(Step::Limit, error)),
@@ -1470,12 +1677,12 @@ impl RedisStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
+    use std::path::PathBuf;
 
     use redis::{ParsingError, ServerErrorKind, parse_redis_value};
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::TcpListener,
+        net::{TcpListener, TcpSocket},
         task::JoinHandle,
     };
 
@@ -1498,6 +1705,11 @@ mod tests {
 
     /// More than an operation of these tests takes, on a busy machine.
     const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// More than a connection takes to reach a server of these tests when
+    /// it is made at once, on a busy machine: a test waits this long where
+    /// nothing can be waited for but the connection that must not come.
+    const A_MOMENT: Duration = Duration::from_millis(200);
 
     /// The key of the item whose id is this text, the same on every run.
     fn key(id: &str) -> StoreKey {
@@ -1673,24 +1885,21 @@ mod tests {
     /// How the library is told to go about a connection, read back from
     /// what it was told. None of these shows in a test of a server that
     /// answers: the three seconds for a connection are what ends an attempt
-    /// that hangs, the one further attempt and the second before it are
-    /// what keep an operation from waiting for a server that is gone, and
-    /// the room for one command is what keeps a blob from being held for
-    /// every command that waits. The room is shown by nothing but the
-    /// library's `Debug`, which prints numbers and nothing of a URL.
+    /// that hangs, and the room for one command is what keeps a blob from
+    /// being held for every command that waits. What the library was told
+    /// is shown by nothing but its `Debug`, which prints numbers and
+    /// nothing of a URL.
     #[test]
-    fn the_library_is_told_how_long_to_wait_how_often_to_try_and_to_queue_one_command() {
-        let told = pacing(HOUR);
-        assert_eq!(told.connection_timeout(), Some(Duration::from_secs(3)));
-        assert_eq!(told.response_timeout(), Some(HOUR));
-        assert_eq!(told.number_of_retries(), 1);
-        assert_eq!(told.max_delay(), Some(Duration::from_secs(1)));
-        let shown = format!("{told:?}");
+    fn the_library_is_told_how_long_to_wait_and_to_queue_one_command() {
+        let told = |timeout: Duration| format!("{:?}", pacing(timeout));
+        let shown = told(HOUR);
+        assert!(shown.contains("connection_timeout: Some(3s),"), "{shown}");
+        assert!(shown.contains("response_timeout: Some(3600s),"), "{shown}");
         assert!(shown.contains("pipeline_buffer_size: Some(1),"), "{shown}");
         // The response timeout is the operation's, whatever that is.
-        let other = pacing(Duration::from_millis(7_500));
-        assert_eq!(other.response_timeout(), Some(Duration::from_millis(7_500)));
-        assert_eq!(other.connection_timeout(), Some(Duration::from_secs(3)));
+        let shown = told(Duration::from_millis(7_500));
+        assert!(shown.contains("connection_timeout: Some(3s),"), "{shown}");
+        assert!(shown.contains("response_timeout: Some(7.5s),"), "{shown}");
     }
 
     /// The numbers of the monitor and of the wait at the start, written out
@@ -1704,7 +1913,6 @@ mod tests {
         // Once a minute.
         assert_eq!(PING_INTERVAL * CHECK_EVERY, Duration::from_secs(60));
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(3));
-        assert_eq!(RECONNECT_MAX_DELAY, Duration::from_secs(1));
         assert_eq!(START_UP_WAIT, Duration::from_secs(30));
         assert_eq!(START_UP_PAUSE, Duration::from_millis(500));
     }
@@ -1761,6 +1969,47 @@ mod tests {
         assert_eq!(known.password(), None);
         assert_eq!(known.db(), 0);
         assert!(known.skip_set_lib_name());
+    }
+
+    /// An attempt to connect takes one of the addresses that the server's
+    /// name has: the first for as long as no attempt has failed, and the
+    /// next one after each that did, round and round. A name without an
+    /// address has none to take.
+    ///
+    /// First and next are by the addresses themselves, in whatever order a
+    /// lookup has found them, and however often it has found one of them.
+    /// A name server that has several addresses for a name hands them out
+    /// in another order with every lookup. Counted along its answers, the
+    /// attempt after one that failed could take the address that failed,
+    /// and the attempt after one that was answered another address than
+    /// the one that answered.
+    #[test]
+    fn an_attempt_to_connect_takes_the_address_after_the_ones_that_failed() {
+        // In their own order: IPv4 before IPv6, and each by its numbers.
+        let [first, second, third] = ["10.0.0.5:6379", "127.0.0.1:6379", "[::1]:6379"]
+            .map(|address| address.parse::<SocketAddr>().unwrap());
+        let found = [
+            vec![first, second, third],
+            vec![first, third, second],
+            vec![second, first, third],
+            vec![second, third, first],
+            vec![third, first, second],
+            vec![third, second, first],
+            vec![third, second, third, first, second, third],
+        ];
+        for found in found {
+            let taken = |failed| address_in_turn(found.clone(), failed);
+            assert_eq!(taken(0), Some(first), "{found:?}");
+            assert_eq!(taken(1), Some(second), "{found:?}");
+            assert_eq!(taken(2), Some(third), "{found:?}");
+            assert_eq!(taken(3), Some(first), "{found:?}");
+            assert_eq!(taken(4), Some(second), "{found:?}");
+            assert_eq!(taken(usize::MAX), Some(first), "{found:?}");
+        }
+        for failed in [0, 1, 7, usize::MAX] {
+            assert_eq!(address_in_turn(vec![third], failed), Some(third));
+            assert_eq!(address_in_turn(Vec::new(), failed), None);
+        }
     }
 
     // ----- what a reply means -----
@@ -2240,8 +2489,9 @@ mod tests {
         HangUp,
     }
 
-    /// What a server says to a new connection that it has no place for,
-    /// whatever that connection sends first. It then closes the connection.
+    /// What a server says to a new connection that it has no place for, as
+    /// soon as it has taken it and whatever that connection sends. It then
+    /// closes the connection.
     const NO_PLACE: &[u8] = b"-ERR max number of clients reached\r\n";
 
     /// A server that speaks just enough of the protocol to be told what a
@@ -2250,37 +2500,52 @@ mod tests {
     struct Scripted {
         address: SocketAddr,
         received: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+        /// How many connections it has taken, whatever was said on them.
+        connections: Arc<AtomicUsize>,
         /// Whether a command has arrived before the one before it, on the
         /// same connection, had been answered.
         overlapped: Arc<AtomicBool>,
-        serving: JoinHandle<()>,
+        serving: Vec<JoinHandle<()>>,
     }
 
     impl Drop for Scripted {
         fn drop(&mut self) {
-            self.serving.abort();
+            self.serving.iter().for_each(JoinHandle::abort);
         }
     }
 
     impl Scripted {
         async fn new(script: Script) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
+            Self::on(
+                vec![TcpListener::bind("127.0.0.1:0").await.unwrap()],
+                script,
+            )
+        }
+
+        /// One server that listens wherever `listeners` do, as a server
+        /// does that has more than one address. `address` is the first.
+        fn on(listeners: Vec<TcpListener>, script: Script) -> Self {
+            let address = listeners[0].local_addr().unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
+            let connections = Arc::new(AtomicUsize::new(0));
             let overlapped = Arc::new(AtomicBool::new(false));
-            let serving = tokio::spawn({
+            let serving = listeners.into_iter().map(|listener| {
                 let (received, overlapped) = (Arc::clone(&received), Arc::clone(&overlapped));
-                async move {
+                let connections = Arc::clone(&connections);
+                tokio::spawn(async move {
                     while let Ok((connection, _)) = listener.accept().await {
+                        connections.fetch_add(1, Relaxed);
                         let (received, overlapped) =
                             (Arc::clone(&received), Arc::clone(&overlapped));
                         tokio::spawn(Self::serve(connection, script, received, overlapped));
                     }
-                }
+                })
             });
+            let serving = serving.collect();
             Self {
                 address,
                 received,
+                connections,
                 overlapped,
                 serving,
             }
@@ -2848,6 +3113,356 @@ mod tests {
         monitor.abort();
     }
 
+    /// A ping whose turn does not come in all the time that an operation
+    /// waits for one is never sent, and is no ping that failed where a
+    /// command of somebody else was answered meanwhile: a queue of commands
+    /// that are answered one after the other is not a server that is gone.
+    /// Counted as one that failed, two such pings took an instance out of
+    /// its balancer while every one of its requests succeeded.
+    ///
+    /// Here an operation has two seconds. A delete is answered after one,
+    /// the delete behind it never, and the ping waits behind both: its
+    /// turn would come after three seconds, and it gives up after two.
+    ///
+    /// This test takes those two seconds.
+    #[tokio::test]
+    async fn a_ping_that_waits_in_vain_behind_commands_that_are_answered_has_not_failed() {
+        fn answers_the_first_delete(command: &[Vec<u8>]) -> Then {
+            static DELETES: AtomicUsize = AtomicUsize::new(0);
+            match command[0].as_slice() {
+                b"DEL" if DELETES.fetch_add(1, Relaxed) == 0 => {
+                    Then::After(Duration::from_secs(1), b":0\r\n")
+                }
+                b"DEL" => Then::After(Duration::from_secs(3600), b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(answers_the_first_delete).await;
+        let store = server.store_with("the-user:the-password@", "", Duration::from_secs(2));
+        let key = fresh_key();
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let started = Instant::now();
+        // In the order in which they are written here: whoever asks first
+        // has the first turn.
+        let deletes = async { tokio::join!(store.delete(&key), store.delete(&key)) };
+        let went_on = tokio::select! {
+            biased;
+            _ = deletes => panic!("the second delete was answered"),
+            round = store.ping_and_ask(&mut watch) => round.is_continue(),
+        };
+        assert!(went_on);
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        // The first delete was answered, and the ping was never sent.
+        assert_eq!(server.names(), ["AUTH", "DEL", "DEL"]);
+        assert_eq!(store.replies.load(Relaxed), 1);
+        // Nothing failed, and nothing is said.
+        assert_eq!(*store.health.failed_pings(), 0);
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+        assert!(store.is_up());
+    }
+
+    /// The same ping behind a command that is not answered is one that
+    /// failed: nothing at all was answered while it waited, and that is a
+    /// server which has gone silent. Without this, a server that falls
+    /// silent under its requests would be found only when a ping came to be
+    /// sent.
+    ///
+    /// The server here answers the login after a moment, and no delete.
+    #[tokio::test]
+    async fn a_ping_that_waits_in_vain_behind_a_command_without_an_answer_has_failed() {
+        fn answers_no_delete(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                // So that the command's time begins well after the ping's
+                // wait for its turn, and ends as much later.
+                b"AUTH" => Then::After(Duration::from_millis(100), b"+OK\r\n"),
+                b"DEL" => Then::After(Duration::from_secs(3600), b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(answers_no_delete).await;
+        let store = server.store_with("the-user:the-password@", "", Duration::from_millis(500));
+        let key = fresh_key();
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let (deleted, round) = tokio::join!(store.delete(&key), store.ping_and_ask(&mut watch));
+        assert_eq!(
+            deleted,
+            Err(StoreError::Unanswered(StoreErrorKind::Timeout))
+        );
+        assert!(round.is_continue());
+        assert_eq!(server.names(), ["AUTH", "DEL"]);
+        assert_eq!(*store.health.failed_pings(), 1);
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "store_error");
+        assert_eq!(lines[0]["op"], "ping");
+        assert_eq!(lines[0]["kind"], "timeout");
+    }
+
+    /// The monitor asks the server for its limit behind the first ping on
+    /// a new connection, and then behind every twelfth ping that is
+    /// answered, which is once a minute: not behind every ping, and not
+    /// behind every ping from the twelfth on.
+    ///
+    /// The pings of the monitor are five seconds apart. Here they are sent
+    /// one after the other, as the monitor sends each of them, without the
+    /// wait in between.
+    #[tokio::test]
+    async fn the_monitor_asks_for_the_limit_behind_its_first_ping_and_behind_every_twelfth() {
+        let server = Scripted::new(obliging).await;
+        let store = server.store("the-user:the-password@", "");
+        let mut watch = Watch::default();
+        let mut sent = vec!["AUTH"];
+        for ping in 1..=26 {
+            assert!(store.ping_and_ask(&mut watch).await.is_continue());
+            sent.push("PING");
+            if [1, 13, 25].contains(&ping) {
+                sent.push("INFO");
+            }
+            assert_eq!(server.names(), sent, "after ping {ping}");
+        }
+    }
+
+    /// The answer to the monitor's question for the limit has the two
+    /// seconds that the answer to a ping has, whatever the settings give an
+    /// operation: here that is thirty. A question without an answer is
+    /// said in the log, costs the store nothing, and is asked again behind
+    /// the next ping.
+    ///
+    /// This test takes those two seconds.
+    #[tokio::test]
+    async fn the_question_for_the_limit_has_as_long_for_its_answer_as_a_ping() {
+        fn answers_no_question(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"INFO" => Then::After(Duration::from_secs(3600), KEEPS_EVERYTHING),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(answers_no_question).await;
+        let store = server.store("the-user:the-password@", "");
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        let started = Instant::now();
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        let took = started.elapsed();
+        assert!(took >= PING_TIMEOUT, "{took:?}");
+        // Half of what an operation has: a question that had the time of
+        // an operation would still be waiting.
+        assert!(took < PATIENCE / 2, "{took:?}");
+        assert_eq!(server.names(), ["AUTH", "PING", "INFO"]);
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "store_error");
+        assert_eq!(lines[0]["op"], "check");
+        assert_eq!(lines[0]["kind"], "timeout");
+        assert!(store.is_up());
+        // Asked again behind the next ping, on the connection that this
+        // one needs.
+        assert!(store.unasked.load(Relaxed));
+    }
+
+    /// A question for the limit whose turn does not come in all the time
+    /// that an operation waits for one is never sent, like a ping in its
+    /// place. That is nothing to report: the ping before it was answered,
+    /// so the server is there, and of its limit nothing new is known. The
+    /// question is asked behind the next ping.
+    ///
+    /// Here an operation has three seconds, and the server takes two for
+    /// every delete. The ping is answered at once, and the question behind
+    /// it waits behind two deletes: its turn would come after four
+    /// seconds, and it gives up after three.
+    ///
+    /// This test takes those four seconds.
+    #[tokio::test]
+    async fn a_question_for_the_limit_whose_turn_does_not_come_is_asked_behind_the_next_ping() {
+        fn slow_to_delete(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"DEL" => Then::After(Duration::from_secs(2), b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(slow_to_delete).await;
+        let store = server.store_with("the-user:the-password@", "", Duration::from_secs(3));
+        let key = fresh_key();
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        let mut watch = Watch::default();
+        // In the order in which they are written here: the ping has the
+        // first turn, and both deletes have asked for theirs by the time
+        // that the question asks for its own.
+        let deletes = async { tokio::join!(store.delete(&key), store.delete(&key)) };
+        let (round, deleted) = tokio::join!(store.ping_and_ask(&mut watch), deletes);
+        assert!(round.is_continue());
+        assert_eq!(deleted, (Ok(false), Ok(false)));
+        // The question was never sent, and nothing is said of that.
+        assert_eq!(server.names(), ["AUTH", "PING", "DEL", "DEL"]);
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+        assert!(store.is_up());
+
+        assert!(store.ping_and_ask(&mut watch).await.is_continue());
+        assert_eq!(
+            server.names(),
+            ["AUTH", "PING", "DEL", "DEL", "PING", "INFO"]
+        );
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+    }
+
+    /// A store that is told that its process is ending sends nothing more.
+    /// The command that is on its way has its reply. An operation that
+    /// waits for its turn ends there and then, as one that was not carried
+    /// out, and so does every one that is asked for afterwards: sent now, a
+    /// take would be carried out and cut with the process before its item
+    /// came back. The monitor ends, and says nothing.
+    ///
+    /// This test takes the second that its server takes to answer a delete.
+    #[tokio::test]
+    async fn a_store_whose_process_is_ending_sends_nothing_more() {
+        fn slow_to_delete(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"DEL" => Then::After(Duration::from_secs(1), b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(slow_to_delete).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = fresh_key();
+        let never_sent = StoreError::Unavailable(StoreErrorKind::Timeout);
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        // Which of the two has ended first.
+        let ended = Mutex::new(Vec::new());
+        let deleting = async {
+            let deleted = store.delete(&key).await;
+            ended.lock().unwrap().push("the delete");
+            deleted
+        };
+        let taking = async {
+            let taken = store.take(&key).await.err();
+            ended.lock().unwrap().push("the take");
+            taken
+        };
+        let ending = async {
+            let give_up = Instant::now() + PATIENCE;
+            while !server.names().contains(&"DEL".to_owned()) {
+                assert!(Instant::now() < give_up, "the delete was not sent");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            store.send_nothing_more();
+        };
+        // In the order in which they are written here: the delete has the
+        // first turn, and the take waits for the next.
+        let (deleted, taken, ()) = tokio::join!(deleting, taking, ending);
+        assert_eq!(deleted, Ok(false));
+        assert_eq!(taken, Some(never_sent));
+        // The take did not wait for the turn that it would have had.
+        assert_eq!(*ended.lock().unwrap(), ["the take", "the delete"]);
+
+        let blob = Bytes::from_static(b"blob");
+        assert_eq!(store.put(&key, blob, ONCE, HOUR).await, Err(never_sent));
+        assert_eq!(store.take(&key).await.err(), Some(never_sent));
+        assert_eq!(store.delete(&key).await, Err(never_sent));
+        assert_eq!(store.ping().await, Err(never_sent));
+        assert_eq!(server.names(), ["AUTH", "DEL"]);
+        tokio::time::timeout(PATIENCE, store.monitor())
+            .await
+            .expect("the monitor of a store whose process is ending should return");
+        assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+    }
+
+    /// The same for an operation that has its turn and waits for a
+    /// connection to be made: it ends there and then, and the connection
+    /// that was not greeted yet is never used. Here the server takes the
+    /// connection and does not answer the login.
+    #[tokio::test]
+    async fn a_connection_that_is_being_made_when_the_process_ends_is_never_used() {
+        fn silent(command: &[Vec<u8>]) -> Then {
+            let _ = command;
+            Then::After(Duration::from_secs(3600), b"+OK\r\n")
+        }
+        let server = Scripted::new(silent).await;
+        let store = server.store("the-user:the-password@", "");
+        let ending = async {
+            let give_up = Instant::now() + PATIENCE;
+            while server.names().is_empty() {
+                assert!(Instant::now() < give_up, "the login was not sent");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            store.send_nothing_more();
+        };
+        let key = fresh_key();
+        // Half of what an operation has: one that waited for its login to
+        // be answered would not have ended by then.
+        let ended = tokio::time::timeout(PATIENCE / 2, async {
+            tokio::join!(store.take(&key), ending).0.err()
+        });
+        let never_sent = StoreError::Unavailable(StoreErrorKind::Timeout);
+        assert_eq!(ended.await.expect("the take still waits"), Some(never_sent));
+        assert_eq!(server.names(), ["AUTH"]);
+    }
+
+    /// A ping of the monitor that waits for its turn when the process
+    /// begins to end is no ping that failed. The end of the process has
+    /// kept it from being sent, which says nothing of the server: the
+    /// monitor ends without a word, and has counted no failure. Taken for
+    /// a ping that failed, it would be an error of the store in the log of
+    /// a service that ends in good order.
+    ///
+    /// The end of the process ends the ping's wait and the monitor in the
+    /// same moment, and which of two things is looked at first shows only
+    /// where both have come about: were the order left to chance, every
+    /// other monitor would get it right. So there are twenty of them here,
+    /// one after the other. Each waits behind a delete that the server does
+    /// not answer, which has the connection for as long as the test runs.
+    #[tokio::test]
+    async fn a_ping_that_waits_for_its_turn_when_the_process_ends_has_not_failed() {
+        fn answers_no_delete(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"DEL" => Then::After(Duration::from_secs(3600), b":0\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let log = Log::default();
+        let _capturing =
+            tracing::subscriber::set_default(telemetry::capture(log.clone(), u32::MAX));
+        for _ in 0..20 {
+            let server = Scripted::new(answers_no_delete).await;
+            let store = server.store("the-user:the-password@", "");
+            let key = fresh_key();
+            let ending = async {
+                let give_up = Instant::now() + PATIENCE;
+                while !server.names().contains(&"DEL".to_owned()) {
+                    assert!(Instant::now() < give_up, "the delete was not sent");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                store.send_nothing_more();
+            };
+            let ended = async { tokio::join!(store.monitor(), ending) };
+            tokio::select! {
+                // In the order in which they are written here: the delete
+                // has the first turn, and the monitor's ping waits for the
+                // next from its first moment on.
+                biased;
+                _ = store.delete(&key) => panic!("the delete was answered"),
+                ended = tokio::time::timeout(PATIENCE, ended) => {
+                    ended.expect("the monitor of a store whose process is ending should return");
+                }
+            }
+            // The ping was never sent, and is none that failed.
+            assert_eq!(server.names(), ["AUTH", "DEL"]);
+            assert_eq!(*store.health.failed_pings(), 0);
+            assert_eq!(log.lines(), Vec::<serde_json::Value>::new());
+        }
+    }
+
     /// A command that has no reply when its time is over is one of which
     /// nothing is known, and its connection is given up: the reply may
     /// still come, and on that connection it would come before the reply
@@ -2887,6 +3502,41 @@ mod tests {
         assert!(store.is_up());
     }
 
+    /// A command that has no reply when its time is over ends as that,
+    /// every time: as a timeout, and never as the lost connection that the
+    /// library's own timeout looks like. The two run out in the same turn
+    /// of the clock, and it is the store's that is looked at first.
+    ///
+    /// Which of two things is looked at first shows only where both have
+    /// come about, and a single take would be answered rightly every other
+    /// time if the order were left to chance. So there are twenty of them
+    /// here, each with a time of its own, against a server that answers
+    /// everything but a take. Each has its connection made before it, by a
+    /// ping, so that its time is that of its reply alone: a machine that
+    /// is busy may cost a ping its few milliseconds, and the ping is then
+    /// asked again.
+    #[tokio::test]
+    async fn a_command_that_runs_out_of_time_is_a_timeout_every_time() {
+        fn answers_no_take(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"EVAL" => Then::After(Duration::from_secs(3600), b"$-1\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(answers_no_take).await;
+        let unanswered = StoreError::Unanswered(StoreErrorKind::Timeout);
+        for millis in 20..40 {
+            let timeout = Duration::from_millis(millis);
+            let store = server.store_with("the-user:the-password@", "", timeout);
+            let connected = async { while store.ping().await.is_err() {} };
+            tokio::time::timeout(PATIENCE, connected)
+                .await
+                .expect("the server answers a ping");
+            let taken = store.take(&fresh_key()).await.err();
+            assert_eq!(taken, Some(unanswered), "{millis}");
+        }
+    }
+
     /// The same for an operation whose caller has gone away while its
     /// command was on its way: a request that was cut off, or a process
     /// that is ending. Nobody is left to wait for the reply, and it is not
@@ -2920,6 +3570,57 @@ mod tests {
             server.names(),
             ["AUTH", "EVAL", "AUTH", "EVAL", "DEL", "EVAL"]
         );
+    }
+
+    /// A connection that is given up is closed there and then, whatever it
+    /// still owes: when the store lets go of a connection, the library ends
+    /// what carried it. One that stayed open until its reply had come would
+    /// be one more client of the server for as long, and for good where no
+    /// reply comes.
+    ///
+    /// The server here answers the login and nothing after it, and says
+    /// when a connection has come to its end.
+    #[tokio::test]
+    async fn a_connection_that_is_given_up_is_closed_whatever_it_owes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
+        let serving = tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let ended = ended.clone();
+                tokio::spawn(async move {
+                    let mut said = vec![0; 64 * 1024];
+                    if connection.read(&mut said).await.is_ok_and(|len| len > 0) {
+                        let _ = connection.write_all(b"+OK\r\n").await;
+                    }
+                    while connection.read(&mut said).await.is_ok_and(|len| len > 0) {}
+                    let _ = ended.send(());
+                });
+            }
+        });
+        let store = |timeout: Duration| {
+            let url = format!("redis://the-user:the-password@{address}");
+            RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), timeout).unwrap()
+        };
+
+        let key = fresh_key();
+
+        // Given up because its command had no reply in time.
+        let impatient = store(Duration::from_millis(500));
+        let unanswered = StoreError::Unanswered(StoreErrorKind::Timeout);
+        assert_eq!(impatient.take(&key).await.err(), Some(unanswered));
+        tokio::time::timeout(PATIENCE, ends.recv())
+            .await
+            .expect("the connection is still open");
+
+        // Given up because its caller went away.
+        let patient = store(PATIENCE);
+        let gone = tokio::time::timeout(Duration::from_millis(500), patient.take(&key)).await;
+        assert!(gone.is_err(), "the server answered");
+        tokio::time::timeout(PATIENCE, ends.recv())
+            .await
+            .expect("the connection is still open");
+        serving.abort();
     }
 
     /// A server that takes connections and answers nothing is sent no
@@ -2968,6 +3669,255 @@ mod tests {
         BACK.store(true, Relaxed);
         assert_eq!(store.ping().await, Ok(()));
         assert!(store.take(&fresh_key()).await.unwrap().is_none());
+    }
+
+    /// A connection is made by the operation that needs one, and by nothing
+    /// else. One that is lost is followed by one new connection, when the
+    /// next operation asks for it, and that one is greeted like the first.
+    /// The library has a way of its own to replace a connection, which is
+    /// not used: it does so at the moment at which a command fails, and the
+    /// server is then reached by a connection that says nothing and that
+    /// nobody uses, with a handshake where TLS is spoken.
+    ///
+    /// Here the server closes the connection behind its answer to a ping,
+    /// which is a connection that is lost between two operations, and hangs
+    /// up on a take, which is one that is lost in the middle of an
+    /// operation.
+    #[tokio::test]
+    async fn a_connection_is_made_by_the_operation_that_needs_one_and_by_nothing_else() {
+        fn loses_connections(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"PING" => Then::SayAndHangUp(b"+PONG\r\n"),
+                b"EVAL" => Then::HangUp,
+                _ => obliging(command),
+            }
+        }
+        let server = Scripted::new(loses_connections).await;
+        let store = server.store("the-user:the-password@", "");
+        let key = fresh_key();
+        // The connections that the server has taken, and how many of them
+        // were greeted: the login is the first that is said on each.
+        let taken_and_greeted = || {
+            let names = server.names();
+            let logins = names.iter().filter(|name| *name == "AUTH").count();
+            (server.connections.load(Relaxed), logins)
+        };
+
+        store.ping().await.unwrap();
+        // The server has closed the connection, and nothing replaces it
+        // for that.
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(taken_and_greeted(), (1, 1));
+        // The operation that finds it closed is the one that it costs, and
+        // nothing replaces it for that either.
+        assert_eq!(store.delete(&key).await, Err(CUT_OFF));
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(taken_and_greeted(), (1, 1));
+        // The next operation does, and is answered.
+        assert_eq!(store.delete(&key).await, Ok(false));
+        assert_eq!(taken_and_greeted(), (2, 2));
+
+        // The same where the connection is lost with a command on it.
+        assert_eq!(store.take(&key).await.err(), Some(CUT_OFF));
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(taken_and_greeted(), (2, 2));
+        assert_eq!(store.delete(&key).await, Ok(false));
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(taken_and_greeted(), (3, 3));
+        assert_eq!(
+            server.names(),
+            ["AUTH", "PING", "AUTH", "DEL", "EVAL", "AUTH", "DEL"]
+        );
+    }
+
+    /// A server that refuses every connection is reported at once, as the
+    /// failure of a command that was never sent: one attempt is made, and
+    /// none after a pause. Whoever asks next tries anew, which the wait at
+    /// the start does every half second, and a service that runs with its
+    /// next operation and with its next ping.
+    ///
+    /// No server counts an attempt that it refused. What counts them here
+    /// is what hands the library an address for each: an attempt that is
+    /// made a second time, at once or after a pause, asks for an address a
+    /// second time.
+    #[tokio::test]
+    async fn a_server_that_refuses_every_connection_is_reported_at_once() {
+        // Port 0 is the one port that nothing can listen on.
+        let url = "redis://the-user:the-password@127.0.0.1:0";
+        let store = RedisStore::new(&settings(&[("ST_REDIS_URL", url)]), PATIENCE).unwrap();
+        for attempts in 1..=3 {
+            let started = Instant::now();
+            assert_eq!(store.take(&fresh_key()).await.err(), Some(NOT_REACHED));
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert_eq!(store.failed_attempts.load(Relaxed), attempts);
+        }
+    }
+
+    /// The addresses that the name `localhost` has, in the order in which a
+    /// store takes the addresses of a name, each with a socket of its own:
+    /// all on one port, and none of them listening yet. `None` is an
+    /// address that this host has not.
+    ///
+    /// For as long as such a socket does not listen, nothing takes a
+    /// connection at its address, and nothing else can come to listen
+    /// there: no server of the tests beside this one either, each of which
+    /// takes a port that is free.
+    async fn on_every_address_of_localhost() -> Vec<Option<TcpSocket>> {
+        let mut addresses: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", 0))
+            .await
+            .unwrap()
+            .collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        // A port that one address has free may be taken on another: then
+        // another port is tried.
+        'ports: for _ in 0..100 {
+            let mut port = 0;
+            let mut sockets = Vec::new();
+            for address in &addresses {
+                let mut address = *address;
+                address.set_port(port);
+                let socket = if address.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                };
+                match socket.and_then(|socket| socket.bind(address).map(|()| socket)) {
+                    Ok(socket) => {
+                        port = socket.local_addr().unwrap().port();
+                        sockets.push(Some(socket));
+                    }
+                    Err(taken) if taken.kind() == io::ErrorKind::AddrInUse => continue 'ports,
+                    Err(_) => sockets.push(None),
+                }
+            }
+            return sockets;
+        }
+        panic!("no port is free on every address of localhost");
+    }
+
+    /// A server whose name has more than one address is connected to at
+    /// one of them, and has one connection for each that the store makes.
+    /// The library, left to look the name up itself, connects to all of the
+    /// addresses at once and drops all but one of the connections: the
+    /// server then takes a connection that says nothing beside each one
+    /// that is greeted.
+    ///
+    /// The name is `localhost` here, which has the two loopback addresses
+    /// on most hosts, and the server listens on each address that it has.
+    /// Every ping costs the store its connection, so that it makes five,
+    /// one after the other.
+    #[tokio::test]
+    async fn a_server_whose_name_has_two_addresses_is_connected_to_at_one_of_them() {
+        fn loses_connections(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"PING" => Then::SayAndHangUp(b"+PONG\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let sockets = on_every_address_of_localhost().await;
+        let addresses = sockets.len();
+        let listening = sockets.into_iter().flatten();
+        let listening = listening.map(|socket| socket.listen(1024).unwrap());
+        let server = Scripted::on(listening.collect(), loses_connections);
+        let url = format!(
+            "redis://the-user:the-password@localhost:{}",
+            server.address.port()
+        );
+        let store = RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), PATIENCE).unwrap();
+        // An address of the name that this host has not costs the attempt
+        // that takes it, and none after it: see the next test.
+        let mut in_vain = 0;
+        while store.ping().await == Err(NOT_REACHED) {
+            in_vain += 1;
+            assert!(in_vain < addresses, "no address of the name was reached");
+        }
+        for made in 1..=5 {
+            tokio::time::sleep(A_MOMENT).await;
+            let greeted = server.names().iter().filter(|name| *name == "AUTH").count();
+            assert_eq!((server.connections.load(Relaxed), greeted), (made, made));
+            // The connection is closed behind the ping that made it. The
+            // next operation finds it so, and the ping after that makes the
+            // next one, at its first attempt.
+            assert_eq!(store.delete(&fresh_key()).await, Err(CUT_OFF));
+            assert_eq!(store.ping().await, Ok(()));
+        }
+    }
+
+    /// An address of the server's name that leads nowhere costs the attempt
+    /// that takes it, and the next attempt takes the next address: no
+    /// attempt is made at an address that is known to lead nowhere while
+    /// another one answers. Once an address has answered, it is the one
+    /// that every later attempt takes.
+    ///
+    /// The name is `localhost` here, which has `127.0.0.1` and on most
+    /// hosts `::1`, and a store takes them in that order. The server
+    /// listens at the last address of the name that this host has, and at
+    /// no other. Each address before it is held by a socket that does not
+    /// listen: an attempt there is refused, or it is left without an answer
+    /// and given up after its three seconds, which this test then takes.
+    #[tokio::test]
+    async fn an_address_that_leads_nowhere_costs_one_attempt_and_is_not_taken_again() {
+        fn loses_connections(command: &[Vec<u8>]) -> Then {
+            match command[0].as_slice() {
+                b"PING" => Then::SayAndHangUp(b"+PONG\r\n"),
+                _ => obliging(command),
+            }
+        }
+        let mut sockets = on_every_address_of_localhost().await;
+        let before_it = sockets.iter().rposition(Option::is_some).unwrap();
+        let listener = sockets[before_it].take().unwrap().listen(1024).unwrap();
+        let server = Scripted::on(vec![listener], loses_connections);
+        let url = format!(
+            "redis://the-user:the-password@localhost:{}",
+            server.address.port()
+        );
+        let store = RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), PATIENCE).unwrap();
+
+        // One attempt for each address before the server's, in their turn.
+        for _ in 0..before_it {
+            assert_eq!(store.ping().await, Err(NOT_REACHED));
+        }
+        assert_eq!(store.ping().await, Ok(()));
+        // Only the attempts that came to nothing have moved the store on
+        // to another address.
+        assert_eq!(store.failed_attempts.load(Relaxed), before_it);
+        for made in 2..=4 {
+            assert_eq!(store.delete(&fresh_key()).await, Err(CUT_OFF));
+            // At the first attempt: the address is the one that answered.
+            assert_eq!(store.ping().await, Ok(()));
+            assert_eq!(store.failed_attempts.load(Relaxed), before_it);
+            assert_eq!(server.connections.load(Relaxed), made);
+        }
+    }
+
+    /// An attempt to connect that hangs is given up after three seconds,
+    /// whatever time an operation has, and no second attempt follows it:
+    /// the next one is that of whoever asks next.
+    ///
+    /// An attempt that fails is counted by no server, unless the server
+    /// took its connection first. So the store is to speak TLS here, to a
+    /// server that speaks none: the server takes the connection, the
+    /// handshake that the attempt begins with gets no answer, and nothing
+    /// of it is a command.
+    ///
+    /// This test takes those three seconds.
+    #[tokio::test]
+    async fn an_attempt_to_connect_that_hangs_is_given_up_after_three_seconds_and_not_made_again() {
+        // The one provider of the process, as `main` installs it. An error
+        // is another test that was first.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = Scripted::new(obliging).await;
+        let url = format!("rediss://the-user:the-password@{}", server.address);
+        let store = RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), PATIENCE).unwrap();
+        let started = Instant::now();
+        assert_eq!(store.ping().await, Err(NOT_REACHED));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(3), "{took:?}");
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(server.connections.load(Relaxed), 1);
+        assert_eq!(server.received(), Vec::<Vec<String>>::new());
     }
 
     /// The three refusals that a new connection or a command can meet. Each
@@ -3024,12 +3974,13 @@ mod tests {
 
     /// A server answers a login with an error for other reasons than that
     /// it refuses the user: here it has no place left for another client,
-    /// which is what a server at `maxclients` says to the first command of
-    /// a new connection, before it closes the connection. That passes, and
-    /// it is no fault of the settings. The operation is told that the store
-    /// is not available, nothing ends, and the next one is tried like any
-    /// other.
+    /// which a server at `maxclients` says to a new connection before it
+    /// closes it. That passes, and it is no fault of the settings. The
+    /// operation is told that the store is not available, nothing ends, and
+    /// the next one is tried like any other.
     ///
+    /// The server of this test says so in answer to the login, which is how
+    /// the store gets to read it where the login was on its way in time.
     /// The error has no code of its own, so the store asks the server one
     /// thing more on that connection. Nothing answers on a connection that
     /// is closed, and that is what says that the server has no place.
@@ -3058,6 +4009,46 @@ mod tests {
         CROWDED.store(false, Relaxed);
         assert!(store.take(&key).await.unwrap().is_none());
         assert_eq!(store.ping().await, Ok(()));
+    }
+
+    /// A server at `maxclients` says that it has no place when it takes
+    /// the connection, without waiting for a word, and closes it. Whether
+    /// the store gets to read that is a matter of the moment. Where its
+    /// first word was on its way, the library hands it what the server
+    /// said as the reply to that word. Where it was not, the library drops
+    /// what nobody had asked for, and the word then finds the connection
+    /// closed. Either is a store that is not available just now, and
+    /// neither is a refusal: nothing ends, and the next operation tries
+    /// anew.
+    ///
+    /// The server here does what such a server does, for a store with a
+    /// login and for one without, whose first word is a `PING`.
+    #[tokio::test]
+    async fn a_server_that_turns_a_client_away_as_it_connects_does_not_refuse_it_for_good() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                // Said, and then closed: the connection is dropped here.
+                let _ = connection.write_all(NO_PLACE).await;
+            }
+        });
+        for login in ["the-user:the-password@", ""] {
+            let url = format!("redis://{login}{address}");
+            let store = RedisStore::new(&settings(&[("ST_REDIS_URL", &url)]), PATIENCE).unwrap();
+            for _ in 0..20 {
+                let turned_away = store.take(&fresh_key()).await.err();
+                assert!(
+                    matches!(turned_away, Some(SERVER | NOT_REACHED)),
+                    "{turned_away:?}"
+                );
+            }
+            // The monitor goes on: nothing can be waited for here but the
+            // end that must not come.
+            let running = tokio::time::timeout(Duration::from_millis(300), store.monitor()).await;
+            assert!(running.is_err(), "the monitor has ended");
+        }
+        serving.abort();
     }
 
     /// A login that is answered with an error without a code of its own,
@@ -3827,8 +4818,8 @@ mod tests {
                 held.logins += 1;
             }
             match name.as_str() {
-                // What a server at `maxclients` says to the first command
-                // of a new connection, whatever that command is.
+                // What a server at `maxclients` says to a new connection,
+                // here in answer to its first command.
                 "AUTH" if held.logins <= setup.crowded => NO_PLACE.to_vec(),
                 "AUTH" if command.last().unwrap() == PASSWORD.as_bytes() => b"+OK\r\n".to_vec(),
                 "AUTH" => {
@@ -4722,6 +5713,25 @@ mod tests {
         ] {
             assert_eq!(made(url, None), Err(Unusable::Url), "{url}");
         }
+    }
+
+    /// What the library refuses when it is handed the file of authorities
+    /// is reported as a fault of that file, and never as one of the URL,
+    /// which the library has taken by then. As the library is today, it
+    /// refuses no file that the check of the store has passed. So what it
+    /// is made to refuse here is a URL that asks for no TLS, with such a
+    /// file: settings that `Config` never lets through, and that only a
+    /// test can make.
+    #[test]
+    fn what_the_library_refuses_with_a_file_of_authorities_is_a_fault_of_the_file() {
+        let good = TempFile::holding(authority().as_bytes());
+        let mut made_by_hand = settings(&[("ST_REDIS_URL", "redis://valkey.internal:6379")]);
+        made_by_hand.ca_file = Some(good.0.clone());
+        assert_eq!(named(&made_by_hand).err(), Some(Unusable::CaInvalid));
+        assert_eq!(RedisStore::verify(&made_by_hand), Err(Unusable::CaInvalid));
+        // Without the file, the same URL is one that a store is made of.
+        made_by_hand.ca_file = None;
+        assert_eq!(RedisStore::verify(&made_by_hand), Ok(()));
     }
 
     /// Compiles only while the store has no `Debug`. With one, a second

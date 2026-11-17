@@ -270,24 +270,27 @@ const NO_SIGNAL_HANDLERS: &str = "cannot start: the signal handlers could not be
 /// How long the end of the process waits for the store operations of
 /// requests that are still in progress. Each of them runs in a task of its
 /// own, which goes on when its request is gone, and which writes the line
-/// that says what it did to a secret. A task that is cut with the runtime
-/// writes none.
+/// that says what it did to a secret.
 ///
 /// The time is fixed. It does not follow the timeout of a store operation,
 /// which grows with `ST_MAX_SECRET_BYTES` to thirty seconds: however a
 /// service is set up, its end has to fit into the thirty seconds that
 /// systemd and the Compose file give it to stop.
 ///
-/// Only operations that were begun before the wait are waited for. From its
-/// first moment on no other is begun (`AppState::refuse_store_tasks`): a
-/// request that outlasted the time its listener gave it is still running
-/// then, and a take that it began now would be cut with its command on its
-/// way.
+/// Only operations that the store was sent before the wait are waited for.
+/// From its first moment on no other is begun, and the store sends nothing
+/// that it had not sent yet (`AppState::refuse_store_tasks`). A request
+/// that outlasted the time its listener gave it is still running then, and
+/// an operation that was begun in time may still be waiting for its turn at
+/// the store: a take that was sent now would be cut with its command on its
+/// way. Such an operation ends at once, as one that was not carried out,
+/// and its line says so.
 ///
-/// What is lost when the wait runs out is the log line of an operation that
-/// was begun in time and that the store took longer than this to answer, or
-/// to give a turn. One that was sent may have been carried out all the
-/// same, and one that was still waiting for its turn was never sent.
+/// An operation that the store takes longer than this to answer is cut with
+/// the runtime when the wait runs out. It may have been carried out all the
+/// same. So what it leaves in the log is the line that says that nothing is
+/// known of it (`store_unanswered`): for a take that is a read which may be
+/// used up, and which nobody was handed.
 const STORE_TASKS_GRACE: Duration = Duration::from_secs(5);
 
 /// How long the end of the process then waits for work that the runtime
@@ -629,10 +632,24 @@ fn store_failed(failure: Failure) -> String {
              answers with another error that is no refusal (last failure: server)",
             START_UP_WAIT.as_secs()
         ),
+        // Something is there and answers, and what it says is no reply of
+        // such a server: none of what keeps a server from answering is the
+        // reason then either.
+        Failure::Absent(StoreErrorKind::Protocol) => format!(
+            "cannot start: what answered at the address of ST_REDIS_URL for {} seconds is no \
+             Redis or Valkey server: it is another service, or a proxy that has no such server \
+             behind it (last failure: protocol)",
+            START_UP_WAIT.as_secs()
+        ),
+        // A server that has no place left for another client is among
+        // these as well: it says so as it takes a connection and closes it,
+        // and where the service had not asked anything yet, a closed
+        // connection is all that the service gets to see.
         Failure::Absent(kind) => format!(
             "cannot start: the server of ST_REDIS_URL did not answer for {} seconds: it is not \
-             there or cannot be reached, its certificate is not accepted, or it is still \
-             loading its data (last failure: {})",
+             there or cannot be reached, its certificate is not accepted, it closes every new \
+             connection, as a server does that has no place left for another client \
+             (maxclients), or it is still loading its data (last failure: {})",
             START_UP_WAIT.as_secs(),
             kind.label()
         ),
@@ -657,16 +674,17 @@ fn conclude(runtime: tokio::runtime::Runtime, state: &AppState, stop: Stop) -> E
     // their time. What may still be in progress is a store operation that
     // one of them began: it is waited for here, so that its line is in the
     // log, for as long as `STORE_TASKS_GRACE` allows. No other is begun
-    // from here on, by a request that is still running: it could only be
-    // cut.
+    // from here on, by a request that is still running, and none that was
+    // begun and not sent yet is sent: it could only be cut.
     state.refuse_store_tasks();
     runtime.block_on(async {
         // An error is the wait that has run out.
         let _ = tokio::time::timeout(STORE_TASKS_GRACE, state.store_tasks_done()).await;
     });
     // A request that outlasted the drain is cut here, with the runtime, and
-    // says so in its own log line. After that nothing is left that could
-    // store another item, so the count in the last line is final.
+    // says so in its own log line. So does a store operation that outlasted
+    // the wait above. After that nothing is left that could store another
+    // item, so the count in the last line is final.
     //
     // The runtime is not dropped, which would end every task on it as well
     // and would then wait without end for a thread that is stuck in reading
@@ -1220,27 +1238,40 @@ mod tests {
     /// start: the setting, the step and the kind of the failure. A server
     /// that was there all the while, and answered with an error that is no
     /// refusal, has a sentence of its own: nothing of what keeps a server
-    /// from being reached is the reason then.
+    /// from being reached is the reason then. So has whatever answered with
+    /// what is no reply of a server at all. And a server without a place
+    /// for another client is named in two of the sentences: it says so as
+    /// it takes a connection and closes it, and whether the service gets to
+    /// read that, or only finds the connection closed, is a matter of the
+    /// moment.
     #[test]
     fn a_store_that_failed_the_start_is_named_by_its_setting_its_step_and_its_failure() {
         assert_eq!(START_UP_WAIT, Duration::from_secs(30));
         assert_eq!(
             store_failed(Failure::Absent(StoreErrorKind::Connection)),
             "cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: it is not \
-             there or cannot be reached, its certificate is not accepted, or it is still \
-             loading its data (last failure: connection)"
+             there or cannot be reached, its certificate is not accepted, it closes every new \
+             connection, as a server does that has no place left for another client \
+             (maxclients), or it is still loading its data (last failure: connection)"
         );
         assert_eq!(
             store_failed(Failure::Absent(StoreErrorKind::Timeout)),
             "cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: it is not \
-             there or cannot be reached, its certificate is not accepted, or it is still \
-             loading its data (last failure: timeout)"
+             there or cannot be reached, its certificate is not accepted, it closes every new \
+             connection, as a server does that has no place left for another client \
+             (maxclients), or it is still loading its data (last failure: timeout)"
         );
         assert_eq!(
             store_failed(Failure::Absent(StoreErrorKind::Server)),
             "cannot start: the server of ST_REDIS_URL was not ready for 30 seconds: it is still \
              loading its data, it has no place left for another client (maxclients), or it \
              answers with another error that is no refusal (last failure: server)"
+        );
+        assert_eq!(
+            store_failed(Failure::Absent(StoreErrorKind::Protocol)),
+            "cannot start: what answered at the address of ST_REDIS_URL for 30 seconds is no \
+             Redis or Valkey server: it is another service, or a proxy that has no such server \
+             behind it (last failure: protocol)"
         );
         let steps = [
             (Step::Connect, "connect"),
@@ -1960,6 +1991,113 @@ mod tests {
             .unwrap();
         let refused = late.block_on(reveal()).unwrap();
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Nor is anything sent, once the end has begun, for an operation that
+    /// was begun in time and still waits for its turn at the store. A take
+    /// that was handed to the connection during the wait would be carried
+    /// out with a moment left to live: cut with the runtime, and its
+    /// secret handed to nobody. It ends as one that was not carried out,
+    /// and the end waits for the one operation that is on its way.
+    ///
+    /// Here the server takes two seconds to answer a take. One reveal is
+    /// with the server and a second one waits for its turn when the service
+    /// ends, and the clients of both are gone.
+    ///
+    /// This test takes those two seconds.
+    #[test]
+    fn the_end_of_a_service_sends_nothing_for_an_operation_that_waited_for_its_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // The takes that have reached the server.
+        let takes = Arc::new(AtomicUsize::new(0));
+        let state = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}", listener.local_addr().unwrap());
+            tokio::spawn({
+                let takes = Arc::clone(&takes);
+                async move {
+                    let (mut connection, _) = listener.accept().await.unwrap();
+                    // A connection without a login is greeted with a `PING`.
+                    let mut greeting = [0_u8; 14];
+                    connection.read_exact(&mut greeting).await.unwrap();
+                    assert_eq!(&greeting, b"*1\r\n$4\r\nPING\r\n");
+                    connection.write_all(b"+PONG\r\n").await.unwrap();
+                    let (mut received, mut answered) = (Vec::new(), 0);
+                    loop {
+                        let mut chunk = [0_u8; 4096];
+                        let Ok(len @ 1..) = connection.read(&mut chunk).await else {
+                            return;
+                        };
+                        received.extend_from_slice(&chunk[..len]);
+                        // The last word of a take is its key, which is 68
+                        // characters: one take for each that is announced.
+                        let keys = received.windows(5).filter(|word| word == b"$68\r\n");
+                        let arrived = keys.count();
+                        while answered < arrived {
+                            answered += 1;
+                            takes.fetch_add(1, SeqCst);
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if connection.write_all(b"$-1\r\n").await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            let settings = [("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", url.as_str())];
+            let config = Config::load(None, settings).unwrap();
+            let redis = config.redis.as_ref().unwrap();
+            let store = RedisStore::new(redis, config.store_timeout()).unwrap();
+            let state = AppState::new(config, Store::Redis(store));
+            let reveal = |id: &str| {
+                let peer: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/reveal")
+                    .extension(ConnectInfo(peer))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"id":"{id}"}}"#)))
+                    .unwrap();
+                tokio::spawn(app::router(Arc::clone(&state)).oneshot(request))
+            };
+            let first = reveal("000102030405060708090a0b0c0d0e0f");
+            let with_the_server = async {
+                while takes.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(PATIENCE, with_the_server)
+                .await
+                .expect("the first take reaches the server");
+            // The second one waits for its turn behind it. Nothing shows
+            // from outside that it does, so it is given a moment to get
+            // there.
+            let second = reveal("101112131415161718191a1b1c1d1e1f");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Both clients go away, and their requests with them. The store
+            // operations are tasks of their own, and go on.
+            for revealing in [first, second] {
+                revealing.abort();
+                assert!(revealing.await.unwrap_err().is_cancelled());
+            }
+            state
+        });
+        assert_eq!(takes.load(SeqCst), 1);
+
+        let has_ended = concluding(runtime, state);
+        let (code, took) = has_ended
+            .recv_timeout(PATIENCE)
+            .expect("the service ends when the take that is on its way has its answer");
+        assert_eq!(code, format!("{:?}", ExitCode::SUCCESS));
+        assert!(took < STORE_TASKS_GRACE, "{took:?}");
+        // Nothing was handed to the connection after the end had begun.
+        assert_eq!(takes.load(SeqCst), 1);
     }
 
     // ----- a service that is asked to stop before it has started -----

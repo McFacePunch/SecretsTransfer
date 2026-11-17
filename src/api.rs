@@ -712,6 +712,10 @@ impl Drop for Receipt {
 /// runtime (`AppState::store_tasks_done`). Once it waits, no further task is
 /// begun: the request is told that the store is not available, and nothing
 /// is asked of the store for it.
+///
+/// That wait has an end, and the store may take longer to answer than the
+/// process has. A task that is cut then, with the runtime, says so as it
+/// goes: see [`Unfinished`].
 async fn in_task<T, W, F>(
     state: Arc<AppState>,
     op: StoreOp,
@@ -733,16 +737,44 @@ where
         // of it is gone, whether the work ended, panicked or was dropped
         // with the runtime. Whoever waits for the count then has every line
         // that the work writes in the log: also that of a receipt which
-        // found nobody left to take it.
+        // found nobody left to take it, and that of work which was cut.
         let _counted = counted;
+        let unfinished = Unfinished { op, item };
         work.await;
+        std::mem::forget(unfinished);
     });
-    answered.await.unwrap_or_else(|_| {
-        // The task ended without a word: it panicked, and nothing says how
-        // far the operation had come by then.
-        telemetry::store_unanswered(op, StoreErrorKind::Internal, item);
-        Err(ErrorCode::Internal.into())
-    })
+    // An error is a task that ended without an answer: it panicked, or it
+    // was cut with the runtime. Its own last line says so.
+    answered
+        .await
+        .unwrap_or_else(|_| Err(ErrorCode::Internal.into()))
+}
+
+/// The store operation of a task that has not come to its end. When this is
+/// dropped, the task is gone in the middle of its work, and the line that
+/// says so is written: nothing else would ever tell of a take that the store
+/// was sent and that nobody waited for.
+///
+/// A task ends so in two ways. It panicked, and then nothing says how far
+/// its operation had come. Or the process ended while the store still owed
+/// the answer: the task was cut with the runtime, when the time that the
+/// end of a process has for its store operations was over. The store holds
+/// back by then whatever it had not sent (`AppState::refuse_store_tasks`),
+/// so an operation that is cut there is one that was on its way.
+struct Unfinished {
+    op: StoreOp,
+    item: ItemTag,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let kind = if std::thread::panicking() {
+            StoreErrorKind::Internal
+        } else {
+            StoreErrorKind::Timeout
+        };
+        telemetry::store_unanswered(self.op, kind, self.item);
+    }
 }
 
 /// One call of the store for the item `item`, with its failure logged and
@@ -1854,6 +1886,53 @@ mod tests {
         assert!(!no_store_task_is_left(&state));
         state.store_tasks_done().await;
         assert!(no_store_task_is_left(&state));
+    }
+
+    /// A store operation that the store has not answered when the process
+    /// ends is cut with the runtime, and says so as it goes: nothing is
+    /// known of it, and for a take that is a read which may be used up. The
+    /// wait at the end of a process is shorter than the store may take to
+    /// answer, and without this line such a read would leave no trace.
+    ///
+    /// An operation whose task had not begun when the runtime ended has
+    /// asked the store for nothing, and has nothing to say.
+    #[test]
+    fn a_store_operation_that_is_cut_with_the_runtime_says_that_nothing_is_known_of_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = state(&[], Some(Failure::Hang));
+        let app = router(Arc::clone(&state));
+        let (log, _guard) = Log::capture();
+        for (_, request) in operations() {
+            runtime.block_on(async {
+                poll_once_and_drop(app.clone().oneshot(request)).await;
+                // The task of the operation gets to run, and asks the store.
+                tokio::task::yield_now().await;
+            });
+        }
+        assert_eq!(state.store().calls(), 3);
+        // A fourth, whose task never runs.
+        runtime.block_on(poll_once_and_drop(app.clone().oneshot(reveal(AN_ID))));
+        assert_eq!(log.names(), [] as [&str; 0]);
+
+        // The end of the process.
+        drop(runtime);
+        assert_eq!(log.names(), ["store_unanswered"; 3]);
+        // In whatever order the runtime let go of the three.
+        let mut lines = log.events("store_unanswered");
+        lines.sort_by_key(|line| line["op"].as_str().map(str::to_owned));
+        for (line, op) in lines.iter().zip(["delete", "put", "take"]) {
+            assert_eq!(line["op"], op);
+            assert_eq!(line["kind"], "timeout");
+            assert_eq!(line["item"].as_str().map(str::len), Some(12));
+        }
+        assert_eq!(
+            (&lines[0]["item"], &lines[2]["item"]),
+            (&the_item().into(), &the_item().into())
+        );
+        assert_eq!(state.store().calls(), 3);
     }
 
     /// The same for a store that works: the gate is what refuses, not the

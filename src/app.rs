@@ -167,11 +167,17 @@ impl AppState {
     /// about to end. The listeners have closed by then, but a request that
     /// outlasted the time they gave it runs on until the runtime ends. A
     /// take that it began now would be cut a moment later with its command
-    /// on its way: a read used up, nobody handed the secret, and no line
-    /// that says so. Such a request is told that the store is not
-    /// available, and nothing is sent for it.
+    /// on its way: a read used up, and nobody handed the secret. Such a
+    /// request is told that the store is not available, and nothing is sent
+    /// for it.
+    ///
+    /// The same goes for an operation that was begun in time and that the
+    /// store has not sent yet, because it waits for its turn there: the
+    /// store is told to send nothing more, and such an operation ends as
+    /// one that was not carried out.
     pub fn refuse_store_tasks(&self) {
         self.store_tasks.refused.store(true, SeqCst);
+        self.store.send_nothing_more();
     }
 
     /// Returns once no store operation of a request is in progress. The end

@@ -21,6 +21,15 @@
 
 local key = KEYS[1]
 
+-- A value that this script hands out stays behind in the server's Lua memory
+-- as garbage, and Lua by itself takes its time to free it: the values of two
+-- reads then lie there at once, each as large as a blob. Some servers count
+-- that memory against `maxmemory`, and refuse to store anything in a store
+-- that holds nothing. So what the reads before this one left is freed here,
+-- first. The value of this read stays until the next one: it is the answer,
+-- and still in use when the script ends.
+collectgarbage('collect')
+
 -- A command that the ACL refuses inside a script is not answered with NOPERM
 -- as it is outside one: the server says `ERR ACL failure in script`, and ERR
 -- is its word for most other things too. So the server is asked first, and

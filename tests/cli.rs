@@ -877,10 +877,11 @@ fn check_never_prints_a_credential() {
         let shown = format!("ST_REDIS_URL=redis://valkey.internal:6379 ({source})");
         assert!(lines.contains(&shown.as_str()), "{}", ended.stdout);
         assert_eq!(lines[23], "storage backend: redis");
-        // 640 MiB: nothing for a store that is elsewhere, of the 128 MiB in
-        // flight the upload half five times and the reveal half twice, and
-        // 384 KiB for each of the 512 connections.
-        assert_eq!(lines[24], "memory ceiling: 671088640 bytes");
+        // 424 MiB. The store is elsewhere, and what it takes here is its
+        // one connection: 40 MiB, four times the largest secret. Then of
+        // the 128 MiB in flight the upload half twice and the reveal half
+        // once, and 384 KiB for each of the 512 connections.
+        assert_eq!(lines[24], "memory ceiling: 444596224 bytes");
         assert_holds_none(&ended.stdout, &[canary()]);
         assert!(!ended.stdout.contains("app-"), "{}", ended.stdout);
     }
@@ -2655,8 +2656,9 @@ fn a_server_that_is_not_there_is_waited_for_for_thirty_seconds_and_then_given_up
     assert_eq!(
         ended.stderr,
         "cannot start: the server of ST_REDIS_URL did not answer for 30 seconds: it is not \
-         there or cannot be reached, its certificate is not accepted, or it is still loading \
-         its data (last failure: connection)\n"
+         there or cannot be reached, its certificate is not accepted, it closes every new \
+         connection, as a server does that has no place left for another client (maxclients), \
+         or it is still loading its data (last failure: connection)\n"
     );
     assert_holds_none(&ended.stderr, &[canary()]);
 }
@@ -2771,6 +2773,40 @@ fn a_server_that_is_not_ready_for_thirty_seconds_is_given_up_in_a_line_of_its_ow
         "cannot start: the server of ST_REDIS_URL was not ready for 30 seconds: it is still \
          loading its data, it has no place left for another client (maxclients), or it answers \
          with another error that is no refusal (last failure: server)\n"
+    );
+    let asked = was_asked.try_iter().count();
+    assert!((2..=60).contains(&asked), "{asked}");
+}
+
+/// What answers at the address of the settings and is no server of this
+/// kind is given up in a line of its own as well: another service behind
+/// the port, or a proxy that says in its own words that it has no server
+/// to pass anything on to. It is asked for all of the thirty seconds, as a
+/// proxy may be there before the server behind it is. Nothing that keeps a
+/// server from answering is the reason then, and the line names none of
+/// it.
+///
+/// The server here is the test's own, and says to everything what a web
+/// server says to what is no request.
+///
+/// This test takes the thirty seconds that it is about.
+#[test]
+fn a_listener_that_is_no_server_of_this_kind_is_given_up_in_a_line_of_its_own() {
+    let (url, was_asked) = a_server_that_only_says(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+    let ended = run(&[], &[("ST_LISTEN", "127.0.0.1:0"), ("ST_REDIS_URL", &url)]);
+    assert!(ended.took >= START_UP_WAIT, "{:?}", ended.took);
+    assert!(
+        ended.took < START_UP_WAIT + START_UP_WAIT / 2,
+        "{:?}",
+        ended.took
+    );
+    assert_eq!(ended.code, Some(1));
+    assert_eq!(ended.stdout, "");
+    assert_eq!(
+        ended.stderr,
+        "cannot start: what answered at the address of ST_REDIS_URL for 30 seconds is no Redis \
+         or Valkey server: it is another service, or a proxy that has no such server behind it \
+         (last failure: protocol)\n"
     );
     let asked = was_asked.try_iter().count();
     assert!((2..=60).contains(&asked), "{asked}");
@@ -3059,8 +3095,11 @@ impl Rearranged {
     /// with `CONFIG SET`, in their order. `None` where the tests have no
     /// administrator.
     fn with(settings: &[(&str, &str)]) -> Option<Self> {
-        let administrator = Administrator::log_in()?;
+        // The turn first, and the login within it: the test that has the
+        // server to itself just now may have left it no place for another
+        // client.
         let alone = SETTINGS.write().unwrap_or_else(PoisonError::into_inner);
+        let administrator = Administrator::log_in()?;
         let mut rearranged = Self {
             administrator,
             before: Vec::new(),
@@ -3341,9 +3380,11 @@ fn the_service_keeps_its_secrets_on_the_server_of_its_settings() {
     let startup = service.log[0].clone();
     assert_eq!(startup["store"], "redis");
     assert_eq!(startup["store_tls"], false);
-    // 5 and 2 copies of the two halves of the 128 MiB in flight, and 384
-    // KiB for each of the 512 connections: the store is elsewhere.
-    assert_eq!(startup["memory_ceiling_bytes"], 671_088_640_u64);
+    // The store is elsewhere: four times the largest secret for the one
+    // connection to it, which is 256 KiB here. Then 2 copies and 1 of the
+    // two halves of the 128 MiB in flight, and 384 KiB for each of the 512
+    // connections.
+    assert_eq!(startup["memory_ceiling_bytes"], 402_915_328_u64);
     assert_eq!(service.store_warnings(), server.warnings());
     assert_eq!(service.get("/readyz").status, 200);
 
@@ -3440,9 +3481,9 @@ fn the_service_keeps_its_secrets_on_the_server_of_its_settings() {
 /// The reasons for which a service does not start with a server, said here
 /// a second time: each begins with the check that found it.
 const REFUSED_AT_CONNECT: &str = "check at start-up (connect): the server refuses this service. \
-    Check the user name and the password, and that the ACL has +ping. A server without a password \
-    takes none in the URL. A database number other than 0 in the URL needs a server that has it, \
-    and +select, which the reference ACL does not give";
+    Check the user name, the password and +ping. A server without a password takes none in the \
+    URL, and in protected mode nobody from another host. A database other than 0 needs a server \
+    that has it and +select, which the reference ACL lacks";
 const NO_INFO: &str = "check at start-up (INFO memory): the server's ACL refuses the command. \
     Add +info: maxmemory and maxmemory-policy cannot be checked without it";
 const NO_LIMIT: &str = "check at start-up (INFO memory): the server has no maxmemory. A store \
@@ -3974,8 +4015,9 @@ fn the_end_of_the_process_waits_for_a_store_operation_and_its_line() {
 /// longer, whatever the settings give the operation itself: a process has
 /// thirty seconds to stop in. Here the answer to a take never comes. The
 /// process ends as one that was asked to, with exit code 0 and with the
-/// line that says it is done as its last. The line of that one operation
-/// is missing then, and nothing else is.
+/// line that says it is done as its last. The operation is cut then, and
+/// what it leaves behind is the line that says so: the server was sent the
+/// take, nothing is known of what became of it, and the read may be used.
 ///
 /// This test takes the five seconds that it is about.
 #[test]
@@ -3998,10 +4040,150 @@ fn the_end_of_the_process_waits_five_seconds_for_a_store_operation_and_no_longer
         .iter()
         .map(|line| line["event"].as_str().unwrap())
         .collect();
-    assert_eq!(logged[4..], ["shutdown_started", "shutdown_complete"]);
+    assert_eq!(
+        logged[4..],
+        ["shutdown_started", "store_unanswered", "shutdown_complete"]
+    );
+    let (created, cut) = (
+        log.iter().find(|line| line["event"] == "secret_created"),
+        log[5],
+    );
+    assert_eq!(cut["level"], "ERROR");
+    assert_eq!(cut["op"], "take");
+    assert_eq!(cut["kind"], "timeout");
+    assert_eq!(cut["item"], created.unwrap()["item"]);
     assert_eq!(logged[0], "startup");
     logged[1..4].sort_unstable();
     assert_eq!(logged[1..4], ["request", "request", "secret_created"]);
+}
+
+/// A reveal that still waits for its turn at the store when the service is
+/// told to stop is not sent any more. Sent during the last seconds of the
+/// process, its take would be carried out and cut before its answer came:
+/// a read used up, and the secret handed to nobody. It ends at once as one
+/// that was not carried out, with the line that says so, and its secret is
+/// there for whoever asks the next process.
+///
+/// Here the server's answer to a first reveal is held back, a second
+/// reveal waits behind it, and the clients of both have gone away.
+#[test]
+fn the_end_of_the_process_sends_nothing_for_a_reveal_that_waited_for_its_turn() {
+    let Some(server) = server() else { return };
+    let _as_it_is = as_it_is();
+    let proxy = Proxy::before(&server);
+    let url = server.through(proxy.address);
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", url.as_str())]);
+    let (sent, kept) = (blob(1053), blob(2077));
+    let on_its_way = create(&service, "?reads=1", &sent);
+    let waiting = create(&service, "?reads=1", &kept);
+    let created: Vec<Value> = (0..2)
+        .map(|_| service.wait_for("secret_created")["item"].clone())
+        .collect();
+
+    let taken_before = proxy.takes();
+    proxy.hold_from_the_next_take();
+    let ask_for = |id: &str| {
+        let mut client = connect(service.address);
+        let request = post_request(REVEAL, "application/json", id_body(id).as_bytes());
+        client.write_all(&request).unwrap();
+        client
+    };
+    let first = ask_for(&on_its_way);
+    proxy.wait_for_takes(taken_before + 1);
+    // The second one waits for the turn that the first one has. Nothing
+    // shows from outside that it does, so it is given a moment to get
+    // there.
+    let second = ask_for(&waiting);
+    thread::sleep(Duration::from_secs(1));
+    // Both clients go away, and the service gives their requests up.
+    drop((first, second));
+    for _ in 0..2 {
+        service.wait_until("the line of a reveal that was given up", |line| {
+            line["route"] == REVEAL && line["error"] == "cancelled"
+        });
+    }
+
+    service.signal("TERM");
+    service.wait_for("shutdown_started");
+    // At once, while the answer to the first take is still held back.
+    let never_sent = service.wait_until("the line of the take that was never sent", |line| {
+        line["event"] == "store_error" && line["op"] == "take"
+    });
+    assert_eq!(never_sent["kind"], "timeout");
+    assert_eq!(never_sent["item"], created[1]);
+    assert_eq!(proxy.takes(), taken_before + 1);
+
+    proxy.let_go();
+    let (code, log, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(proxy.takes(), taken_before + 1);
+    // The one take that the server carried out is on record, as a read
+    // that nobody received, and there is no other.
+    let revealed: Vec<&Value> = log
+        .iter()
+        .filter(|line| line["event"] == "secret_revealed")
+        .collect();
+    assert_eq!(revealed.len(), 1);
+    assert_eq!(revealed[0]["item"], created[0]);
+    assert_eq!(revealed[0]["delivered"], false);
+    assert_eq!(log[log.len() - 1]["event"], "shutdown_complete");
+
+    // The secret of the reveal that waited has its read still.
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &server.url())]);
+    assert_eq!(reveal(&service, &on_its_way).status, 404);
+    let revealed = reveal(&service, &waiting);
+    assert_eq!(revealed.status, 200);
+    assert!(revealed.body == kept);
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+}
+
+/// A read leaves its blob behind in the script memory of the server, which
+/// the server frees when it sees fit: left to that, the blobs of two reads
+/// lie there at once. Some servers count that memory against the limit of
+/// the store, and such a server refuses to store anything though it holds
+/// nothing. So the take script frees what the reads before it have left,
+/// and no more than the blob of the last read is ever there.
+///
+/// The test reads what the server says of its script memory, which every
+/// script of every client changes, so it has the server to itself.
+#[test]
+fn the_reads_of_the_service_leave_one_blob_in_the_script_memory_of_the_server() {
+    const BLOB: usize = 1024 * 1024;
+    let Some(server) = server() else { return };
+    let Some(mut alone) = Rearranged::with(&[]) else {
+        return;
+    };
+    let mut service = Service::start(&[], &[("ST_REDIS_URL", &server.url())]);
+    let secret = blob(BLOB);
+    let id = create(&service, "?reads=9", &secret);
+    for read in 1..=6 {
+        let revealed = reveal(&service, &id);
+        assert_eq!(revealed.status, 200);
+        assert!(revealed.body == secret);
+        let memory: String = alone.administrator.tell(&["INFO", "memory"]);
+        let held: usize = memory
+            .lines()
+            .find_map(|line| line.strip_prefix("used_memory_vm_eval:"))
+            .expect("the server says what its scripts hold")
+            .trim()
+            .parse()
+            .unwrap();
+        // The blob of this read, and what the engine takes for itself,
+        // which is a small part of a blob: not the blob of the read before
+        // as well.
+        assert!(held < BLOB + BLOB / 2, "{held} bytes after read {read}");
+    }
+    let destroyed = service.post(
+        "/api/v1/secrets/delete",
+        "application/json",
+        id_body(&id).as_bytes(),
+    );
+    assert_eq!(destroyed.status, 204);
+    service.signal("TERM");
+    let (code, _, stderr) = service.ended();
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
 }
 
 /// What a service says on stderr that ended because its store's

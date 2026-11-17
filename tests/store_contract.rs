@@ -3106,10 +3106,22 @@ mod redis_only {
             Store::Redis(RedisStore::new(&settings, PATIENCE).expect("a store"))
         };
 
+        // The front listens on one address, and the name that its
+        // certificate is for has two on most hosts. An attempt to connect
+        // takes one address of a name, and the next attempt after one that
+        // found nothing takes the next.
+        let addresses = tokio::net::lookup_host(("localhost", port)).await.unwrap();
+        let addresses = addresses.count();
+
         // Vouched for by the authority of the settings: it is the server.
         for ca_file in [&its_own, &both] {
             let trusting = store("localhost", Some(ca_file));
             let key = fresh_key();
+            let mut in_vain = 0;
+            while trusting.ping().await == Err(NO_CONNECTION) {
+                in_vain += 1;
+                assert!(in_vain < addresses, "no address of the name is the front's");
+            }
             trusting.ping().await.unwrap();
             trusting
                 .put(&key, pattern(1_000), limited(2), HOUR)
@@ -3133,7 +3145,11 @@ mod redis_only {
         ];
         for (host, ca_file) in refused {
             let distrusting = store(host, ca_file);
-            assert_eq!(distrusting.ping().await, Err(NO_CONNECTION), "{host}");
+            // As often as the name has addresses, and once more: every
+            // attempt that reaches the front ends at its certificate.
+            for _ in 0..=addresses {
+                assert_eq!(distrusting.ping().await, Err(NO_CONNECTION), "{host}");
+            }
             assert_eq!(
                 distrusting.take(&fresh_key()).await.err(),
                 Some(NO_CONNECTION),

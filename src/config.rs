@@ -418,7 +418,7 @@ mod reason {
                 "the client library does not take this URL: the host must not be 0.0.0.0 or ::, and the user name and the password must be UTF-8 once their percent-encoding is undone"
             }
             Refusal::Denied(Step::Connect) => {
-                "check at start-up (connect): the server refuses this service. Check the user name and the password, and that the ACL has +ping. A server without a password takes none in the URL. A database number other than 0 in the URL needs a server that has it, and +select, which the reference ACL does not give"
+                "check at start-up (connect): the server refuses this service. Check the user name, the password and +ping. A server without a password takes none in the URL, and in protected mode nobody from another host. A database other than 0 needs a server that has it and +select, which the reference ACL lacks"
             }
             Refusal::Denied(Step::Limit) => {
                 "check at start-up (INFO memory): the server's ACL refuses the command. Add +info: maxmemory and maxmemory-policy cannot be checked without it"
@@ -1515,8 +1515,8 @@ impl Config {
     }
 
     /// An upper estimate of the memory this process needs: what the store
-    /// holds (memory backend only), every in-flight byte times the copies
-    /// that exist of it at the worst moment, and what the connections take
+    /// takes in this process, every in-flight byte times the copies that
+    /// exist of it at the worst moment, and what the connections take
     /// besides.
     ///
     /// The memory store is counted at five quarters of its quota. The quota
@@ -1524,10 +1524,25 @@ impl Config {
     /// than it is asked for: the size classes of musl's, which the released
     /// binary uses, are up to a quarter apart (see `store/memory.rs`).
     ///
-    /// Memory backend: an upload is held as received frames and as the one
-    /// buffer handed to the store (2); a reveal shares the stored buffer (1).
-    /// Redis backend: the client library holds about 5 copies of a value on
-    /// create and 2 on take.
+    /// An upload is counted twice, on either backend. For the memory
+    /// backend it is held as received frames and as the one buffer handed
+    /// to the store. For the Redis backend that buffer is copied into the
+    /// command that stores it, and is then given back: two while the
+    /// command is built, and one while the command waits for its turn. A
+    /// reveal is counted once: its blob is the buffer that the store hands
+    /// out.
+    ///
+    /// The Redis backend holds no item. What it takes in this process is
+    /// what its one connection takes, and that is counted with four times
+    /// the largest blob, once: one command at a time is on that connection,
+    /// so the copies that the client library makes exist of one item at a
+    /// time, however many operations wait. They are the command as it goes
+    /// to the socket, a buffer for what is sent, of the size of the largest
+    /// command, and a buffer for what is read, of up to twice the largest
+    /// reply. The two buffers stay for as long as the connection lives, at
+    /// the size that the largest blob gave them, so most of this is also
+    /// what a process holds that has carried a blob of that size and now
+    /// does nothing.
     ///
     /// Every connection that a listener of this process can have open is
     /// counted with [`CONNECTION_MEMORY_BYTES`]: those that
@@ -1536,14 +1551,11 @@ impl Config {
     /// plain HTTP and carry no blob, so they take less than they are
     /// counted with.
     pub fn worst_case_memory_bytes(&self) -> u64 {
-        let (store, upload_copies, reveal_copies) = match self.backend() {
-            Backend::Memory => (
-                self.memory_max_bytes
-                    .saturating_add(self.memory_max_bytes / 4),
-                2,
-                1,
-            ),
-            Backend::Redis => (0, 5, 2),
+        let store = match self.backend() {
+            Backend::Memory => self
+                .memory_max_bytes
+                .saturating_add(self.memory_max_bytes / 4),
+            Backend::Redis => self.max_secret_bytes.saturating_mul(4),
         };
         let redirect = self.redirect.as_ref().map_or(0, |_| REDIRECT_CONNECTIONS);
         let metrics = self.metrics_listen.map_or(0, |_| METRICS_CONNECTIONS);
@@ -1555,8 +1567,8 @@ impl Config {
             .unwrap_or(u64::MAX)
             .saturating_mul(CONNECTION_MEMORY_BYTES);
         store
-            .saturating_add(self.inflight_upload_bytes().saturating_mul(upload_copies))
-            .saturating_add(self.inflight_reveal_bytes().saturating_mul(reveal_copies))
+            .saturating_add(self.inflight_upload_bytes().saturating_mul(2))
+            .saturating_add(self.inflight_reveal_bytes())
             .saturating_add(connections)
     }
 
@@ -3624,7 +3636,10 @@ mod tests {
             memory.worst_case_memory_bytes(),
             1280 * MIB + 50 * MIB * 2 + 50 * MIB + connections
         );
-        // Redis: no quota in this process; uploads x5 + reveals x2.
+        // Redis: no quota in this process, whatever the setting of the
+        // other backend says. Four times the largest blob for the one
+        // connection, which is 10 MiB as it comes, and then uploads x2 +
+        // reveals x1 like the memory backend.
         let redis = from_env(&[
             ("ST_MEMORY_MAX_BYTES", "1073741824"),
             ("ST_MAX_INFLIGHT_BYTES", "104857600"),
@@ -3633,8 +3648,28 @@ mod tests {
         .unwrap();
         assert_eq!(
             redis.worst_case_memory_bytes(),
-            50 * MIB * 5 + 50 * MIB * 2 + connections
+            4 * 10 * MIB + 50 * MIB * 2 + 50 * MIB + connections
         );
+        // The connection's share follows the largest blob, and nothing else
+        // of the ceiling does.
+        let with_blobs_of = |largest: &str| {
+            from_env(&[
+                ("ST_MAX_SECRET_BYTES", largest),
+                ("ST_MAX_INFLIGHT_BYTES", "209715200"),
+                ("ST_REDIS_URL", "redis://127.0.0.1:6379"),
+            ])
+            .unwrap()
+            .worst_case_memory_bytes()
+        };
+        let rest = 100 * MIB * 2 + 100 * MIB + connections;
+        assert_eq!(with_blobs_of("1048576"), 4 * MIB + rest);
+        assert_eq!(with_blobs_of("104857600"), 400 * MIB + rest);
+        assert_eq!(with_blobs_of("104857600"), 892 * MIB);
+        // The defaults with a server for the store: 40 MiB for its
+        // connection, 128 MiB and 64 MiB in flight, and 192 MiB for the
+        // connections of the clients.
+        let on_a_server = from_env(&[("ST_REDIS_URL", "redis://127.0.0.1:6379")]).unwrap();
+        assert_eq!(on_a_server.worst_case_memory_bytes(), 424 * MIB);
         // The defaults: 320 MiB for a quota of 256 MiB, 128 MiB and 64 MiB
         // in flight, and 192 MiB for the connections.
         let default = Config::load(None, NO_ENV).unwrap();
@@ -3908,7 +3943,7 @@ mod tests {
                 "ST_REDIS_CA_FILE: the file holds no certificate",
                 "ST_REDIS_CA_FILE: a certificate of the file cannot be used as an authority: it is damaged, or it is not an X.509 certificate",
                 "ST_REDIS_URL: the client library does not take this URL: the host must not be 0.0.0.0 or ::, and the user name and the password must be UTF-8 once their percent-encoding is undone",
-                "ST_REDIS_URL: check at start-up (connect): the server refuses this service. Check the user name and the password, and that the ACL has +ping. A server without a password takes none in the URL. A database number other than 0 in the URL needs a server that has it, and +select, which the reference ACL does not give",
+                "ST_REDIS_URL: check at start-up (connect): the server refuses this service. Check the user name, the password and +ping. A server without a password takes none in the URL, and in protected mode nobody from another host. A database other than 0 needs a server that has it and +select, which the reference ACL lacks",
                 "ST_REDIS_URL: check at start-up (INFO memory): the server's ACL refuses the command. Add +info: maxmemory and maxmemory-policy cannot be checked without it",
                 "ST_REDIS_URL: check at start-up (INFO memory): the server has no maxmemory. A store without a limit can be filled until its host is out of memory: set maxmemory on the server",
                 "ST_REDIS_URL: check at start-up (INFO memory): the server's maxmemory-policy is not noeviction. At its limit it would delete secrets that nobody has read yet: set maxmemory-policy noeviction on the server",

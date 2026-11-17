@@ -325,13 +325,34 @@ impl Store {
     /// the Redis backend's returns when an operation of it has failed with
     /// [`StoreError::Fatal`], whoever asked for that operation, when what
     /// answers its pings is no server of its kind, and when its server is
-    /// no longer set up to keep every secret.
+    /// no longer set up to keep every secret. It returns as well once the
+    /// store was told that the process is ending
+    /// ([`Store::send_nothing_more`]), when nobody watches it any more.
     pub async fn run_maintenance(&self) {
         match self {
             Store::Memory(store) => store.sweep_forever().await,
             Store::Redis(store) => store.monitor().await,
             #[cfg(test)]
             Store::Failing(_) => std::future::pending().await,
+        }
+    }
+
+    /// Tells the store that the process is about to end: from now on it
+    /// sends nothing that has not been sent yet.
+    ///
+    /// That is for the Redis backend, whose operations wait for their turn
+    /// on one connection. One that is still waiting then ends at once with
+    /// [`StoreError::Unavailable`], and so does every operation that is
+    /// asked for later: sent now, it would be cut with the process before
+    /// its answer came. The one that the server already has goes on to wait
+    /// for its answer. The memory backend answers every operation on the
+    /// spot and has nothing to hold back.
+    pub fn send_nothing_more(&self) {
+        match self {
+            Store::Memory(_) => {}
+            Store::Redis(store) => store.send_nothing_more(),
+            #[cfg(test)]
+            Store::Failing(_) => {}
         }
     }
 
