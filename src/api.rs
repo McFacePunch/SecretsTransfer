@@ -181,10 +181,12 @@ fn has_media_type(headers: &HeaderMap, expected: &str) -> bool {
 /// `Content-Length` from such a request.
 ///
 /// On a connection hyper judges the header before the application does.
-/// What reaches the application has no `Content-Length` or one: lines that
-/// give the same number are folded into one, and a request with any other
-/// form of the header is answered by hyper and never reaches it. The rule
-/// here is the application's own, and holds whatever it is handed.
+/// What reaches the application has no `Content-Length` or one. Lines that
+/// give the same number are folded into one. A line behind a
+/// `Transfer-Encoding` line is not read, whatever it says, and is not
+/// handed on. A request with any other form of the header is answered by
+/// hyper and never reaches the application. The rule here is the
+/// application's own, and holds whatever it is handed.
 pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
     let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
     let (Some(value), None) = (values.next(), values.next()) else {

@@ -1569,38 +1569,63 @@ fn the_service_ends_cleanly_on_sigint_as_well() {
     assert_eq!(log[3]["items_dropped"], 0);
 }
 
-/// The service gives its runtime the number of threads itself. A runtime
-/// that is given none takes the number from `TOKIO_WORKER_THREADS`, and
-/// panics at its start where the value there is no positive number: the
-/// process would end with exit code 101 before it had read a setting. That
-/// name is no setting of the service. With a word in it that is no number,
-/// the service starts, answers and ends as it does without, and `check`,
-/// which builds no runtime, prints what it prints without the name.
+/// The service gives its runtime the number of its threads and the size of
+/// their stacks itself. A runtime that is given no number takes it from
+/// `TOKIO_WORKER_THREADS`, and panics at its start where the value there is
+/// no positive number: the process would end with exit code 101 before it
+/// had read a setting. A thread that is given no size for its stack gets
+/// the one that `RUST_MIN_STACK` says, and on a stack of the smallest size
+/// the process would end at its first request, by a stack that overflows.
+/// Neither name is a setting of the service. With a word that is no number
+/// in the first, and with 1 in the second, which asks for the smallest
+/// stack that the system gives, the service starts, stores a secret and
+/// hands it out, which is work on the threads of the runtime, and ends as
+/// it does without. `check`, which builds no runtime, prints what it prints
+/// without the two names.
 #[test]
-fn the_service_takes_no_number_of_threads_from_the_environment() {
+fn the_service_takes_neither_the_number_nor_the_stack_size_of_its_threads_from_the_environment() {
     let no_number = ("TOKIO_WORKER_THREADS", "many");
+    let smallest_stack = ("RUST_MIN_STACK", "1");
 
-    let mut service = Service::start(&[], &[no_number]);
-    assert_eq!(service.get("/healthz").status, 200);
-    service.signal("TERM");
-    let (code, log, stderr) = service.ended();
-    assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    assert_eq!(
-        events(&log),
-        [
-            "startup",
-            "store_warning",
-            "shutdown_started",
-            "shutdown_complete"
-        ]
-    );
+    for name in [no_number, smallest_stack] {
+        let mut service = Service::start(&[], &[name]);
+        assert_eq!(service.get("/healthz").status, 200, "{}", name.0);
+        let secret = blob(1053);
+        let id = create(&service, "?ttl=300", &secret);
+        let revealed = reveal(&service, &id);
+        assert_eq!(revealed.status, 200, "{}", name.0);
+        assert!(revealed.body == secret, "{}", name.0);
+        service.signal("TERM");
+        let (code, log, stderr) = service.ended();
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{}", name.0);
+        // The lines of the two requests and of the secret, in whatever
+        // order they came: each is written where what holds it is dropped.
+        let mut logged = events(&log);
+        assert_eq!(logged.last(), Some(&"shutdown_complete"), "{}", name.0);
+        logged.sort_unstable();
+        assert_eq!(
+            logged,
+            [
+                "request",
+                "request",
+                "secret_created",
+                "secret_revealed",
+                "shutdown_complete",
+                "shutdown_started",
+                "startup",
+                "store_warning",
+            ],
+            "{}",
+            name.0
+        );
+    }
 
-    let with_the_name = run(&["check"], &[no_number]);
+    let with_the_names = run(&["check"], &[no_number, smallest_stack]);
     let without = run(&["check"], &[]);
     assert_eq!((without.code, without.stderr.as_str()), (Some(0), ""));
-    assert_eq!(with_the_name.code, Some(0));
-    assert_eq!(with_the_name.stderr, "");
-    assert_eq!(with_the_name.stdout, without.stdout);
+    assert_eq!(with_the_names.code, Some(0));
+    assert_eq!(with_the_names.stderr, "");
+    assert_eq!(with_the_names.stdout, without.stdout);
     assert_eq!(without.stdout_lines().len(), 25);
 }
 
@@ -4541,18 +4566,35 @@ fn the_acl_of_the_reference_stack_switches_the_default_user_off() {
 }
 
 /// The lines of the section `[name]` of a file that is written in sections,
-/// as a unit of systemd and the manifest of this crate are: those between
-/// the line that names the section and the next line that begins one.
+/// as a unit of systemd and the manifest of this crate are: those under a
+/// line that names the section, up to the next line that begins one. The
+/// file is read with more tolerance than it is written with. Where it names
+/// the section more than once, the lines of every such part are given, and
+/// each line is given without the blanks at its ends.
 fn section<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
     let heading = format!("[{name}]");
-    let below = text.lines().skip_while(|line| *line != heading).skip(1);
-    below.take_while(|line| !line.starts_with('[')).collect()
+    let mut within = false;
+    let mut lines = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            within = line == heading;
+        } else if within {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// The unit of the reference deployment lets the service write no core dump
 /// and use no swap: either would put what the process holds on a disk. Each
-/// of the two lines stands in the section of the service, once, so that no
-/// second line of that name sets something else.
+/// of the two is set in the section of the service, once, so that no second
+/// line of that name sets something else.
+///
+/// A second line is looked for in more forms than the file is written in:
+/// under a further heading of that section, behind blanks, and with blanks
+/// around its sign. Of the last, systemd.syntax(7) says that such blanks
+/// are ignored (read, and not run); what systemd makes of the other two is
+/// not asked.
 ///
 /// Like the three tests after it, this is a rule about the text of a file.
 /// It starts nothing: what systemd, Docker or Cargo makes of the lines is
@@ -4562,9 +4604,11 @@ fn the_unit_of_the_reference_deployment_allows_no_core_dump_and_no_swap() {
     let unit = include_str!("../deploy/systemd/secrets-transfer.service");
     let service = section(unit, "Service");
     for (name, value) in [("LimitCORE", "0"), ("MemorySwapMax", "0")] {
-        let set = service
-            .iter()
-            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+        // What each line that sets `name` sets it to.
+        let set = service.iter().filter_map(|line| {
+            let (key, to) = line.split_once('=')?;
+            (key.trim_end() == name).then_some(to.trim_start())
+        });
         assert_eq!(set.collect::<Vec<_>>(), [value], "{name}");
     }
 }

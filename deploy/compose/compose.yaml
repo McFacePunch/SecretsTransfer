@@ -69,7 +69,10 @@
 #   prints the name. (A name that starts with ST_ and has not the shape of a
 #   setting's name, ST_ and capitals, digits or underscores, is printed by
 #   neither: both say only that such a name is set. A name that does not
-#   start with ST_ is ignored, and neither says anything of it.)
+#   start with ST_ is no setting of the app, and neither says anything of
+#   it. Put no such name into secrets/app.env all the same: the libraries
+#   that the app is built from read a few names of their own
+#   (docs/OPERATIONS.md, section 2).)
 # - "restart: always" brings the stack back after a reboot and after a crash
 #   of the Docker daemon. It also brings back containers that were stopped
 #   with "docker compose stop" the next time the daemon starts: use "docker

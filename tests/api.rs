@@ -1211,11 +1211,11 @@ async fn create_step_1_requires_the_octet_stream_type() {
 /// The application's own rule for the length of an upload: one
 /// `Content-Length` line that is a plain number. The requests are handed to
 /// the router here. On a connection the HTTP library judges the header
-/// first: it folds lines that agree into one, and answers the other forms
-/// itself, so that most of what is refused here never reaches the
-/// application (`on_a_socket_the_http_library_judges_content_length_first`
-/// has what a client meets). This rule is what stands should the library's
-/// change.
+/// first: it folds lines that agree into one, does not read a line behind a
+/// `Transfer-Encoding` line, and answers the other forms itself, so that
+/// most of what is refused here never reaches the application
+/// (`on_a_socket_the_http_library_judges_content_length_first` has what a
+/// client meets). This rule is what stands should the library's change.
 #[tokio::test]
 async fn create_step_2_requires_a_plain_content_length() {
     let service = instance(&SMALL);
@@ -1288,7 +1288,8 @@ async fn create_step_3_bounds_the_declared_length() {
     // length with more digits than a number can have is still too large.
     // That is the application's own rule, for a request that is handed to
     // the router. On a connection the HTTP library judges the header first
-    // and answers the largest numbers itself
+    // and, in a request without `Transfer-Encoding`, answers the largest
+    // numbers itself
     // (`on_a_socket_the_http_library_judges_content_length_first`).
     for declared in ["1025", "99999999999", "18446744073709551616"] {
         let request = from(CLIENT, "POST", "/api/v1/secrets")
@@ -4571,11 +4572,11 @@ async fn on_a_socket_a_chunked_upload_has_no_length() {
 
 /// On a connection the HTTP library judges `Content-Length` before the
 /// application sees the request. Lines that give the same number reach the
-/// application as one line, and the upload is stored. A value that is no
-/// plain number, lines that differ, and the largest numbers never reach the
-/// application: the library answers them itself, with a status and nothing
-/// else. A number over the size cap that the library takes is the
-/// application's to refuse.
+/// application as one line, and the upload is stored. In a request without
+/// `Transfer-Encoding`, a value that is no plain number, lines that differ,
+/// and the largest numbers never reach the application: the library answers
+/// them itself, with a status and nothing else. A number over the size cap
+/// that the library takes is the application's to refuse.
 #[tokio::test]
 async fn on_a_socket_the_http_library_judges_content_length_first() {
     let service = instance(&[]);

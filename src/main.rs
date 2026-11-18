@@ -303,6 +303,13 @@ const STORE_TASKS_GRACE: Duration = Duration::from_secs(5);
 /// service is still inside the thirty seconds that it has to stop in.
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
+/// The stack of each thread of the runtime: 2 MiB. That is what the
+/// standard library gives a thread that is started without a size, on Linux
+/// and on macOS, when the environment says nothing: its
+/// `DEFAULT_MIN_STACK_SIZE`, in `library/std/src/sys/thread/unix.rs` of the
+/// toolchain's sources. [`run`] says why the number is written out.
+const THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
 /// A task that runs for as long as the service serves. None of them ends
 /// while it works, so the end of one is a fault, whether it returned or
 /// panicked, and the service does not go on without it.
@@ -464,15 +471,25 @@ fn run(file: Option<&Path>) -> ExitCode {
     if let Err(reason) = start_up() {
         return failed(reason);
     }
-    // One thread for each core that this process may use, which is what the
-    // runtime takes when nothing tells it otherwise. The number is written
-    // out because a runtime that is given none reads it from the
-    // environment (`TOKIO_WORKER_THREADS`), and panics at its start where
-    // the value there is no positive number. That name is no setting of
-    // this service, and with a number given it is never read.
+    // One thread for each core that this process may use, each with a stack
+    // of `THREAD_STACK_BYTES`: what the runtime and the standard library
+    // take when nothing tells them otherwise. The two numbers are written
+    // out because a runtime that is given none takes them from the
+    // environment. The number of threads it reads from
+    // `TOKIO_WORKER_THREADS`, and it panics at its start where the value
+    // there is no positive number. The size of a stack is read by the
+    // standard library, from `RUST_MIN_STACK`, for every thread that is
+    // started without one, and a small number there ends the process at
+    // its first request, by a stack that overflows. Neither name is a
+    // setting of this service, and with the two numbers given neither is
+    // ever read. The runtime starts all of its threads in one place, the
+    // workers and those for work that blocks alike, and hands each the size
+    // that it was given (tokio's `runtime/blocking/pool.rs`), and the
+    // service starts no thread outside the runtime.
     let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
+        .thread_stack_size(THREAD_STACK_BYTES)
         .enable_all()
         .build()
     {
