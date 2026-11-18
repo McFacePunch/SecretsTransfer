@@ -2760,8 +2760,9 @@ mod tests {
         // the certificates and the key: nothing else is, and none is
         // written.
         ("fs", READERS_OF_FILES),
-        // Other processes. `main.rs` names the type of its exit code, and
-        // asks for its own number.
+        // Other processes. `main.rs` names the type of its exit code, asks
+        // for its own number, and ends its own process where a panic comes
+        // while the runtime is built.
         ("process", &["main.rs"]),
     ];
 

@@ -4,6 +4,11 @@
 //! arguments are refused, 1 after a failure at run time. systemd is told not
 //! to restart after a 2 (`RestartPreventExitStatus=2`), because the same
 //! settings would only be refused again.
+//!
+//! Those are the codes that this file chooses. A fourth is the standard
+//! library's: a panic that unwinds out of `main` ends the process with 101.
+//! A panic that comes while the runtime is built does not unwind, and is
+//! given the same code here (`end_on_a_panic_while_the_runtime_is_built`).
 
 use std::{
     ffi::OsString,
@@ -15,7 +20,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     task::Poll,
     time::Duration,
 };
@@ -66,7 +74,8 @@ deploy/systemd/config.env.example lists every setting with its default.
 with credentials removed, or says what is wrong with them.
 
 Exit codes: 0 after a clean shutdown, 2 when the settings or the arguments
-are refused, 1 after a failure at run time.";
+are refused, 1 after a failure at run time, 101 after a fault in the program
+on its main thread or a start that the system refused a thread.";
 
 // ---------------------------------------------------------------------------
 // Command line
@@ -447,9 +456,70 @@ struct Background {
     tls: Option<(TlsConfig, Work)>,
 }
 
+/// The exit code of a process whose main thread has panicked. It is the
+/// standard library's: a panic that unwinds out of `main` ends the process
+/// with it.
+const PANIC_EXIT_CODE: i32 = 101;
+
+/// Whether the runtime is being built at this moment: [`while_building`]
+/// puts this up and takes it down again.
+/// [`end_on_a_panic_while_the_runtime_is_built`] says what it is for.
+static BUILDING_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+/// Runs `build`, which builds the runtime, and has [`BUILDING_RUNTIME`] up
+/// for as long as that lasts and no longer. In the process `build` is the
+/// call of the runtime's builder; a test puts its own in its place.
+fn while_building<T>(build: impl FnOnce() -> T) -> T {
+    BUILDING_RUNTIME.store(true, SeqCst);
+    let built = build();
+    BUILDING_RUNTIME.store(false, SeqCst);
+    built
+}
+
+/// Puts a hook around the panic hook that is installed, which is the one
+/// that logs where a panic happened. The new one has that line written as
+/// before and then, if the runtime is being built at that moment, ends the
+/// process with [`PANIC_EXIT_CODE`].
+///
+/// The runtime starts its worker threads while it is built, and panics
+/// there where the system refuses it one. A limit on processes or threads
+/// does that where it has no room for a thread for each core beside the one
+/// that the process starts with. Such a panic must not unwind. The
+/// unwinding drops the runtime's pool of threads (tokio's
+/// `runtime/blocking/pool.rs`), and that waits for the threads which were
+/// started before the one that was refused. Nobody has told them to stop,
+/// so the process would stay for ever: with its line in the log, without a
+/// listener, and with nothing that tells a supervisor that it serves
+/// nobody. And nothing is lost by leaving the unwinding out: at that moment
+/// no setting is read yet, nothing listens and nothing is stored.
+///
+/// The code is the one that a panic which unwinds out of `main` ends a
+/// process with. A thread that the system refuses once the runtime is built
+/// can end the start that way, so a supervisor sees the same end for both.
+/// It is an exit and not an abort: an abort is a death by a signal, which
+/// the system may keep a core dump of.
+///
+/// At every other moment the hook does what the one inside it does and
+/// nothing more: the panic of a request is caught and answered, and the
+/// panic of a task stops the service, as [`Task`] says.
+///
+/// The hook is made here and not in `telemetry`, whose own stays as it is:
+/// of the files under `src/` this is the only one that may name
+/// `std::process`, and a test of `telemetry` holds them to that.
+fn end_on_a_panic_while_the_runtime_is_built() {
+    let log = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        log(panic);
+        if BUILDING_RUNTIME.load(SeqCst) {
+            std::process::exit(PANIC_EXIT_CODE);
+        }
+    }));
+}
+
 /// What the service does before anything else: it makes this process one
-/// that can do TLS, that logs, and that says nothing of a panic but where
-/// it happened. `Err` is the line that says why it could not.
+/// that can do TLS, that logs, that says nothing of a panic but where it
+/// happened, and that ends on a panic while its runtime is built. `Err` is
+/// the line that says why it could not.
 fn start_up() -> Result<(), &'static str> {
     // The one TLS provider of this process, installed before anything can
     // ask for one: the Redis client's TLS panics without it. The call fails
@@ -463,6 +533,7 @@ fn start_up() -> Result<(), &'static str> {
     // Without this a panic is reported by the standard hook, which prints
     // the panic's message to stderr, whatever that message quotes.
     telemetry::install_panic_hook();
+    end_on_a_panic_while_the_runtime_is_built();
     Ok(())
 }
 
@@ -487,12 +558,16 @@ fn run(file: Option<&Path>) -> ExitCode {
     // that it was given (tokio's `runtime/blocking/pool.rs`), and the
     // service starts no thread outside the runtime.
     let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
         .worker_threads(threads)
         .thread_stack_size(THREAD_STACK_BYTES)
-        .enable_all()
-        .build()
-    {
+        .enable_all();
+    // The worker threads are started in `build`, which panics where the
+    // system refuses it one. For as long as that call lasts, and no longer,
+    // a panic ends the process where it stands
+    // (`end_on_a_panic_while_the_runtime_is_built`).
+    let runtime = match while_building(|| builder.build()) {
         Ok(runtime) => runtime,
         Err(_) => return failed("cannot start: the runtime could not be created"),
     };
@@ -2248,6 +2323,20 @@ mod tests {
     /// passed there, and returns what it wrote to stdout and to stderr. In
     /// that process it returns `None`, and the test goes on to do its work.
     fn alone(name: &str) -> Option<(String, String)> {
+        let (status, stdout, stderr) = alone_however_it_ends(name)?;
+        // "1 passed" shows that the process ran the test: a name that
+        // matches nothing runs nothing and still succeeds.
+        assert!(
+            status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        Some((stdout, stderr))
+    }
+
+    /// The process of [`alone`] for a test that ends its process before the
+    /// test is over, so that it cannot have passed there. Nothing is checked
+    /// here: how that process ended is returned with what it wrote.
+    fn alone_however_it_ends(name: &str) -> Option<(std::process::ExitStatus, String, String)> {
         if std::env::var_os(ALONE).is_some() {
             return None;
         }
@@ -2259,13 +2348,7 @@ mod tests {
             .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        // "1 passed" shows that the process ran the test: a name that
-        // matches nothing runs nothing and still succeeds.
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{stderr}"
-        );
-        Some((stdout, stderr))
+        Some((output.status, stdout, stderr))
     }
 
     fn panics_counted() -> u64 {
@@ -2294,6 +2377,9 @@ mod tests {
         let Some((stdout, stderr)) = alone(name) else {
             assert_eq!(start_up(), Ok(()));
             assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+            // The building of the runtime is over, as it is in a service
+            // that runs: a panic ends the process only while that lasts.
+            while_building(|| ());
             let before = panics_counted();
             let panicked = std::panic::catch_unwind(|| panic!("{PANIC_CANARY}"));
             assert!(panicked.is_err());
@@ -2321,6 +2407,63 @@ mod tests {
         // the service replaces, would have printed it to stderr.
         assert!(!stdout.contains("CANARY"), "{stdout}");
         assert!(!stderr.contains("CANARY"), "{stderr}");
+    }
+
+    /// What the process of the test below prints if it goes on after its
+    /// panic.
+    const WENT_ON: &str = "went on after the panic";
+
+    /// A panic that comes while the runtime is being built ends the process
+    /// where it stands. The runtime panics there where the system refuses
+    /// it a thread, and an unwinding from that panic would wait for ever
+    /// for the threads that were started before.
+    ///
+    /// A test cannot have the system give a runtime some of its threads and
+    /// refuse it the next, which is the case that would wait, so the panic
+    /// is the test's own. (Every thread can be refused, by a stack that no
+    /// system has room for, as a test of `tls` does; then no thread was
+    /// started that an unwinding would wait for.) It comes in a process of
+    /// its own, which is
+    /// the service as far as `start_up` goes, and it comes where `run` has
+    /// the runtime built. The panic is caught, so that a process which it
+    /// did not end would go on, say so, and end with 0. The code alone
+    /// would not show that: the test harness ends a process whose test has
+    /// failed with 101 as well.
+    ///
+    /// That process ends with the exit code of a panic on the main thread.
+    /// Its log has one line, which says where the panic happened, its
+    /// stderr has nothing, and what stands behind the panic was never run.
+    /// Once the building is over a panic ends nothing: the test above
+    /// panics then, after the same `start_up`, and its process goes on.
+    #[test]
+    fn a_panic_while_the_runtime_is_built_ends_the_process_with_exit_code_101() {
+        let name = "a_panic_while_the_runtime_is_built_ends_the_process_with_exit_code_101";
+        let Some((status, stdout, stderr)) = alone_however_it_ends(name) else {
+            assert_eq!(start_up(), Ok(()));
+            let _ = std::panic::catch_unwind(|| while_building(|| panic!("{PANIC_CANARY}")));
+            print(WENT_ON);
+            return;
+        };
+        assert_eq!(status.code(), Some(101), "{stdout}{stderr}");
+        // The lines of the service among those of the test harness.
+        let lines: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str(&line[line.find('{')?..]).ok())
+            .collect();
+        assert_eq!(lines.len(), 1, "{stdout}");
+        assert_eq!(lines[0]["event"], "panic");
+        assert_eq!(lines[0]["file"], file!());
+        assert_eq!(stderr, "");
+        assert!(!stdout.contains(WENT_ON), "{stdout}");
+        assert!(!stdout.contains("CANARY"), "{stdout}");
+        // Beside that line there is what the test harness says before a
+        // test, and nothing behind the line.
+        let beside: Vec<&str> = stdout
+            .lines()
+            .filter(|line| !line.contains('{') && !line.trim().is_empty())
+            .collect();
+        assert_eq!(beside, ["running 1 test"], "{stdout}");
+        assert!(stdout.ends_with("}\n"), "{stdout}");
     }
 
     /// `check` runs the parsers of the config file, of the certificates and
