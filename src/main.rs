@@ -14,8 +14,8 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     future::Future,
-    io::{self, Write as _},
-    net::SocketAddr,
+    io::{self, IsTerminal as _, Write as _},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
@@ -621,6 +621,7 @@ fn run(file: Option<&Path>) -> ExitCode {
             None => Box::pin(stop_signal()?),
         };
         let listening = Listeners::bind(&config).await?;
+        announce(&listening, &config);
         let background = background(&state, tls, hangup);
         let serving = serve_until_stopped(&config, &state, listening, asked, background, &warnings);
         let stop = serving.await;
@@ -908,6 +909,42 @@ impl Listeners {
     }
 }
 
+/// Where a browser on this host finds a service that listens on `address`:
+/// the URL of its front page. An address that stands for every address of
+/// the host (`0.0.0.0`, `[::]`) is none that a browser can open, so the
+/// loopback address of the same family is put in its place.
+fn local_url(address: SocketAddr, tls: bool) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    let host = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    // A `SocketAddr` puts the brackets around an IPv6 address itself.
+    format!("{scheme}://{}/", SocketAddr::new(host, address.port()))
+}
+
+/// Tells whoever started the service by hand where to open it: one line on
+/// stderr with the URL of the front page, which a terminal makes a link of.
+/// The address is the one that is listened on, so a port that the settings
+/// left to the system (port 0) is the port that it chose.
+///
+/// Only a terminal gets the line. Under systemd or in a container stderr is
+/// no terminal, and there it stays what `complain` makes of it: the place
+/// of the one line that says why a service did not start or why it stopped.
+/// Stdout is not written to in either case: it carries the log and nothing
+/// else.
+fn announce(listening: &Listeners, config: &Config) {
+    if !io::stderr().is_terminal() {
+        return;
+    }
+    let Ok(address) = listening.main.local_addr() else {
+        return;
+    };
+    let url = local_url(address, config.tls.is_some());
+    complain(&format!("secrets-transfer is serving at {url}"));
+}
+
 /// Listens on `address`, which is the address of `setting`. `Err` is the
 /// line that says why not.
 async fn listen(setting: Key, address: SocketAddr) -> Result<TcpListener, String> {
@@ -1075,6 +1112,22 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
+
+    #[test]
+    fn the_local_url_is_one_that_a_browser_on_this_host_can_open() {
+        for (address, tls, url) in [
+            ("127.0.0.1:8080", false, "http://127.0.0.1:8080/"),
+            ("127.0.0.1:8443", true, "https://127.0.0.1:8443/"),
+            ("192.0.2.7:80", false, "http://192.0.2.7:80/"),
+            ("[::1]:8080", false, "http://[::1]:8080/"),
+            ("[2001:db8::7]:8443", true, "https://[2001:db8::7]:8443/"),
+            // Every address of the host: the loopback address of the family.
+            ("0.0.0.0:8080", false, "http://127.0.0.1:8080/"),
+            ("[::]:8443", true, "https://[::1]:8443/"),
+        ] {
+            assert_eq!(local_url(address.parse().unwrap(), tls), url, "{address}");
+        }
+    }
 
     fn parsed(arguments: &[&str]) -> Option<Command> {
         let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
