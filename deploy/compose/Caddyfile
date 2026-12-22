@@ -1,0 +1,108 @@
+# Caddy in front of SecretsTransfer: it terminates TLS and passes requests on.
+# Everything else is the app's job, so this file adds nothing:
+#
+# - No "encode": responses must not be compressed or rewritten. The app sends
+#   Cache-Control: no-store, no-transform and serves its pages byte for byte.
+# - No "header": the app sends every security header itself (CSP, HSTS and the
+#   rest), on errors too. Caddy passes them through and adds none of them.
+# - No "log": no access log is written. To get one, add "log" to the site
+#   block. It records the path, the query and the headers of every request,
+#   with the client address. The id and the key of a link are among them only
+#   if some program has mangled the link, so that what stood after the "#"
+#   arrives as a part of the path (an encoded "#", for one): ids travel only
+#   in request bodies, and browsers do not send what follows a "#". Caddy's
+#   own error log (for example when the app is down) records the same of
+#   each failed request, whatever ST_LOG_CLIENT_IP says.
+#
+# Client address: Caddy sets X-Forwarded-For itself. No "trusted_proxies" are
+# configured here, so it discards any X-Forwarded-For (and X-Forwarded-Proto,
+# X-Forwarded-Host) a client sends and writes one value: the address the
+# connection came from. The app trusts only Caddy's address (ST_TRUSTED_PROXIES
+# in compose.yaml) and reads the client address from that header. If another
+# proxy or a CDN stands in front of Caddy, list its addresses in both places:
+# "trusted_proxies" under "servers" below, and ST_TRUSTED_PROXIES.
+#
+# Each request must reach the app exactly once: a reveal that reaches it twice
+# uses two views, and a create that reaches it twice stores two items. This
+# file sets nothing that would send a request a second time:
+#
+# - No retries. "reverse_proxy" below has no "lb_retries" and no
+#   "lb_try_duration", and by Caddy's documentation retries are off without
+#   them. Should you add them, leave "lb_retry_match" as it is: Caddy then
+#   sends a POST again only if it could not connect to the app at all.
+# - No TLS early data (0-RTT), which someone on the network path can replay.
+#   By Caddy's documentation it is on for HTTP/3 listeners, and this file
+#   serves no HTTP/3 ("protocols h1 h2" below). Should you add h3, add
+#   "0rtt off" beside it.
+#
+# Both points are read from Caddy's documentation. Neither was tried against
+# a running Caddy. Another proxy needs the same two checks
+# (docs/OPERATIONS.md, section 3).
+{
+	# No admin endpoint. A changed Caddyfile needs "compose restart caddy".
+	admin off
+	# Nothing to save: the configuration is this file.
+	persist_config off
+	# Do not try to add the local CA (see below) to a trust store. The only
+	# one in reach is this container's own, which is read-only, so the attempt
+	# would do nothing but log an error at every start.
+	skip_install_trust
+	# On shutdown wait this long for requests in flight, like the app does.
+	grace_period 20s
+
+	# These settings reach the HTTPS listener only. The listener on port 80,
+	# which does nothing but redirect, is created by Caddy itself and keeps
+	# Caddy's defaults: there a request head has one minute to arrive.
+	servers {
+		# No HTTP/3: UDP is not published.
+		protocols h1 h2
+		timeouts {
+			# The request head must arrive within the app's own limit.
+			read_header 10s
+			# Upper bound for one request and its response, so a client that
+			# stops reading cannot hold a connection forever. It is longer than
+			# the slowest transfer the app permits at its largest allowed
+			# ST_MAX_SECRET_BYTES (100 MiB at 64 KiB/s, about 28 minutes).
+			# Uploads are not buffered here and the app enforces their deadlines.
+			write 30m
+		}
+		# What the app answers before the body of a request has arrived (a
+		# refusal from the head of the request, or "timeout" for an upload
+		# that has stalled) is passed on at once over HTTP/2. Over HTTP/1.1
+		# Caddy may hold it back until it has read the body that the client
+		# sends, unless the client said "Connection: close". A client that
+		# sends nothing for a minute is cut off (read_body_idle, a default of
+		# Caddy), with that answer or without it.
+		# An answer of the app may be replaced by a 502 of Caddy's own
+		# over HTTP/1.1: any refusal from the head of a request whose body
+		# is sent all the same. The app closes the connection with the body
+		# unread then (docs/PROTOCOL.md, section 8, lists these refusals).
+		# That was seen for the 413 of an upload that is larger than the
+		# app allows, and for that one only. A create that was announced
+		# with "Expect: 100-continue" and is refused after the checks of
+		# the head stands in the same place, by Caddy's documentation, which
+		# was read and not run: Caddy passes the header on and sends the
+		# body at once, because no "expect_continue_timeout" is set below.
+		# "enable_full_duplex" would pass such an answer on at once over
+		# HTTP/1.1 as well, and is left out on purpose: with it Caddy no
+		# longer cuts off a client that then sends nothing, and the
+		# connection stays for as long as that client keeps it.
+	}
+}
+
+# One site. Both values come from compose.yaml (SITE_ADDRESS, HTTPS_PORT).
+# "localhost" and other non-public names get a certificate from Caddy's local
+# CA. A public name gets a certificate from a public CA (Let's Encrypt by
+# default), which needs ports 80 and 443 to be reachable. Plain HTTP on port
+# 80 is redirected to this site by Caddy itself.
+{$SITE_ADDRESS:localhost}:{$HTTPS_PORT:8443} {
+	reverse_proxy app:8080 {
+		transport http {
+			# The app answers one request per connection and closes it. Open a
+			# new connection for every request instead of keeping a pool.
+			keepalive off
+			# Do not ask the app for gzip on the client's behalf.
+			compression off
+		}
+	}
+}

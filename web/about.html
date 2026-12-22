@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>About - SecretsTransfer</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="modulepreload" href="/assets/crypto.mjs">
+<link rel="modulepreload" href="/assets/api.mjs">
+<script type="module" src="/assets/ui.mjs"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="/"><img src="/assets/favicon-32x32.png" alt="" width="28" height="28">SecretsTransfer</a>
+  <nav class="site-nav" aria-label="Main">
+    <a href="/">Create</a>
+    <a href="/generate">Generate password</a>
+    <a href="/about">About</a>
+  </nav>
+</header>
+<main id="main">
+  <h1>About SecretsTransfer</h1>
+  <p class="lead">SecretsTransfer shares passwords, keys and small files through links that expire. The secret is encrypted in your browser, and the key to open it exists only in the link.</p>
+  <noscript><p class="notice notice-error">JavaScript is required because encryption happens in your browser.</p></noscript>
+
+  <h2>How it works</h2>
+  <ol>
+    <li>Your browser makes a new random key and encrypts your text or file with it (AES-256-GCM).</li>
+    <li>Only the encrypted result is uploaded. The server stores it and answers with a random identifier.</li>
+    <li>Your browser builds the link from the identifier and the key. The key comes after the <code>#</code> sign, the part of a link that browsers never send to a server.</li>
+    <li>The recipient opens the link and presses Reveal. Their browser fetches the encrypted data and decrypts it with the key from the link.</li>
+    <li>After the allowed number of views, or when the time runs out, the server deletes the encrypted data.</li>
+  </ol>
+
+  <h2>What the server stores</h2>
+  <ul>
+    <li>The encrypted data (ciphertext).</li>
+    <li>When it expires.</li>
+    <li>How many views are left.</li>
+  </ul>
+
+  <h2>What the server never receives</h2>
+  <ul>
+    <li>The key.</li>
+    <li>Your text or the contents of your file.</li>
+    <li>File names. They are encrypted together with the contents.</li>
+  </ul>
+  <p>Stored secrets are therefore unreadable to the server, to its operator, and to anyone who copies its storage, its backups or its logs.</p>
+
+  <h2>What this instance records</h2>
+  <p id="instance-loading" class="hint">Loading this instance&rsquo;s settings&hellip; If this message stays, reload the page. This part needs a current browser with JavaScript switched on.</p>
+  <p id="instance-error" class="notice notice-error" hidden>The settings of this instance could not be loaded, so this page cannot say what it records. Try again later.</p>
+  <p id="records-with-ip" hidden>This service keeps a log line for requests, for connections that it turns away or cuts off, and for each secret that is created, opened or destroyed: the time, the kind of request, its result, sizes and durations, the lifetime and the number of views of a secret, a short tag that cannot be used to open the secret, and <strong>the IP address the request or the connection came from</strong>. Its logs never contain secrets, links, keys or file names. A proxy or load balancer that the operator runs in front of the service keeps a log of its own, which may record IP addresses and which this page cannot describe.</p>
+  <p id="records-without-ip" hidden>This service keeps a log line for requests, for connections that it turns away or cuts off, and for each secret that is created, opened or destroyed: the time, the kind of request, its result, sizes and durations, the lifetime and the number of views of a secret, and a short tag that cannot be used to open the secret. The service itself is set up <strong>not to record IP addresses</strong>. Its logs never contain secrets, links, keys or file names. A proxy or load balancer that the operator runs in front of the service keeps a log of its own, which may record IP addresses and which this page cannot describe.</p>
+  <dl id="instance-facts" class="facts" hidden>
+    <div><dt>Largest secret</dt><dd id="fact-size"></dd></div>
+    <div><dt>Longest lifetime</dt><dd id="fact-lifetime"></dd></div>
+    <div><dt>Most views per link</dt><dd id="fact-views"></dd></div>
+    <div id="fact-version-row" hidden><dt>Software version</dt><dd id="fact-version"></dd></div>
+    <div id="fact-assets-row" hidden><dt>Fingerprint of these pages (SHA-256)</dt><dd id="fact-assets" class="mono"></dd></div>
+  </dl>
+  <p>There are no accounts, no cookies and no third-party resources: every file these pages load comes from this server.</p>
+
+  <h2>Limits you should know</h2>
+  <ul>
+    <li><strong>The server delivers the code your browser runs.</strong> Whoever controls this server, or a proxy in front of it, could serve altered code that captures secrets created or opened after that. What is stored stays unreadable by itself, because the key is not there. If you need more than that, use the reference client in the source repository (<code>examples/st.mjs</code>): it runs from your own copy of the code instead of code served by this site. It helps only if the person at the other end uses it too.</li>
+    <li><strong>The link is the secret.</strong> Anyone who gets the link can open it. Send it over a channel you trust, and choose one view when you can: if someone else opened it first, the recipient will find out.</li>
+    <li><strong>Anyone who has the link can destroy the secret.</strong> That is how a sender takes a link back, and it means a recipient can do the same.</li>
+    <li><strong>A revealed secret is out.</strong> Once it is shown, it is on the recipient&rsquo;s screen and may be in their clipboard or downloads.</li>
+    <li><strong>Files are not scanned.</strong> The server cannot read them. Only open files from senders you trust.</li>
+    <li><strong>Link previews do not use up a view.</strong> Nothing is fetched until someone presses Reveal.</li>
+  </ul>
+
+  <h2>Open source</h2>
+  <p>SecretsTransfer is open source under the MIT licence. Source code and documentation: <a href="https://github.com/McFacePunch/SecretsTransfer" rel="noopener noreferrer">github.com/McFacePunch/SecretsTransfer</a>.</p>
+</main>
+<footer class="site-footer">
+  <p>SecretsTransfer is open source under the MIT licence. <a href="/about">How it works</a></p>
+  <p id="contact" hidden></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,28 @@
+# Tests may unwrap, index and panic; production code may not (see [lints.clippy] in Cargo.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# Every log line goes through the typed functions in src/telemetry.rs, which is the
+# only place allowed to use these macros. This is what makes "secrets are never
+# logged" a property of the code instead of a promise.
+disallowed-macros = [
+    { path = "tracing::trace", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::debug", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::info", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::warn", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::error", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::event", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::span", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::trace_span", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::debug_span", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::info_span", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::warn_span", reason = "log only through src/telemetry.rs" },
+    { path = "tracing::error_span", reason = "log only through src/telemetry.rs" },
+    { path = "std::print", reason = "stdout is the log stream; use src/telemetry.rs or the CLI printer in main.rs" },
+    { path = "std::println", reason = "stdout is the log stream; use src/telemetry.rs or the CLI printer in main.rs" },
+    { path = "std::eprint", reason = "use src/telemetry.rs or the CLI printer in main.rs" },
+    { path = "std::eprintln", reason = "use src/telemetry.rs or the CLI printer in main.rs" },
+    { path = "std::dbg", reason = "never ship debug output" },
+]

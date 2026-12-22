@@ -1,0 +1,41 @@
+# cargo-deny configuration: advisories, licences, banned crates and sources.
+# Run locally with `cargo deny check`; CI runs it on every push and weekly.
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # The server speaks HTTP/1.1 only by design; an HTTP/2 stack must never be linked in.
+    { crate = "h2", reason = "HTTP/1.1 only: removes the HTTP/2 flood class" },
+    # One TLS stack (rustls + aws-lc-rs). No OpenSSL, no platform TLS.
+    { crate = "openssl-sys", reason = "rustls only" },
+    { crate = "native-tls", reason = "rustls only" },
+    # One crypto provider. Cargo.lock names ring all the same, as an optional
+    # dependency of rustls-webpki that no feature of this build turns on. No
+    # build compiles it: `cargo tree --target all -i ring` finds nothing.
+    { crate = "ring", reason = "aws-lc-rs is the only crypto provider" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

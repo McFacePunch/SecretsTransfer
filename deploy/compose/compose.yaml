@@ -1,0 +1,301 @@
+# Reference stack on one host: Caddy (TLS) -> SecretsTransfer -> Valkey.
+# Run these from this directory:
+#
+#   sh init.sh                      creates secrets/ the first time (see init.sh)
+#   docker compose up -d --build
+#
+# After every update of the checkout run both again, and then:
+#
+#   docker compose restart caddy    if the Caddyfile changed
+#   docker compose restart valkey   if valkey.conf changed. This discards the
+#                                   secrets that are still waiting, so choose
+#                                   the moment.
+#
+# "up --build" replaces the app when its image changed. It also replaces
+# Valkey, and discards the waiting secrets with it, when the update changed
+# the valkey service in this file (a new image, for example). It does not
+# notice a changed Caddyfile or valkey.conf: a running container keeps the
+# old file until it is restarted.
+#
+# If an update changed the "networks" section at the end of this file, run
+# "docker compose down" before "up": some Compose versions otherwise leave the
+# old containers on the new networks without their names and addresses, and
+# Caddy answers 502. This discards the waiting secrets too.
+#
+# Without settings it serves https://localhost:8443 with a certificate from
+# Caddy's local CA, for a first look. Take that look in a throwaway browser
+# profile, or accept the browser's certificate warning. Do not add Caddy's
+# local CA to the browser you use every day: the app sends HSTS, and a browser
+# that trusts the certificate may then insist on HTTPS for "localhost", on
+# every port, for two years.
+#
+# For a real deployment put three lines in a file named .env next to this one
+# (it is git-ignored):
+#
+#   SITE_ADDRESS=secrets.example.com    one public host name; its DNS must point here
+#   HTTPS_PORT=443                      published HTTPS port
+#   HTTP_PORT=80                        published HTTP port (redirects to HTTPS)
+#
+# Settings of the app itself go into secrets/app.env as ST_* lines.
+#
+# What to know:
+# - Only Caddy publishes ports, and only Caddy can reach the outside (it has
+#   to, for certificates). The app and Valkey are on internal networks: they
+#   cannot reach the internet or the host, and the host cannot reach them
+#   either. To look at Valkey:
+#   docker compose exec valkey valkey-cli --user st-app info memory
+# - Caddy is on an ordinary Docker network. Besides the internet it reaches
+#   every service of this host that listens on all addresses (a database, a
+#   Docker API on TCP) and the networks that the host is on. Bind such
+#   services to 127.0.0.1, or firewall them against Docker's bridges.
+# - The app trusts exactly one proxy address, Caddy's fixed one on the "edge"
+#   network. If that subnet is taken on your host, change it in the four
+#   places marked "edge address".
+# - The app tells clients apart by the address Caddy sees. Docker on Linux
+#   passes the real IPv4 address through for clients on other machines.
+#   Requests that start on this host, or in other containers on it, mostly
+#   arrive with one gateway address and share one rate limit. Docker Desktop,
+#   Rancher Desktop and rootless Docker pass no real address at all: every
+#   client then has the same private address, shares one rate limit, and
+#   ST_CREATE_ALLOW_CIDRS cannot be used.
+# - Valkey keeps secrets in memory only. Restarting Valkey, or "compose down",
+#   discards the secrets that were still waiting; restarting the app does not.
+# - Sizing: if you raise ST_MAX_SECRET_BYTES, ST_MAX_INFLIGHT_BYTES or
+#   ST_MAX_CONNECTIONS, raise the memory limits below as their comments say.
+# - A wrong setting makes the app exit with code 2 and Docker restart it in a
+#   loop: "docker compose logs app" names the setting. A name that is no
+#   setting (a typing error) is the exception: the log does not repeat it and
+#   says only "unknown setting", and "docker compose run --rm app check"
+#   prints the name. (A name that starts with ST_ and has not the shape of a
+#   setting's name, ST_ and capitals, digits or underscores, is printed by
+#   neither: both say only that such a name is set. A name that does not
+#   start with ST_ is no setting of the app, and neither says anything of
+#   it. Put no such name into secrets/app.env all the same: the libraries
+#   that the app is built from read a few names of their own
+#   (docs/OPERATIONS.md, section 2).)
+# - "restart: always" brings the stack back after a reboot and after a crash
+#   of the Docker daemon. It also brings back containers that were stopped
+#   with "docker compose stop" the next time the daemon starts: use "docker
+#   compose down" to keep the stack down.
+# - Monitoring: GET /healthz (alive) and /readyz (503 while Valkey is down)
+#   through Caddy. The app container has no health check because its image has
+#   no shell or HTTP client to run one with.
+# - Metrics: the stack has no way in for a scraper. The app serves GET
+#   /metrics only on a listener of its own (ST_METRICS_LISTEN), and it is on
+#   two internal networks that the host is kept off. With
+#   ST_METRICS_LISTEN=0.0.0.0:9090 in secrets/app.env that listener is there,
+#   and only Caddy and Valkey can reach it. Run your scraper as one more
+#   service, on a further internal network that it shares with the app
+#   alone. Never publish that port and never route /metrics through Caddy:
+#   the listener has no login.
+# - "docker compose config" and "docker inspect" print the Valkey password,
+#   because it reaches the containers as environment. Remove it before you
+#   share their output.
+# - This file needs Docker Engine with its Compose plugin. nerdctl compose
+#   (Rancher Desktop with containerd) cannot start it: it cannot give Caddy a
+#   fixed address on one of two networks, and it would ignore "internal: true",
+#   the swap limits and the health check.
+
+name: secrets-transfer
+
+# Docker keeps five files of 10 MB at the most of each service's log and
+# removes the oldest. The app writes up to 100 lines a second about requests
+# (its budget): a client that keeps that in use fills the five files in about
+# 25 minutes, and the lines about secrets that were older are gone with the
+# rest. Ship the logs elsewhere, or raise max-file, to keep more
+# (docs/OPERATIONS.md, section 8).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: always
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+      HTTPS_PORT: ${HTTPS_PORT:-8443}
+    # IPv4 only, on purpose: Docker would hand IPv6 connections to Caddy with
+    # the bridge gateway as their source address, and every IPv6 client would
+    # then look like the same private address to the app.
+    ports:
+      - "0.0.0.0:${HTTP_PORT:-8080}:80"
+      - "0.0.0.0:${HTTPS_PORT:-8443}:${HTTPS_PORT:-8443}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and their keys. Keep this volume.
+      - caddy-data:/data
+    networks:
+      public: {}
+      edge:
+        ipv4_address: 172.16.251.14 # edge address
+    # There is no "user" line: Caddy runs as user 0 inside its container, as
+    # its image has it. What is left to that user is what follows: every
+    # capability is dropped but NET_BIND_SERVICE, for the ports below 1024
+    # (80, and 443 in a real deployment), no new privileges, and a read-only
+    # file system. Running Caddy as another user has not been tried on this
+    # image, so none is set.
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges
+    # No swap and no core dump, here and in the other two services: neither a
+    # shortage of memory nor a crash may write what the stack holds (stored
+    # secrets, the Valkey password, the TLS key) to the host's disk.
+    mem_limit: 256m
+    memswap_limit: 256m
+    ulimits:
+      core: 0
+      nofile:
+        soft: 65536
+        hard: 65536
+    stop_grace_period: 30s
+    logging: *logging
+
+  app:
+    build:
+      context: ../..
+      dockerfile: Containerfile
+    restart: always
+    depends_on:
+      valkey:
+        condition: service_healthy
+    environment:
+      ST_LISTEN: 0.0.0.0:8080
+      ST_TRUSTED_PROXIES: 172.16.251.14/32 # edge address
+    # ST_REDIS_URL with the generated password, and any other ST_* setting.
+    # Passed as environment: a mounted 0600 file owned by the host user could
+    # not be read by the container's uid 65532.
+    env_file:
+      - secrets/app.env
+    networks:
+      - edge
+      - store
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    # The app's own worst case with the default settings is 454 MiB
+    # (7 x ST_MAX_SECRET_BYTES for its one connection to Valkey, plus
+    # ST_MAX_INFLIGHT_BYTES x 1.5, plus 384 KiB for each of
+    # ST_MAX_CONNECTIONS; "secrets-transfer check" prints it as the memory
+    # ceiling). The limit has to be at least that ceiling plus 128 MiB for
+    # the process itself: 768 MiB is above that with the default settings.
+    # What the kernel holds for the app's sockets counts against this limit
+    # as well and is in neither number (docs/OPERATIONS.md, section 6).
+    # No swap and no core dump, so nothing it holds reaches a disk.
+    mem_limit: 768m
+    memswap_limit: 768m
+    ulimits:
+      core: 0
+      nofile:
+        soft: 65536
+        hard: 65536
+    stop_grace_period: 30s
+    logging: *logging
+
+  valkey:
+    image: valkey/valkey:9.1.3-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+    command: ["valkey-server", "/etc/valkey/valkey.conf"]
+    restart: always
+    # VALKEYCLI_AUTH for the health check below.
+    env_file:
+      - secrets/valkey.env
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      # The long form, so that a missing ACL file stops "compose up" with an
+      # error. With the short form Docker creates a directory of that name,
+      # and Valkey then starts with no ACL at all.
+      - type: bind
+        source: ./secrets/users.acl
+        target: /etc/valkey/users.acl
+        read_only: true
+        bind:
+          create_host_path: false
+    # Nothing is written here (persistence is off); a tmpfs makes sure that
+    # nothing could reach a disk.
+    tmpfs:
+      - /data
+    networks:
+      - store
+    user: valkey
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    # maxmemory (256 MiB in valkey.conf) is only the stored data. On top come
+    # the copies of the one item that is being stored or read (the app sends
+    # one command at a time, so ST_MAX_INFLIGHT_BYTES does not come into it;
+    # measured, twice the size of the item) and the server itself (about
+    # 11 MiB). One of the two copies of a read stays in the script engine
+    # until the script runs again for the next read. maxmemory plus
+    # 3 x ST_MAX_SECRET_BYTES leaves a margin (docs/OPERATIONS.md, section 6):
+    # 512 MiB is well above that with the defaults.
+    # That rule counts what Valkey has allocated, and this limit counts what
+    # the kernel holds for the container, which can be more. Memory that
+    # expired secrets leave behind is not given back while it is shared with
+    # a secret that is still there (fragmentation), and with secrets of
+    # chosen sizes and lifetimes it can come to several times what is
+    # allocated. Watch used_memory_rss and mem_fragmentation_ratio ("info
+    # memory", as in the header of this file) against this limit. Active
+    # defragmentation is Valkey's setting against it, and valkey.conf says
+    # why it is not switched on there.
+    # If this limit is hit, Valkey is killed and every pending secret is lost.
+    # No swap and no core dump, so stored secrets never reach a disk.
+    mem_limit: 512m
+    memswap_limit: 512m
+    ulimits:
+      core: 0
+      nofile:
+        soft: 65536
+        hard: 65536
+    # Logs in as the application user, so "healthy" means the app can too.
+    # The output must be PONG and nothing else: after a failed login
+    # valkey-cli sends the command anyway, and a Valkey that came up without
+    # its ACL would answer it. ("$$" is how Compose writes one "$".)
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'out=$$(valkey-cli --user st-app ping 2>&1); echo "$$out"; [ "$$out" = PONG ]'
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    stop_grace_period: 30s
+    logging: *logging
+
+networks:
+  # Published ports and Caddy's own outgoing connections (certificates). Only
+  # Caddy is on it.
+  public: {}
+  # Caddy and the app, nothing else, and no route to or from the outside.
+  # Docker hands out addresses from the lower half of the subnet only. Caddy's
+  # fixed address is in the upper half, so Docker never gives it to another
+  # container by itself.
+  # "inhibit_ipv4", here and on "store", keeps the host itself off the
+  # network. Without it Docker gives the host an address on the network: the
+  # app could then reach every service of the host that listens on all
+  # addresses, and every user of the host could reach the app directly.
+  edge:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+    ipam:
+      config:
+        - subnet: 172.16.251.0/28 # edge address
+          ip_range: 172.16.251.0/29 # edge address
+  # The app and Valkey. No route to or from the outside.
+  store:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+
+volumes:
+  caddy-data:

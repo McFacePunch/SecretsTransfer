@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Share a secret - SecretsTransfer</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="modulepreload" href="/assets/crypto.mjs">
+<link rel="modulepreload" href="/assets/api.mjs">
+<link rel="modulepreload" href="/assets/ui.mjs">
+<script type="module" src="/assets/create.mjs"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="/"><img src="/assets/favicon-32x32.png" alt="" width="28" height="28">SecretsTransfer</a>
+  <nav class="site-nav" aria-label="Main">
+    <a href="/">Create</a>
+    <a href="/generate">Generate password</a>
+    <a href="/about">About</a>
+  </nav>
+</header>
+<main id="main">
+  <h1>Share a secret</h1>
+  <p class="lead">Your browser encrypts the secret before it is sent. Only the link can open it, and you choose how long it lasts and how often it can be opened.</p>
+  <noscript><p class="notice notice-error">JavaScript is required because encryption happens in your browser.</p></noscript>
+  <p id="unsupported" class="notice notice-error" hidden>This page needs a secure (HTTPS) connection and a current browser, because encryption happens in your browser. Nothing was sent.</p>
+  <div id="app">
+    <p id="waiting" class="hint">Loading&hellip; If this message stays, reload the page. This page needs a current browser with JavaScript switched on.</p>
+    <p id="restricted" class="notice" hidden>Creating secrets is restricted on this instance. Links that were shared with you still open.</p>
+
+    <fieldset id="compose" class="plain" disabled>
+      <legend class="visually-hidden">New secret</legend>
+
+      <fieldset class="group">
+        <legend>What to share</legend>
+        <div class="choice-row">
+          <div class="choice">
+            <input type="radio" name="kind" id="kind-text" value="text" checked>
+            <label for="kind-text">Text</label>
+          </div>
+          <div class="choice">
+            <input type="radio" name="kind" id="kind-file" value="file">
+            <label for="kind-file">File</label>
+          </div>
+        </div>
+      </fieldset>
+
+      <div id="text-panel" class="field">
+        <label for="secret-text">Secret text</label>
+        <textarea id="secret-text" class="mono" rows="6" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" translate="no" data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false"></textarea>
+      </div>
+
+      <div id="file-panel" class="field" hidden>
+        <label for="secret-file">File</label>
+        <input type="file" id="secret-file" aria-describedby="file-hint">
+        <p id="file-hint" class="hint"></p>
+      </div>
+
+      <div class="field">
+        <label for="expiry">Expires after</label>
+        <select id="expiry" autocomplete="off"></select>
+      </div>
+
+      <fieldset class="group">
+        <legend>How often it can be opened</legend>
+        <div class="choice">
+          <input type="radio" name="views" id="views-once" value="once" checked>
+          <label for="views-once">Once, then it is destroyed</label>
+        </div>
+        <div class="choice with-input" id="views-count-row">
+          <input type="radio" name="views" id="views-count" value="count">
+          <label for="views-count">A set number of times</label>
+          <label for="views-number" class="visually-hidden">Number of views</label>
+          <input type="number" id="views-number" class="short" min="2" max="100" step="1" value="2" inputmode="numeric" autocomplete="off" aria-describedby="views-range">
+          <span id="views-range" class="hint"></span>
+        </div>
+        <div class="choice" id="views-unlimited-row">
+          <input type="radio" name="views" id="views-unlimited" value="unlimited">
+          <label for="views-unlimited">Any number of times until it expires</label>
+        </div>
+      </fieldset>
+
+      <div class="actions">
+        <button type="button" id="create" class="button primary">Create link</button>
+      </div>
+    </fieldset>
+
+    <section id="result" aria-labelledby="result-title" hidden>
+      <h2 id="result-title" tabindex="-1">Your link is ready</h2>
+      <div class="field">
+        <label for="link">Secret link</label>
+        <input type="text" id="link" class="mono" readonly autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" translate="no">
+      </div>
+      <p id="summary"></p>
+      <p class="hint">Anyone who has this link can open the secret, and can also destroy it. Send it over a channel you trust.</p>
+      <div class="actions">
+        <button type="button" id="copy-link" class="button primary">Copy link</button>
+        <button type="button" id="new-secret" class="button">Create another</button>
+        <button type="button" id="destroy" class="button danger">Destroy now</button>
+      </div>
+    </section>
+
+    <progress id="progress" aria-label="Working" hidden></progress>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <div class="actions">
+      <button type="button" id="retry" class="button" hidden>Try again</button>
+    </div>
+  </div>
+</main>
+<footer class="site-footer">
+  <p>SecretsTransfer is open source under the MIT licence. <a href="/about">How it works</a></p>
+  <p id="contact" hidden></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,10 @@
+# No file of this repository is converted when it is checked out: every one
+# is in the working tree byte for byte as it was committed.
+#
+# The pages under web/ are compiled into the binary as the working tree has
+# them, and the binary prints the hash of exactly those bytes. A checkout
+# that turned their line endings into CR LF (Git for Windows does that
+# unless it is told otherwise) would build other pages and report another
+# hash than every build of the same commit elsewhere. deploy/compose/init.sh
+# does not run with such line endings either.
+* -text

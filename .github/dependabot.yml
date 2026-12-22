@@ -1,0 +1,53 @@
+# Weekly update pull requests, grouped so that a handful arrive, not dozens.
+# Fixes for known vulnerabilities in crates and actions do not wait for this
+# schedule: they come through Dependabot security updates, which are switched
+# on in the repository settings.
+version: 2
+
+updates:
+  # Rust crates. Minor and patch releases come as one pull request; a new
+  # major version gets its own, because it usually needs code changes.
+  # A release must be a week old before it is proposed.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
+        update-types:
+          - minor
+          - patch
+
+  # The pinned actions in .github/workflows (commit and version comment).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  # The two base images of the Containerfile (tag and digest). Not grouped,
+  # so that a new Rust version does not hold up the other image.
+  # No entry updates rust-toolchain.toml. When a pull request raises the Rust
+  # image, CI fails on it until the same version is written into
+  # rust-toolchain.toml by hand, as a further commit on that pull request.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Caddy and Valkey in the Compose reference stack (tag and digest).
+  - package-ecosystem: docker-compose
+    directory: /deploy/compose
+    schedule:
+      interval: weekly
+    groups:
+      compose-images:
+        patterns:
+          - "*"

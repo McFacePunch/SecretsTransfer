@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Generate a password - SecretsTransfer</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="modulepreload" href="/assets/crypto.mjs">
+<link rel="modulepreload" href="/assets/api.mjs">
+<link rel="modulepreload" href="/assets/ui.mjs">
+<script type="module" src="/assets/generate.mjs"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="/"><img src="/assets/favicon-32x32.png" alt="" width="28" height="28">SecretsTransfer</a>
+  <nav class="site-nav" aria-label="Main">
+    <a href="/">Create</a>
+    <a href="/generate">Generate password</a>
+    <a href="/about">About</a>
+  </nav>
+</header>
+<main id="main">
+  <h1>Generate a password</h1>
+  <p class="lead">Made in your browser from its cryptographic random source. The password is never sent anywhere.</p>
+  <noscript><p class="notice notice-error">JavaScript is required because encryption happens in your browser.</p></noscript>
+  <p id="unsupported" class="notice notice-error" hidden>This page needs a secure (HTTPS) connection and a current browser, because encryption happens in your browser. Nothing was sent.</p>
+  <div id="app">
+    <p id="waiting" class="hint">Loading&hellip; If this message stays, reload the page. This page needs a current browser with JavaScript switched on.</p>
+    <div class="field">
+      <label for="password">Password</label>
+      <input type="text" id="password" class="mono" readonly autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" translate="no">
+    </div>
+    <div class="actions">
+      <button type="button" id="copy-password" class="button primary" disabled>Copy password</button>
+      <button type="button" id="regenerate" class="button" disabled>Regenerate</button>
+    </div>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+
+    <div class="field">
+      <label for="length">Length (8 to 128 characters)</label>
+      <div class="length-row">
+        <input type="number" id="length" class="short" min="8" max="128" step="1" value="20" inputmode="numeric" autocomplete="off">
+        <label for="length-slider" class="visually-hidden">Length slider</label>
+        <input type="range" id="length-slider" min="8" max="128" step="1" value="20" autocomplete="off">
+      </div>
+    </div>
+
+    <fieldset class="group">
+      <legend>Characters to use</legend>
+      <div class="choice">
+        <input type="checkbox" id="set-lower" checked autocomplete="off">
+        <label for="set-lower">Lowercase letters (a to z)</label>
+      </div>
+      <div class="choice">
+        <input type="checkbox" id="set-upper" checked autocomplete="off">
+        <label for="set-upper">Uppercase letters (A to Z)</label>
+      </div>
+      <div class="choice">
+        <input type="checkbox" id="set-digits" checked autocomplete="off">
+        <label for="set-digits">Digits (0 to 9)</label>
+      </div>
+      <div class="choice">
+        <input type="checkbox" id="set-symbols" checked autocomplete="off">
+        <label for="set-symbols">Symbols (such as ! @ # $ %)</label>
+      </div>
+    </fieldset>
+  </div>
+</main>
+<footer class="site-footer">
+  <p>SecretsTransfer is open source under the MIT licence. <a href="/about">How it works</a></p>
+  <p id="contact" hidden></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Open a secret - SecretsTransfer</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="modulepreload" href="/assets/crypto.mjs">
+<link rel="modulepreload" href="/assets/api.mjs">
+<link rel="modulepreload" href="/assets/ui.mjs">
+<script type="module" src="/assets/reveal.mjs"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="/"><img src="/assets/favicon-32x32.png" alt="" width="28" height="28">SecretsTransfer</a>
+  <nav class="site-nav" aria-label="Main">
+    <a href="/">Create</a>
+    <a href="/generate">Generate password</a>
+    <a href="/about">About</a>
+  </nav>
+</header>
+<main id="main">
+  <h1>Open a secret</h1>
+  <noscript><p class="notice notice-error">JavaScript is required because encryption happens in your browser.</p></noscript>
+  <p id="unsupported" class="notice notice-error" hidden>This page needs a secure (HTTPS) connection and a current browser, because encryption happens in your browser. Nothing was sent.</p>
+  <div id="app">
+    <p id="checking" class="hint">Checking the link&hellip; If this message stays, reload the page. This page needs a current browser with JavaScript switched on.</p>
+
+    <p id="missing" class="notice" hidden>There is no secret link in this address, so nothing was requested. This page takes the link out of the address bar as soon as it opens: reloading the page, or coming back to it, cannot bring a secret back. Open the link again from the message you received.</p>
+
+    <p id="damaged" class="notice notice-error" hidden>This link is incomplete or damaged. Nothing was requested and no view was used. Ask the sender to share the link again.</p>
+
+    <div id="ready" hidden>
+      <p>Someone shared a secret with you. It is stored encrypted, and your browser will decrypt it here with the key from your link.</p>
+      <p class="notice notice-warn">Opening it may destroy it: many secrets can be viewed only once. Reveal it when you are ready to read or save it.</p>
+      <div class="actions">
+        <button type="button" id="reveal" class="button primary" disabled>Reveal secret</button>
+      </div>
+    </div>
+
+    <section id="result" aria-labelledby="result-title" hidden>
+      <h2 id="result-title" tabindex="-1">The secret</h2>
+      <p id="remaining" class="notice"></p>
+
+      <div id="text-result" hidden>
+        <div class="field">
+          <label for="secret-text">Secret text</label>
+          <textarea id="secret-text" class="mono" rows="8" readonly autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" translate="no" data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false"></textarea>
+        </div>
+        <div class="actions">
+          <button type="button" id="copy-text" class="button primary">Copy text</button>
+        </div>
+      </div>
+
+      <div id="file-result" hidden>
+        <dl class="facts">
+          <div><dt>File name</dt><dd id="file-name" translate="no"></dd></div>
+          <div><dt>Size</dt><dd id="file-size"></dd></div>
+        </dl>
+        <p class="notice notice-warn">Only open files from senders you trust. The server cannot read this file, so nothing has checked it for malware.</p>
+        <div class="actions">
+          <button type="button" id="download" class="button primary">Download file</button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="destroy" class="button danger" hidden>Destroy now</button>
+      </div>
+    </section>
+
+    <progress id="progress" aria-label="Working" hidden></progress>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+
+    <p id="cleared" class="notice" hidden>This page was cleared when you left it. To continue, open the link again.</p>
+  </div>
+</main>
+<footer class="site-footer">
+  <p>SecretsTransfer is open source under the MIT licence. <a href="/about">How it works</a></p>
+</footer>
+</body>
+</html>
